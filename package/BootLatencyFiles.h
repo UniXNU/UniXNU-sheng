@@ -26,6 +26,33 @@ static inline int bl_latency_file(const char *path) {
         ((bl_latency_contains(path,strlen(path),"/Library/Logs/CrashReporter/") ||
           bl_latency_contains(path,strlen(path),"/Library/Logs/DiagnosticReports/")) && bl_crash_process(path)>=0);
 }
+static const char *const bl_phase1_paths[] = {
+ "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ring",
+ "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ring",
+ "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.corr.bin",
+ "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.corr.bin",
+ "/Users/Shared/unixnu-test/obs5/phase1.obs5.ring",
+ "/Users/Shared/unixnu-test/obs5/phase1.obs5.corr.bin",
+ "/Users/Shared/unixnu-test/obs5/obs5-scenes.jsonl",
+ "/Users/Shared/unixnu-test/graphics-events.log"
+};
+static inline unsigned bl_phase1_limit(const char *path) {
+ if(!strcmp(path,bl_phase1_paths[0]) || !strcmp(path,bl_phase1_paths[1]) || !strcmp(path,bl_phase1_paths[4]))
+  return 128*4096;
+ if(!strcmp(path,bl_phase1_paths[2]) || !strcmp(path,bl_phase1_paths[3]) || !strcmp(path,bl_phase1_paths[5]))
+  return 400*1024;
+ if(!strcmp(path,bl_phase1_paths[6]) || !strcmp(path,bl_phase1_paths[7]))
+  return 256*1024;
+ return 0;
+}
+static inline int bl_phase1_path(const char *path) {
+ return bl_phase1_limit(path) != 0;
+}
+static inline int bl_phase1_uid_ok(const char *path, unsigned uid) {
+ if(!strncmp(path,"/Users/Shared/unixnu-test/",26))
+  return uid==0 || uid==88 || uid>=500;
+ return uid==0 || uid==88;
+}
 static inline unsigned bl_macos_file_limit(const char *path) {
  static const char cache[]="/private/var/tmp/NativeAdrenoMetal.cache/";
  static const char session[]="/Users/Shared/unixnu-test/";

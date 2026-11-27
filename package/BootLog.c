@@ -250,6 +250,7 @@ extern volatile uint32_t native_adreno_tl_count __attribute__((weak_import));
 extern volatile uint32_t native_adreno_stall_log_count __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_log_count __attribute__((weak_import));
 extern volatile uint32_t native_gop_wait_reasons[4] __attribute__((weak_import));
+extern _Bool native_legacy_phase1_snapshot(uint64_t *,unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
@@ -2924,15 +2925,20 @@ static void writer(void *arg, wait_result_t result) {
   }
   // diag=1 turns every diagnostic on: the kernel's rings and samplers (started from boot_diag_shot_tick), the scene screenshots and
   // the export of the diagnostic files, once, 25 s before autoreset (diag-export=<seconds of log time> moves it). Without it
-  // this writer keeps the log rows only.
+  // phase1-obs=1 exports just the bounded userspace observation ring.
+  unsigned phase1=0;
+  PE_parse_boot_argn("phase1-obs",&phase1,sizeof phase1);
   uint32_t diag = 0, diag_at = 0, gpu_trace = 0;
   PE_parse_boot_argn("gpu-trace", &gpu_trace, sizeof gpu_trace);
   PE_parse_boot_argn("diag", &diag, sizeof diag);
   if (gpu_trace == 1) diag = 1;
   if (diag == 1 && &boot_diag_scan && &boot_diag_stream && !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
     diag_at = autoreset > 25 ? autoreset - 25 : gpu_trace == 1 ? 180 : 0;
-  if (diag != 1) diag_at = 0;
+  if (phase1 == 1 && diag != 1 && &boot_diag_scan && &boot_diag_stream &&
+      !PE_parse_boot_argn("diag-export", &diag_at, sizeof diag_at))
+    diag_at = autoreset > 25 ? autoreset - 25 : 180;
   log_diag_on = diag == 1; log_diag_export_at = diag_at;
+  unsigned phase1_retries = 0;
   uint32_t errors = 0;
   // Round times for the [log round] row: the last round's, the longest so far with its slowest step, and the rounds over 4 s.
   uint64_t round_last = 0, round_max = 0, step_worst = 0;
@@ -2977,6 +2983,20 @@ static void writer(void *arg, wait_result_t result) {
       text = put((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock, row, sizeof row);
     }
     if (diag == 1) text = diag_msg_lines((char *)boot_log_buffer, text, LogSlotBlocks * LogBlock);
+    // Add whole optional pages after all existing sections and the log-group filter.
+    // Reserve all ten rows before querying the optional driver ([direct obs] v3 = 40 u64).
+    uint64_t direct_obs[40];
+    if (phase1==1 && native_legacy_phase1_snapshot &&
+        text + 10 * sizeof("[direct obs] 00 ffffffffffffffff ffffffffffffffff ffffffffffffffff ffffffffffffffff") < LogSlotBlocks * LogBlock &&
+        native_legacy_phase1_snapshot(direct_obs,40)) {
+      for (unsigned i=0;i<40;i+=4) {
+        char row[sizeof("[direct obs] 00 ffffffffffffffff ffffffffffffffff ffffffffffffffff ffffffffffffffff")];
+        unsigned long long v[4];
+        for (unsigned j=0;j<4;++j)v[j]=direct_obs[i+j];
+        snprintf(row,sizeof row,"[direct obs] %02x %016llx %016llx %016llx %016llx",i,v[0],v[1],v[2],v[3]);
+        text=put((char *)boot_log_buffer,text,LogSlotBlocks*LogBlock,row,sizeof row);
+      }
+    }
     LOG_AT("ufs slot write");
     // The used blocks and the one holding the terminating NUL; the slot's later blocks keep an older text behind that NUL.
     uint32_t slot_used = (uint32_t)(text / LogBlock + 1);
@@ -3007,6 +3027,11 @@ static void writer(void *arg, wait_result_t result) {
     LOG_AT("diag tick");
     if (diag == 1 && &boot_diag_shot_tick) boot_diag_shot_tick(now);
     LOG_AT("diag start");
+    if (phase1 == 1 && diag != 1 && diag_at && boot_diag_status == -8 && phase1_retries < 3) {
+      ++phase1_retries;
+      diag_at = now + 6;
+      boot_diag_status = 0;
+    }
     if (((diag_at && now >= diag_at) || (diag == 1 && boot_diag_request) ||
          (&boot_cache_input_ready && boot_cache_input_ready())) && !boot_diag_status) {
       thread_t diag;

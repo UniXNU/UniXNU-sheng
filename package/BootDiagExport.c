@@ -198,10 +198,13 @@ static void note(const char *text, const char *path, int error) {
 }
 
 static void add(const char *path, uint32_t root, vfs_context_t ctx) {
-  const unsigned macos_limit=bl_macos_file_limit(path);
+  const int phase1_ring=bl_phase1_path(path);
+  if (phase1_ring && root != sizeof diag_roots/sizeof diag_roots[0]) return;
+  const unsigned macos_limit=phase1_ring ? bl_phase1_limit(path) : bl_macos_file_limit(path);
   if(!bl_latency_file(path) && !cache_path(path) && !macos_limit)return;
   vnode_t file = NULLVP;
-  int error = vnode_lookup(path, 0, &file, ctx);
+  int error = vnode_lookup(path,phase1_ring?VNODE_LOOKUP_NOFOLLOW_ANY:0,&file,ctx);
+  if (!error && phase1_ring && vnode_vtype(file)!=VREG) {vnode_put(file);return;}
   if (error) {note("lookup", path, error); ++boot_diag_errors; return;}
   struct vnode_attr va;
   VATTR_INIT(&va);
@@ -212,6 +215,7 @@ static void add(const char *path, uint32_t root, vfs_context_t ctx) {
   error = vnode_getattr(file, &va, ctx);
   vnode_put(file);
   if (error) {note("getattr", path, error); ++boot_diag_errors; return;}
+  if (phase1_ring && (!bl_phase1_uid_ok(path, (unsigned)va.va_uid) || !va.va_data_size || va.va_data_size > macos_limit)) return;
   if (diag_count >= DiagMaxFiles) {note("unlisted", path, (int)(va.va_data_size >> 10)); ++diag_skipped_count; return;}
   struct diag_file *f = &diag_files[diag_count++];
   strlcpy(f->path, path, sizeof f->path);
@@ -385,6 +389,10 @@ static void latency_tick(void) {
 enum {DiagShots = 24, DiagBurst = 6, DiagBurstEvery = 10};
 extern volatile uint64_t native_gop_virtual __attribute__((weak_import));
 extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));   // direct scanout: the surface on screen into the boot memory
+extern uint32_t native_legacy_phase1_latch_snapshot(void *, uint32_t) __attribute__((weak_import));
+enum { Phase1DisplayCapacity = 32 + 8192 * 48 };
+static void *phase1_display_data;
+static uint32_t phase1_display_size;
 static uint8_t *shot_data[DiagShots];
 static uint32_t shot_time[DiagShots], shot_index[DiagShots], shot_w, shot_h, shot_taken, shot_first, shot_first_read, shots_kept;
 static void shot_tick(unsigned now) {
@@ -522,6 +530,36 @@ uint64_t boot_diag_scan(uint64_t budget) {
     }
     return used;
   }
+  phase1_display_size = 0;
+  unsigned phase1=0, diag=0, trace=0;
+  PE_parse_boot_argn("phase1-obs",&phase1,sizeof phase1);
+  PE_parse_boot_argn("diag",&diag,sizeof diag);
+  PE_parse_boot_argn("gpu-trace",&trace,sizeof trace);
+  if (phase1==1 && &native_legacy_phase1_latch_snapshot) {
+    if (!phase1_display_data) phase1_display_data = IOMallocAligned(Phase1DisplayCapacity, PAGE_SIZE);
+    if (phase1_display_data) {
+      uint32_t n = native_legacy_phase1_latch_snapshot(phase1_display_data, Phase1DisplayCapacity);
+      if (n && used + 24 + strlen("kernel.phase1.display.bin") + n <= budget) {
+        phase1_display_size = n;
+        used += 24 + strlen("kernel.phase1.display.bin") + n;
+      } else if (n) {
+        note("phase1-display-budget", "kernel.phase1.display.bin", (int)n);
+      }
+    }
+  }
+  if (phase1==1 && diag!=1 && trace!=1) {
+    vfs_context_t ctx=vfs_context_kernel();
+    for (unsigned i=0;i<sizeof bl_phase1_paths/sizeof bl_phase1_paths[0];++i)
+      add(bl_phase1_paths[i],sizeof diag_roots/sizeof diag_roots[0],ctx);
+    boot_diag_files=0;
+    for (uint32_t i=0;i<diag_count;++i) {
+      struct diag_file *f=&diag_files[i];
+      uint64_t cost=24+strlen(f->path+1)+f->size;
+      if (used + cost > budget) continue;
+      f->keep=1; used+=cost; ++boot_diag_files;
+    }
+    return (boot_diag_files || phase1_display_size) ? used : 0;
+  }
   latency_size=0;
   if(!latency_data)latency_data=IOMallocAligned(LatencyCapacity,PAGE_SIZE);
   if(latency_data) {
@@ -566,6 +604,9 @@ uint64_t boot_diag_scan(uint64_t budget) {
     note("resource",dasd_model,error);
   }
   for(unsigned i=0;i<sizeof diag_roots/sizeof diag_roots[0];++i)scan(diag_roots[i],0,i,ctx);
+  if (phase1==1)
+    for (unsigned i=0;i<sizeof bl_phase1_paths/sizeof bl_phase1_paths[0];++i)
+      add(bl_phase1_paths[i],sizeof diag_roots/sizeof diag_roots[0],ctx);
   qsort(diag_files,diag_count,sizeof diag_files[0],worth);
   unsigned crash_count[BlCrashProcessCount]={0};uint64_t crash_bytes=0;uint32_t files_kept=0;
   for(uint32_t i=0;i<diag_count;++i) {
@@ -649,7 +690,7 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   if (!chunk) return -1;
   vfs_context_t ctx = vfs_context_kernel();
   int rc = emit("M2VCACH1", 8, arg);
-  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + !!path_trace + vsync_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + shots_kept + !!cache_keep;
+  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + !!path_trace + vsync_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + !!phase1_display_size + shots_kept + !!cache_keep;
   if (!rc) rc = emit(&root_len, 4, arg);
   if (!rc) rc = emit("/", 1, arg);
   if (!rc) rc = emit(&count, 4, arg);
@@ -672,6 +713,13 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
     for(uint32_t at=0;at<latency_size && !rc;) {
       uint32_t n=latency_size-at;if(n>65536)n=65536;
       rc=emit((const char *)latency_data+at,n,arg);at+=n;
+    }
+  }
+  if(!rc && phase1_display_size) {
+    rc=put_head(emit,arg,"kernel.phase1.display.bin",0100644,0,0,phase1_display_size);
+    for(uint32_t at=0;at<phase1_display_size && !rc;) {
+      uint32_t n=phase1_display_size-at;if(n>65536)n=65536;
+      rc=emit((const char *)phase1_display_data+at,n,arg);at+=n;
     }
   }
   if (!rc && rings_keep) {
@@ -835,7 +883,9 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
     if (!f->keep) continue;
     rc = put_head(emit, arg, f->path + 1, f->mode, f->uid, f->gid, f->size);
     vnode_t vp = NULLVP;
-    int error = rc ? 0 : vnode_open(f->path, FREAD, 0, 0, &vp, ctx);
+    const int ring=bl_phase1_path(f->path);
+    int error = rc ? 0 : vnode_open(f->path,ring?FREAD|O_NONBLOCK:FREAD,0,ring?VNODE_LOOKUP_NOFOLLOW_ANY:0,&vp,ctx);
+    if (!error && vp && ring && vnode_vtype(vp)!=VREG) {vnode_close(vp,FREAD,ctx);vp=NULLVP;error=EINVAL;}
     if (error) {note("open", f->path, error); ++boot_diag_errors; vp = NULLVP;}
     for (uint64_t at = 0; !rc && at < f->size;) {
       const uint32_t want = f->size - at < DiagChunk ? (uint32_t)(f->size - at) : DiagChunk;
