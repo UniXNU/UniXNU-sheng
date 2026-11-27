@@ -2,31 +2,41 @@
 #ifndef BOOT_LATENCY_FILES_H
 #define BOOT_LATENCY_FILES_H
 #include <string.h>
+#ifdef _KERNEL_BUILD
+#define BL_DC_STR __attribute__((section("__DATA_CONST,__const")))
+#else
+#define BL_DC_STR
+#endif
 static inline int bl_latency_contains(const char *text,size_t size,const char *term) {
  size_t length=strlen(term);
  for(size_t at=0;at+length<=size;++at)if(!memcmp(text+at,term,length))return 1;
  return 0;
 }
-static const char *const bl_crash_processes[]={"STExtractionService","dasd","WidgetRenderer","FitnessWidget","CalendarWidget",
+static const char bl_crash_proc_buf[][28] BL_DC_STR = {
+ "STExtractionService","dasd","WidgetRenderer","FitnessWidget","CalendarWidget",
  "WindowServer","Finder","loginwindow","System Settings","WallpaperAgent","WallpaperVideoExtension",
- "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials"};
-enum {BlCrashProcessCount=sizeof bl_crash_processes/sizeof bl_crash_processes[0]};
+ "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials"
+};
+enum {BlCrashProcessCount=sizeof bl_crash_proc_buf/sizeof bl_crash_proc_buf[0]};
 static inline int bl_crash_process(const char *path) {
  const char *name=path;for(const char *at=path;*at;++at)if(*at=='/')name=at+1;
  for(unsigned i=0;i<BlCrashProcessCount;++i) {
-  size_t n=strlen(bl_crash_processes[i]);
-  if(!strncmp(name,bl_crash_processes[i],n) && (name[n]=='-' || name[n]=='_' || !strncmp(name+n,"Extension-",10)))return (int)i;
+  size_t n=strlen(bl_crash_proc_buf[i]);
+  if(!strncmp(name,bl_crash_proc_buf[i],n) && (name[n]=='-' || name[n]=='_' || !strncmp(name+n,"Extension-",10)))return (int)i;
  }
  return -1;
 }
+static const char bl_lat_p0[] BL_DC_STR = "/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/frames.trace";
+static const char bl_lat_p1[] BL_DC_STR = "/private/var/root/Library/Caches/com.apple.backboardd/m2v/frames.trace";
+static const char bl_lat_p2[] BL_DC_STR = "/private/var/tmp/NativeAdrenoMetal.trace/frames.trace";
+static const char bl_lat_p3[] BL_DC_STR = "/Library/Logs/CrashReporter/";
+static const char bl_lat_p4[] BL_DC_STR = "/Library/Logs/DiagnosticReports/";
 static inline int bl_latency_file(const char *path) {
- return !strcmp(path,"/private/var/mobile/Library/Caches/com.apple.backboardd/m2v/frames.trace") ||
-        !strcmp(path,"/private/var/root/Library/Caches/com.apple.backboardd/m2v/frames.trace") ||
-        !strcmp(path,"/private/var/tmp/NativeAdrenoMetal.trace/frames.trace") ||
-        ((bl_latency_contains(path,strlen(path),"/Library/Logs/CrashReporter/") ||
-          bl_latency_contains(path,strlen(path),"/Library/Logs/DiagnosticReports/")) && bl_crash_process(path)>=0);
+ return !strcmp(path,bl_lat_p0) || !strcmp(path,bl_lat_p1) || !strcmp(path,bl_lat_p2) ||
+        ((bl_latency_contains(path,strlen(path),bl_lat_p3) ||
+          bl_latency_contains(path,strlen(path),bl_lat_p4)) && bl_crash_process(path)>=0);
 }
-static const char *const bl_phase1_paths[] = {
+static const char bl_phase1_paths[][60] BL_DC_STR = {
  "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ring",
  "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ring",
  "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.corr.bin",
@@ -36,6 +46,7 @@ static const char *const bl_phase1_paths[] = {
  "/Users/Shared/unixnu-test/obs5/obs5-scenes.jsonl",
  "/Users/Shared/unixnu-test/graphics-events.log"
 };
+static const char bl_session_prefix[] BL_DC_STR = "/Users/Shared/unixnu-test/";
 static inline unsigned bl_phase1_limit(const char *path) {
  if(!strcmp(path,bl_phase1_paths[0]) || !strcmp(path,bl_phase1_paths[1]) || !strcmp(path,bl_phase1_paths[4]))
   return 128*4096;
@@ -49,35 +60,40 @@ static inline int bl_phase1_path(const char *path) {
  return bl_phase1_limit(path) != 0;
 }
 static inline int bl_phase1_uid_ok(const char *path, unsigned uid) {
- if(!strncmp(path,"/Users/Shared/unixnu-test/",26))
+ if(!strncmp(path,bl_session_prefix,sizeof bl_session_prefix - 1))
   return uid==0 || uid==88 || uid>=500;
  return uid==0 || uid==88;
 }
 static inline unsigned bl_macos_file_limit(const char *path) {
- static const char cache[]="/private/var/tmp/NativeAdrenoMetal.cache/";
- static const char session[]="/Users/Shared/unixnu-test/";
- static const char *const prime[]={"prime.log","prime-done","prime-fn2","prime-refused2","prime-bad","prime-current"};
+ static const char cache[] BL_DC_STR = "/private/var/tmp/NativeAdrenoMetal.cache/";
+ static const char prime[][16] BL_DC_STR = {"prime.log","prime-done","prime-fn2","prime-refused2","prime-bad","prime-current"};
+ static const char cache_n[][20] BL_DC_STR = {"timing.log","runtime-policy.log","prime-resume"};
+ static const char sess_n[][32] BL_DC_STR = {
+  "daemon.log","agent.log","graphics-events.log","graphics-events-previous.log",
+  "graphics-state.log","video-probe.log","previous-video-probe.log","icon-probe.log",
+  "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png"
+ };
  if(!strncmp(path,cache,sizeof cache-1)) {
   const char *name=path+sizeof cache-1;
-  if(!strcmp(name,"timing.log"))return 512*1024;
-  if(!strcmp(name,"runtime-policy.log"))return 256*1024;
-  if(!strcmp(name,"prime-resume"))return 1024;
+  if(!strcmp(name,cache_n[0]))return 512*1024;
+  if(!strcmp(name,cache_n[1]))return 256*1024;
+  if(!strcmp(name,cache_n[2]))return 1024;
   for(unsigned i=0;i<sizeof prime/sizeof prime[0];++i)if(!strcmp(name,prime[i]))return i==2?4*1024*1024:512*1024;
  }
- if(!strncmp(path,session,sizeof session-1)) {
-  const char *name=path+sizeof session-1;
-  if(!strcmp(name,"daemon.log") || !strcmp(name,"agent.log"))return 256*1024;
-  if(!strcmp(name,"graphics-events.log") || !strcmp(name,"graphics-events-previous.log"))return 2*1024*1024;
-  if(!strcmp(name,"graphics-state.log"))return 512*1024;
-  if(!strcmp(name,"video-probe.log") || !strcmp(name,"previous-video-probe.log"))return 128*1024;
-  if(!strcmp(name,"icon-probe.log") || !strcmp(name,"previous-icon-probe.log"))return 256*1024;
-  if(!strcmp(name,"icons.png") || !strcmp(name,"previous-icons.png"))return 2*1024*1024;
-  if(!strcmp(name,"desktop-180.png") || !strcmp(name,"desktop-270.png"))return 2*1024*1024;
+ if(!strncmp(path,bl_session_prefix,sizeof bl_session_prefix-1)) {
+  const char *name=path+sizeof bl_session_prefix-1;
+  if(!strcmp(name,sess_n[0]) || !strcmp(name,sess_n[1]))return 256*1024;
+  if(!strcmp(name,sess_n[2]) || !strcmp(name,sess_n[3]))return 2*1024*1024;
+  if(!strcmp(name,sess_n[4]))return 512*1024;
+  if(!strcmp(name,sess_n[5]) || !strcmp(name,sess_n[6]))return 128*1024;
+  if(!strcmp(name,sess_n[7]) || !strcmp(name,sess_n[8]))return 256*1024;
+  if(!strcmp(name,sess_n[9]) || !strcmp(name,sess_n[10]))return 2*1024*1024;
+  if(!strcmp(name,sess_n[11]) || !strcmp(name,sess_n[12]))return 2*1024*1024;
  }
  return 0;
 }
 static inline int bl_latency_message(const char *line,size_t size) {
- static const char *const terms[]={"panic","EXC_","memorystatus:","watermark","STExtractionService",
+ static const char terms[][24] BL_DC_STR = {"panic","EXC_","memorystatus:","watermark","STExtractionService",
   "dasd","WidgetRenderer","FitnessWidget","CalendarWidget","GPU fault","GPU hang","PAC exception",
   "WindowServer","loginwindow","NativeAdrenoMetal","memory outside","swap file","vm: Demand swap","unixnu-exit:"};
  for(unsigned i=0;i<sizeof terms/sizeof terms[0];++i) {

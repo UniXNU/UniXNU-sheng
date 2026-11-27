@@ -432,38 +432,47 @@ static void rings_build(void) {
   if (!rings_text) return;
   const char *args = PE_boot_args();
   const size_t alen = args ? strlen(args) : 0;
-  RT("# boot-args seen by the kernel: length %lu first32 [%.32s] last32 [%s]\n", (unsigned long)alen, args ? args : "", alen > 32 ? args + alen - 32 : (args ? args : ""));
-  RT("# autoreset: %s\n", boot_log_autoreset_text);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_args[] BL_DC_STR = "# boot-args seen by the kernel: length %lu first32 [%.32s] last32 [%s]\n";
+  RT(f_args, (unsigned long)alen, args ? args : "", alen > 32 ? args + alen - 32 : (args ? args : ""));
+  static const char f_auto[] BL_DC_STR = "# autoreset: %s\n";
+  RT(f_auto, boot_log_autoreset_text);
   if (&native_legacy_prepare_report) {
     char status[256];
     native_legacy_prepare_report(status, sizeof status);
-    RT("# display: %s; vsync ring allocated=%u recorded=%u\n", status,
+    static const char f_disp[] BL_DC_STR = "# display: %s; vsync ring allocated=%u recorded=%u\n";
+    RT(f_disp, status,
        (unsigned)(&native_legacy_vsync_ring && native_legacy_vsync_ring != NULL),
        &native_legacy_vsync_count ? native_legacy_vsync_count : 0);
   }
   if (&native_legacy_ring_count && &native_legacy_ring_cap && native_legacy_ring_cap) {
     const uint32_t n = native_legacy_ring_count;
-    RT("# swap ring: S <us> <event 1 validated 2 fence wait 3 fence passed 4 flip 5 latch 6 retire 7 copy offer 8 blank> <slot or -1> <validated depth> <fences out> <tag> (total %u)\n", n);
+    static const char f_swap[] BL_DC_STR = "# swap ring: S <us> <event 1 validated 2 fence wait 3 fence passed 4 flip 5 latch 6 retire 7 copy offer 8 blank> <slot or -1> <validated depth> <fences out> <tag> (total %u)\n";
+    RT(f_swap, n);
     const uint32_t cap = native_legacy_ring_cap;
     for (uint32_t i = n > cap ? n - cap : 0; i < n; ++i) {
       const uint64_t t = native_legacy_ring[i & (cap - 1)][0], v = native_legacy_ring[i & (cap - 1)][1];
       RT("S %llu %u %d %u %u %x\n", t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
     }
     if (&native_legacy_snap_count && native_legacy_snap_count) {
-      RT("# swap snapshot: the 64 events before the first validation to flip over 100 ms\n");
+      static const char f_snap[] BL_DC_STR = "# swap snapshot: the 64 events before the first validation to flip over 100 ms\n";
+      RT(f_snap);
       for (unsigned i = 0; i < 64; ++i) {
         const uint64_t t = native_legacy_snap[i][0], v = native_legacy_snap[i][1];
         RT("N %llu %u %d %u %u %x\n", t, (unsigned)(v >> 56), (int)((v >> 48) & 0xff) - 1, (unsigned)((v >> 40) & 0xff), (unsigned)((v >> 24) & 0xff), (unsigned)(v & 0xffffff));
       }
     }
-    RT("# swap stats: validated %u kicks %u refused(transferred %u not ready %u no head %u latch in flight %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow(>100ms) %u longest %uus total %uus max depth %u\n",
+    static const char f_stat[] BL_DC_STR = "# swap stats: validated %u kicks %u refused(transferred %u not ready %u no head %u latch in flight %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow(>100ms) %u longest %uus total %uus max depth %u\n";
+    RT(f_stat,
        native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[2], native_legacy_swapstat[3], native_legacy_swapstat[4], native_legacy_swapstat[5],
        native_legacy_swapstat[6], native_legacy_swapstat[7], native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[10], native_legacy_swapstat[11],
        native_legacy_swapstat[12], native_legacy_swapstat[13], native_legacy_swapstat[14], native_legacy_swapstat[15]);
   }
   if (&native_adreno_tl_count && &native_adreno_tl_cap && native_adreno_tl_cap) {
     const uint32_t n = native_adreno_tl_count;
-    RT("# gpu timeline: T <fence> <buffers> <submit us> <cp start ticks> <cp end ticks> (19.2 MHz) <level at submit> <ring status 1 attached 2 stamps 4 page 8 acquired 16 read> <pid> <seen retired us> <ring> <priority+1> <gpu role> <ring the CP ran> <switch in flight> <restarts that replayed it> <replay us> (total %u; raw words, zero when the CP wrote nothing)\n", n);
+    static const char f_gput[] BL_DC_STR = "# gpu timeline: T <fence> <buffers> <submit us> <cp start ticks> <cp end ticks> (19.2 MHz) <level at submit> <ring status 1 attached 2 stamps 4 page 8 acquired 16 read> <pid> <seen retired us> <ring> <priority+1> <gpu role> <ring the CP ran> <switch in flight> <restarts that replayed it> <replay us> (total %u; raw words, zero when the CP wrote nothing)\n";
+    RT(f_gput, n);
     const uint32_t cap = native_adreno_tl_cap;
     for (uint32_t i = n > cap ? n - cap : 0; i < n; ++i) {
       const volatile uint64_t *r = native_adreno_tl[i & (cap - 1)];
@@ -473,7 +482,8 @@ static void rings_build(void) {
     }
   }
   if (&boot_client_target_count && boot_client_target_count) {
-    RT("# client sampler targets: C <pid> <shared cache slide hex> <main image address hex> <name> <first seen us> (samples %u, kernel.client.bin)\n", client_kept);
+    static const char f_clnt[] BL_DC_STR = "# client sampler targets: C <pid> <shared cache slide hex> <main image address hex> <name> <first seen us> (samples %u, kernel.client.bin)\n";
+    RT(f_clnt, client_kept);
     for (unsigned i = 0; i < boot_client_target_count && i < 32; ++i) {
       uint64_t seen = 0;
       absolutetime_to_nanoseconds(boot_client_targets[i].seen, &seen);
@@ -486,7 +496,8 @@ static void rings_build(void) {
     #define NOTE_PID(p_) do {const int p__ = (p_); unsigned k_ = 0; while (k_ < seen_n && seen[k_] != p__) ++k_; \
       if (k_ == seen_n && seen_n < 512 && p__ > 0) {seen[seen_n++] = p__; char nm_[32] = {0}; proc_name(p__, nm_, sizeof nm_); \
         if (!nm_[0] && &boot_ptime_name && boot_ptime_name(p__)) strlcpy(nm_, boot_ptime_name(p__), sizeof nm_); RT("N %d %s\n", p__, nm_);}} while (0)
-    RT("# pid names (allocation and CPU time rings): N <pid> <name>; kernel reference boot_diag_shot_tick=%llx (unslides unnest frames)\n",
+    static const char f_pidn[] BL_DC_STR = "# pid names (allocation and CPU time rings): N <pid> <name>; kernel reference boot_diag_shot_tick=%llx (unslides unnest frames)\n";
+    RT(f_pidn,
        (unsigned long long)(uintptr_t)&boot_diag_shot_tick);
     if (boalloc_kept) {const uint32_t kept = boalloc_kept > BoAllocRing ? BoAllocRing : boalloc_kept; for (uint32_t i = 0; i < kept; ++i) NOTE_PID(boalloc_ring[(boalloc_kept - kept + i) & (BoAllocRing - 1)].pid);}
     if (ptime_kept) {const uint32_t kept = ptime_kept > PtimeRing ? PtimeRing : ptime_kept; for (uint32_t i = 0; i < kept; ++i) NOTE_PID(boot_ptime_ring[(ptime_kept - kept + i) & (PtimeRing - 1)].pid);}
@@ -494,8 +505,10 @@ static void rings_build(void) {
   }
   if (&native_gop_wait_ring_count) {
     const uint32_t n = native_gop_wait_ring_count;
-    RT("# scanout waits that ended without a swap after 100 ms or more (the object waited on is the presenter's swap slot): W <us> <waited ms> <reason 0 deadline 1 interrupted 2 other> <pid> <swap offered> <delivered> <online> <requested ms> (total %u; reasons: deadline %u interrupted %u other %u woken with a swap %u)\n",
+    static const char f_wait[] BL_DC_STR = "# scanout waits that ended without a swap after 100 ms or more (the object waited on is the presenter's swap slot): W <us> <waited ms> <reason 0 deadline 1 interrupted 2 other> <pid> <swap offered> <delivered> <online> <requested ms> (total %u; reasons: deadline %u interrupted %u other %u woken with a swap %u)\n";
+    RT(f_wait,
        n, native_gop_wait_reasons[0], native_gop_wait_reasons[1], native_gop_wait_reasons[2], native_gop_wait_reasons[3]);
+#pragma clang diagnostic pop
     for (uint32_t i = n > 64 ? n - 64 : 0; i < n; ++i) {
       const volatile uint64_t *r = native_gop_wait_ring[i & 63];
       RT("W %llu %llu %u %u %u %u %u %u\n", r[0], (r[1] & 0xffffffffffffffull) / 1000000, (unsigned)(r[1] >> 56), (unsigned)(r[2] & 0xffffffffu), (unsigned)((r[2] >> 32) & 1),
