@@ -119,6 +119,7 @@ extern volatile uint32_t native_adreno_sync_skips[2] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_sync_audit[6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_maint_all __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_obs3_stats[2][24] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_state[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_fallbacks[8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_pool_zero[4] __attribute__((weak_import));
@@ -1656,6 +1657,27 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                (unsigned long long)u[1], (unsigned long long)u[2], (unsigned long long)u[3], (unsigned long long)u[4], (unsigned long long)u[5],
                (unsigned long long)u[6]);
       at = put(out, at, cap, us, sizeof us);
+    }
+    if (&native_adreno_obs3_stats && native_adreno_obs3_stats[0][0]) {
+      static const char obs3_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[obs3 %s] sub=%llu/%llu/%llu inc=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+        "skib=%llu/%llu/%llu/%llu ckib=%llu/%llu am=%llu ma=%llu mc=%llu pid=%llu";
+      static const char obs3_tag[2][4] __attribute__((section("__DATA_CONST,__const"))) = {"all", "ws"};
+      for (unsigned slot = 0; slot < 2; ++slot) {
+        const volatile uint64_t *o = native_adreno_obs3_stats[slot];
+        if (!o[0]) continue;
+        char obs3[320];
+        snprintf(obs3, sizeof obs3, obs3_fmt, obs3_tag[slot],
+                 (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2],
+                 (unsigned long long)o[3], (unsigned long long)o[4], (unsigned long long)o[5],
+                 (unsigned long long)o[6], (unsigned long long)o[7], (unsigned long long)o[8],
+                 (unsigned long long)o[9], (unsigned long long)o[10], (unsigned long long)o[11],
+                 (unsigned long long)o[12], (unsigned long long)o[13], (unsigned long long)o[14],
+                 (unsigned long long)o[15], (unsigned long long)o[16], (unsigned long long)o[17],
+                 (unsigned long long)o[18], (unsigned long long)o[19], (unsigned long long)o[20],
+                 (unsigned long long)o[21]);
+        at = put(out, at, cap, obs3, sizeof obs3);
+      }
     }
   }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
