@@ -36,7 +36,7 @@ static inline int bl_latency_file(const char *path) {
         ((bl_latency_contains(path,strlen(path),bl_lat_p3) ||
           bl_latency_contains(path,strlen(path),bl_lat_p4)) && bl_crash_process(path)>=0);
 }
-static const char bl_phase1_paths[][60] BL_DC_STR = {
+static const char bl_phase1_paths[][68] BL_DC_STR = {
  "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ring",
  "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ring",
  "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.corr.bin",
@@ -44,13 +44,19 @@ static const char bl_phase1_paths[][60] BL_DC_STR = {
  "/Users/Shared/unixnu-test/obs5/phase1.obs5.ring",
  "/Users/Shared/unixnu-test/obs5/phase1.obs5.corr.bin",
  "/Users/Shared/unixnu-test/obs5/obs5-scenes.jsonl",
- "/Users/Shared/unixnu-test/graphics-events.log"
+ "/Users/Shared/unixnu-test/graphics-events.log",
+ "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.corr.drag.bin",
+ "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.corr.drag.bin",
+ "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.corr.cc.bin",
+ "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.corr.cc.bin"
 };
 static const char bl_session_prefix[] BL_DC_STR = "/Users/Shared/unixnu-test/";
 static inline unsigned bl_phase1_limit(const char *path) {
  if(!strcmp(path,bl_phase1_paths[0]) || !strcmp(path,bl_phase1_paths[1]) || !strcmp(path,bl_phase1_paths[4]))
   return 128*4096;
- if(!strcmp(path,bl_phase1_paths[2]) || !strcmp(path,bl_phase1_paths[3]) || !strcmp(path,bl_phase1_paths[5]))
+ if(!strcmp(path,bl_phase1_paths[2]) || !strcmp(path,bl_phase1_paths[3]) || !strcmp(path,bl_phase1_paths[5]) ||
+    !strcmp(path,bl_phase1_paths[8]) || !strcmp(path,bl_phase1_paths[9]) ||
+    !strcmp(path,bl_phase1_paths[10]) || !strcmp(path,bl_phase1_paths[11]))
   return 400*1024;
  if(!strcmp(path,bl_phase1_paths[6]) || !strcmp(path,bl_phase1_paths[7]))
   return 256*1024;
