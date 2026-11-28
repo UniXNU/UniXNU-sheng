@@ -73,7 +73,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0 acm_fastsim=1"
     " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
-    " gpu-owned-coherent=1 gpu-bundle-system=1"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
 #endif
     ;
 static char policy[2048],jobs[200],enable_jobs[200];
