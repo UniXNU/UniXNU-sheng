@@ -123,6 +123,8 @@ extern volatile uint64_t native_adreno_obs3_stats[2][24] __attribute__((weak_imp
 extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_frame_lag[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_state[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_fallbacks[8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_pool_zero[4] __attribute__((weak_import));
@@ -1697,15 +1699,36 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     }
     if (&native_legacy_e1_stats && native_legacy_e1_stats[1]) {
       static const char e1_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
-        "[mfb e1] mode=%llu q=%llu r0=%llu r1=%llu z=%llu fb=%llu cont=%llu/%lluus/%lluus early=%llu sw=%lluus gw=%lluus";
+        "[mfb e1] mode=%llu q=%llu r0=%llu r1=%llu z=%llu fb=%llu cont=%llu/%lluus/%lluus early=%llu sw=%lluus gw=%lluus irq=%u tfb=%u";
       const volatile uint64_t *e = native_legacy_e1_stats;
-      char e1[200];
+      char e1[240];
       snprintf(e1, sizeof e1, e1_fmt,
                (unsigned long long)e[0], (unsigned long long)e[1], (unsigned long long)e[2],
                (unsigned long long)e[3], (unsigned long long)e[4], (unsigned long long)e[5],
                (unsigned long long)e[6], (unsigned long long)e[7], (unsigned long long)e[8],
-               (unsigned long long)e[9], (unsigned long long)e[10], (unsigned long long)e[11]);
+               (unsigned long long)e[9], (unsigned long long)e[10], (unsigned long long)e[11],
+               (unsigned)e[12], (unsigned)e[13]);
       at = put(out, at, cap, e1, sizeof e1);
+    }
+    if (&native_legacy_scan_return && (native_legacy_scan_return[0] || native_legacy_scan_return[1] ||
+                                       native_legacy_scan_return[2])) {
+      static const char scan_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[mfb scan] chk=%u hand=%u ovl=%u";
+      const volatile uint32_t *s = native_legacy_scan_return;
+      char scan[96];
+      snprintf(scan, sizeof scan, scan_fmt, s[0], s[1], s[2]);
+      at = put(out, at, cap, scan, sizeof scan);
+    }
+    if (&native_legacy_frame_lag && (native_legacy_frame_lag[0] || native_legacy_frame_lag[1] ||
+                                     native_legacy_frame_lag[2] || native_legacy_frame_lag[3] ||
+                                     native_legacy_frame_lag[4] || native_legacy_frame_lag[5] ||
+                                     native_legacy_frame_lag[6] || native_legacy_frame_lag[7])) {
+      static const char lag_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[mfb lag] -2=%u -1=%u 0=%u +1=%u +2=%u +3=%u 4+=%u unk=%u";
+      const volatile uint32_t *l = native_legacy_frame_lag;
+      char lag[160];
+      snprintf(lag, sizeof lag, lag_fmt, l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]);
+      at = put(out, at, cap, lag, sizeof lag);
     }
   }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
