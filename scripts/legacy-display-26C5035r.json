@@ -1968,7 +1968,8 @@
   "setGammaTable": 307,
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
-  "swapSetColorMatrix": 343
+  "swapSetColorMatrix": 343,
+  "finfoSupportIOSharedQueue": 461
  },
  "leaves": [],
  "prototypes": {
@@ -1996,7 +1997,8 @@
   "setGammaTable": "IOReturn setGammaTable(void *)",
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
-  "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)"
+  "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
+  "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2808,7 +2810,7 @@
    "opaque460_137093",
    "Ev"
   ],
-  "opaque461": [
+  "finfoSupportIOSharedQueue": [
    "opaque461_202156",
    "Ev"
   ],
