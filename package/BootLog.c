@@ -39,7 +39,7 @@ static const char boot_log_bluetooth_boot_format[] __attribute__((section("__DAT
 static const char boot_log_touch_hold_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch hold] bridged=%u lifts none=%u far=%u weak=%u palm=%u taken=%u frames t2=%u t4=%u merges=%u peaks=%u full=%u ref=%u";
 static const char boot_log_adsp_format[] __attribute__((section("__DATA_CONST,__const"))) = "[adsp] st=%d err=%d irq=%d slave=%x items=%x qmp=%x rsc=%x fw=%dK rdy=%dms rx=%d tx=%d ch=%x unk=%d scm=%d/%x votes=%x";
 static const char boot_log_battery_format[] __attribute__((section("__DATA_CONST,__const"))) = "[battery] st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d";
-static const char boot_log_dc_fmt_00[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu preempt] %s trig %u done %u skip %u fault %u disjoint %u wptr %u last %uus | loaded %u flight %u cntl %x | check %x %x %x %x %x f%u | dead %u rescues %u | rec0 rptr %x wptr %x err %x info %x | rec1 rptr %x wptr %x err %x info %x | cpsw irq %u last %x | switches logged %u";
+static const char boot_log_dc_fmt_00[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu preempt] %s trig %u done %u skip %u fault %u disjoint %u wptr %u last %uus | loaded %u flight %u cntl %x | check %x %x %x %x %x f%u | dead %u rescues %u | rec0 rptr %x wptr %x err %x info %x | rec1 rptr %x wptr %x err %x info %x | cpsw irq %u last %x | switches logged %u | nudges %u";
 static const char boot_log_dc_fmt_01[] __attribute__((section("__DATA_CONST,__const"))) = "[swap stats] validated %u kicks %u refused(in flight %u not ready %u no head %u latch %u) fence waits %u copy %u blank %u flips %u latches %u retires %u slow %u longest %uus max depth %u | rings tl=%u stall=%u dcvs=%u | scanout waits deadline %u int %u other %u woken %u";
 static const char boot_log_dc_fmt_02[] __attribute__((section("__DATA_CONST,__const"))) = "[maint walk] submissions=%llu visited=%llu held=%llu | completions=%llu visited=%llu | reclassified=%llu reassert visited=%llu | sync skipped map=%u unmap=%u | sync audit n=%u lines=%u dirty=%u stale=%u distrusted=%u fail=%x | all=%u";
 static const char boot_log_dc_fmt_03[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu kick] n=%u fence=%u pending=%uus moved=%x retired after=%uus | pid=%u ibs=%u ring=%u pri=%d KiB=%u | first ib1 %x:%x rem %u ib2 rem %u | at ib1 %x:%x rem %u ib2 rem %u | +500us ib1 %x:%x rem %u ib2 rem %u";
@@ -135,7 +135,12 @@ extern volatile char native_gpu_row_log[40][52] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_row_count __attribute__((weak_import)), native_gpu_power_stage __attribute__((weak_import));
 extern volatile uint32_t native_adreno_kernel_alloc_fail[6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_switch_timeout[2][30] __attribute__((weak_import)), native_adreno_switch_timeouts __attribute__((weak_import));
+extern volatile uint32_t native_adreno_preempt_nudges __attribute__((weak_import));
 extern uint32_t ml_outside_memory_pages __attribute__((weak_import)), ml_outside_memory_refused __attribute__((weak_import));
+extern uint64_t max_mem __attribute__((weak_import)), max_mem_actual __attribute__((weak_import)), sane_size __attribute__((weak_import));
+extern unsigned int vm_page_wire_count __attribute__((weak_import)), vm_page_free_count __attribute__((weak_import));
+extern unsigned int vm_page_active_count __attribute__((weak_import)), vm_page_inactive_count __attribute__((weak_import));
+extern int page_shift __attribute__((weak_import));
 extern volatile uint64_t native_adreno_pool_scrubbing[16][2] __attribute__((weak_import));
 extern volatile int native_gpu_addon_written __attribute__((weak_import));
 extern volatile int native_gpu_addon_same __attribute__((weak_import));
@@ -2454,7 +2459,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     snprintf(row, sizeof row, boot_log_dc_fmt_00,
              on ? "on" : "off/busy", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17], v[18], v[19], v[20], v[21], v[22], v[23], v[24], v[25],
              &native_gpu_preempt ? native_gpu_preempt[1] : 0, &native_gpu_preempt ? native_gpu_preempt[2] : 0,
-             &native_adreno_switch_count ? native_adreno_switch_count : 0);
+             &native_adreno_switch_count ? native_adreno_switch_count : 0,
+             &native_adreno_preempt_nudges ? native_adreno_preempt_nudges : 0);
     at = put(out, at, cap, row, sizeof row);
     // The newest six GPU priority requests: pid, foreground/background priority (MTLGPUPriority numbering), the task's GPU role then,
     // and how many times that connection had asked before.
@@ -2644,6 +2650,22 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     char row[100];
     snprintf(row, sizeof row, "[memory outside] adopted %u pages (%u MiB), left %u pages", ml_outside_memory_pages,
              ml_outside_memory_pages >> 8, ml_outside_memory_refused);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  // System physical RAM and VM page counters (M6.0 RAM verification + M6.2-M6.4 wired memory tracking).
+  if (&max_mem && &sane_size && &vm_page_wire_count && &vm_page_free_count) {
+    char row[200];
+    const unsigned sh = (&page_shift && page_shift >= 12 && page_shift <= 16) ? (20u - (unsigned)page_shift) : 8u;
+    const unsigned int wire = vm_page_wire_count;
+    const unsigned int free_p = vm_page_free_count;
+    const unsigned int act = &vm_page_active_count ? vm_page_active_count : 0;
+    const unsigned int inact = &vm_page_inactive_count ? vm_page_inactive_count : 0;
+    const uint64_t m_act = &max_mem_actual ? max_mem_actual : max_mem;
+    snprintf(row, sizeof row,
+             "[mem] max=%lluMiB actual=%lluMiB sane=%lluMiB | wire=%u(%uMiB) active=%u(%uMiB) inactive=%u(%uMiB) free=%u(%uMiB)",
+             (unsigned long long)(max_mem >> 20), (unsigned long long)(m_act >> 20),
+             (unsigned long long)(sane_size >> 20),
+             wire, wire >> sh, act, act >> sh, inact, inact >> sh, free_p, free_p >> sh);
     at = put(out, at, cap, row, sizeof row);
   }
   // The command line the kernel parses: its length, whether autoreset is in it, and its last 80 characters.
