@@ -1,9 +1,13 @@
 #!/bin/sh
 # Capture the memory, swap, storage and charger state of one timed boot.
 set -u
+bundle_dir=/Library/GPUBundles
+if [ -d '/System/Library/Extensions/NativeAdrenoMetal.bundle' ] || [ -d '/System/Library/Extensions/Shader Cache.app' ]; then
+    bundle_dir=/System/Library/Extensions
+fi
 if [ "$(/bin/cat /private/var/ngpu/test/share/manual-session 2>/dev/null)" = 1 ]; then
-    if [ -d '/Library/GPUBundles/Shader Cache.app' ] && [ ! -e '/Applications/Shader Cache.app' ]; then
-        /bin/ln -s '/Library/GPUBundles/Shader Cache.app' '/Applications/Shader Cache.app'
+    if [ -d "$bundle_dir/Shader Cache.app" ] && [ ! -e '/Applications/Shader Cache.app' ]; then
+        /bin/ln -s "$bundle_dir/Shader Cache.app" '/Applications/Shader Cache.app'
     fi
     /bin/echo "manual session boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid)"
     exit 0
@@ -11,7 +15,7 @@ fi
 /bin/mkdir -p /Users/Shared/unixnu-test
 /bin/chmod 1777 /Users/Shared/unixnu-test
 /bin/rm -f /Users/Shared/unixnu-test/benchmark.done /Users/Shared/unixnu-test/reboot-requested
-application='/Library/GPUBundles/Shader Cache.app'
+application="$bundle_dir/Shader Cache.app"
 if [ -d "$application" ] && [ ! -e '/Applications/Shader Cache.app' ]; then
     /bin/ln -s "$application" '/Applications/Shader Cache.app'
 fi
@@ -21,7 +25,7 @@ for name in icon-probe.log video-probe.log icons.png; do
         /bin/mv -f "$session/$name" "$session/previous-$name"
     fi
 done
-build=/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json
+build="$bundle_dir/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
 state=/private/var/db/unixnu-lab
 icon_cache=$(/usr/bin/sudo -u unixnu /usr/bin/getconf DARWIN_USER_CACHE_DIR)
 icon_command_log=${icon_cache%/}/com.apple.iconservicesagent/com.apple.metal/m2v/command-buffer.log
@@ -112,8 +116,8 @@ graphics_state() {
             /usr/bin/grep -Ev '^native-metal dump (function|cb|pipeline|image) ' "${icon_command_log%/*}/runtime-stderr.log" | /usr/bin/tail -c 131072
         fi
         /bin/ps -axo pid,ppid,etime,pcpu,rss,comm | /usr/bin/awk 'NR == 1 || /WindowServer|loginwindow|Wallpaper|iconservices|icon-probe|video-probe|VTDecoder|KeyboardSetupAssistant|ShaderCache/'
-        if [ -x '/Library/GPUBundles/Shader Cache.app/Contents/MacOS/ShaderCache' ]; then
-            '/Library/GPUBundles/Shader Cache.app/Contents/MacOS/ShaderCache' --status
+        if [ -x "$bundle_dir/Shader Cache.app/Contents/MacOS/ShaderCache" ]; then
+            "$bundle_dir/Shader Cache.app/Contents/MacOS/ShaderCache" --status
         fi
         /usr/sbin/ioreg -r -c AppleVideoToolboxParavirtualizationDriver -l
         /usr/sbin/ioreg -r -c NativeUfsBlock -l -d 1

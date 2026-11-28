@@ -119,8 +119,9 @@ extern volatile uint32_t native_adreno_sync_skips[2] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_sync_audit[6] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_maint_all __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
-extern volatile uint64_t native_adreno_obs3_stats[2][24] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_obs3_stats[2][26] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import));
+extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import));
@@ -1522,38 +1523,6 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              native_adreno_walk_coherent[1], native_adreno_walk_coherent[2]);
     at = put(out, at, cap, row, sizeof row);
   }
-  // CPU cache maintenance at submissions by kind of mapping (maintained/KiB/left alone): the driver's synchronized buffers, system
-  // write-combined and cached BOs, other kernel memory, imports read, written and uncached. Then the passes: submissions, mappings
-  // visited of those held, completions and their visits, reclassifications, re-assertion visits; synchronized buffers left out at
-  // map/unmap; their audit (audits, lines, dirty, stale, the audit that ended the trust, last failure); gpu-maint-all.
-  if (log_gpu_on && (&native_adreno_maint_kind && &native_adreno_maint_walk && &native_adreno_sync_skips && &native_adreno_sync_audit)) {
-    char row[420];
-    const volatile uint64_t (*k)[3] = native_adreno_maint_kind;
-    const volatile uint64_t *w = native_adreno_maint_walk;
-    int n = snprintf(row, sizeof row, "[maint kind]");
-    static const char *const names[7] = {"drv", "syswc", "sys", "kern", "impr", "impw", "impu"};
-    for (unsigned i = 0; i < 7 && n > 0 && n < 330; ++i)
-      n += snprintf(row + n, sizeof row - (size_t)n, " %s %llu/%llu/%llu", names[i], (unsigned long long)k[i][0], (unsigned long long)k[i][1],
-                    (unsigned long long)k[i][2]);
-    at = put(out, at, cap, row, sizeof row);
-    snprintf(row, sizeof row, "[maint walk] submits=%llu visited=%llu held=%llu completes=%llu visited=%llu reclass=%llu reassert=%llu | "
-             "sync skip map=%u unmap=%u audit=%u lines=%u dirty=%u stale=%u ended=%u fail=%x all=%u",
-             (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3], (unsigned long long)w[4],
-             (unsigned long long)w[5], (unsigned long long)w[6], native_adreno_sync_skips[0], native_adreno_sync_skips[1],
-             native_adreno_sync_audit[0], native_adreno_sync_audit[1], native_adreno_sync_audit[2], native_adreno_sync_audit[3],
-             native_adreno_sync_audit[4], native_adreno_sync_audit[5], &native_adreno_maint_all ? native_adreno_maint_all : 0);
-    at = put(out, at, cap, row, sizeof row);
-  }
-  // A submission's time under the driver's lock (us, summed): timed submissions, validation and holds, re-assertion and audits, the
-  // maintenance pass, the submission log, table switch + ring + job record, total.
-  if (log_gpu_on && (&native_adreno_submit_us)) {
-    char row[200];
-    const volatile uint64_t *u = native_adreno_submit_us;
-    snprintf(row, sizeof row, "[submit us] n=%llu check=%llu audit=%llu maint=%llu log=%llu ring=%llu total=%llu", (unsigned long long)u[0],
-             (unsigned long long)u[1], (unsigned long long)u[2], (unsigned long long)u[3], (unsigned long long)u[4], (unsigned long long)u[5],
-             (unsigned long long)u[6]);
-    at = put(out, at, cap, row, sizeof row);
-  }
   // Edge contacts (drivers/ShengHidInput edge::): wrapper installed, contacts begun, of them from an edge, events skipped.
   if (&native_touch_edge_stats) {
     char row[128];
@@ -1666,13 +1635,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (&native_adreno_obs3_stats && native_adreno_obs3_stats[0][0]) {
       static const char obs3_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
         "[obs3 %s] sub=%llu/%llu/%llu inc=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
-        "skib=%llu/%llu/%llu/%llu ckib=%llu/%llu am=%llu ma=%llu mc=%llu pid=%llu skip=%llu/%llu scoped=%u";
+        "skib=%llu/%llu/%llu/%llu ckib=%llu/%llu am=%llu ma=%llu mc=%llu pid=%llu skip=%llu/%llu scoped=%u sskip=%llu/%llu smode=%u";
       static const char obs3_tag[2][4] __attribute__((section("__DATA_CONST,__const"))) = {"all", "ws"};
       const unsigned scoped = (&native_adreno_maint_scoped && native_adreno_maint_scoped != ~0u) ? native_adreno_maint_scoped : 0u;
+      const unsigned smode = (&native_adreno_impw_seed_skip && native_adreno_impw_seed_skip != ~0u) ? native_adreno_impw_seed_skip : 0u;
       for (unsigned slot = 0; slot < 2; ++slot) {
         const volatile uint64_t *o = native_adreno_obs3_stats[slot];
         if (!o[0]) continue;
-        char obs3[360];
+        char obs3[400];
         snprintf(obs3, sizeof obs3, obs3_fmt, obs3_tag[slot],
                  (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2],
                  (unsigned long long)o[3], (unsigned long long)o[4], (unsigned long long)o[5],
@@ -1681,7 +1651,8 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                  (unsigned long long)o[12], (unsigned long long)o[13], (unsigned long long)o[14],
                  (unsigned long long)o[15], (unsigned long long)o[16], (unsigned long long)o[17],
                  (unsigned long long)o[18], (unsigned long long)o[19], (unsigned long long)o[20],
-                 (unsigned long long)o[21], (unsigned long long)o[22], (unsigned long long)o[23], scoped);
+                 (unsigned long long)o[21], (unsigned long long)o[22], (unsigned long long)o[23], scoped,
+                 (unsigned long long)o[24], (unsigned long long)o[25], smode);
         at = put(out, at, cap, obs3, sizeof obs3);
       }
     }
