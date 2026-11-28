@@ -120,6 +120,8 @@ extern volatile uint32_t native_adreno_sync_audit[6] __attribute__((weak_import)
 extern volatile uint32_t native_adreno_maint_all __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_obs3_stats[2][24] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import));
+extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_state[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_fallbacks[8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_pool_zero[4] __attribute__((weak_import));
@@ -1661,12 +1663,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (&native_adreno_obs3_stats && native_adreno_obs3_stats[0][0]) {
       static const char obs3_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
         "[obs3 %s] sub=%llu/%llu/%llu inc=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
-        "skib=%llu/%llu/%llu/%llu ckib=%llu/%llu am=%llu ma=%llu mc=%llu pid=%llu";
+        "skib=%llu/%llu/%llu/%llu ckib=%llu/%llu am=%llu ma=%llu mc=%llu pid=%llu skip=%llu/%llu scoped=%u";
       static const char obs3_tag[2][4] __attribute__((section("__DATA_CONST,__const"))) = {"all", "ws"};
+      const unsigned scoped = (&native_adreno_maint_scoped && native_adreno_maint_scoped != ~0u) ? native_adreno_maint_scoped : 0u;
       for (unsigned slot = 0; slot < 2; ++slot) {
         const volatile uint64_t *o = native_adreno_obs3_stats[slot];
         if (!o[0]) continue;
-        char obs3[320];
+        char obs3[360];
         snprintf(obs3, sizeof obs3, obs3_fmt, obs3_tag[slot],
                  (unsigned long long)o[0], (unsigned long long)o[1], (unsigned long long)o[2],
                  (unsigned long long)o[3], (unsigned long long)o[4], (unsigned long long)o[5],
@@ -1675,9 +1678,21 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                  (unsigned long long)o[12], (unsigned long long)o[13], (unsigned long long)o[14],
                  (unsigned long long)o[15], (unsigned long long)o[16], (unsigned long long)o[17],
                  (unsigned long long)o[18], (unsigned long long)o[19], (unsigned long long)o[20],
-                 (unsigned long long)o[21]);
+                 (unsigned long long)o[21], (unsigned long long)o[22], (unsigned long long)o[23], scoped);
         at = put(out, at, cap, obs3, sizeof obs3);
       }
+    }
+    if (&native_legacy_c2_stats && (native_legacy_c2_stats[0] || native_legacy_c2_stats[1] ||
+                                    native_legacy_c2_stats[3] || native_legacy_c2_stats[5])) {
+      static const char c2_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[mfb c2] sfi=%llu sm=%llu/%llx col=%llu/%llu dsi=%llu/%llu err=0x%x";
+      const volatile uint64_t *c = native_legacy_c2_stats;
+      char c2[160];
+      snprintf(c2, sizeof c2, c2_fmt,
+               (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+               (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
+               (unsigned long long)c[7], (unsigned)c[6]);
+      at = put(out, at, cap, c2, sizeof c2);
     }
   }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
@@ -2760,9 +2775,10 @@ static const char *const log_group_arg[LogGroups] = {"log-gpu", "log-display", "
                                                      "log-sys"};
 static uint32_t log_group_on;
 // Tag prefixes by group, the first match wins ("gpu dcvs" before "gpu"); a tag in no list is a system row.
+static const char boot_log_tag_obs3[] __attribute__((section("__DATA_CONST,__const"))) = "obs3";
 static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"gpu dcvs", LogPower}, {"gpu", LogGpu}, {"ring", LogGpu}, {"ib]", LogGpu}, {"fence", LogGpu}, {"metal", LogGpu}, {"mfb", LogGpu},
-  {"bo ", LogGpu}, {"maint", LogGpu}, {"submit us", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
+  {boot_log_tag_obs3, LogGpu}, {"bo ", LogGpu}, {"maint", LogGpu}, {"submit us", LogGpu}, {"vm ", LogGpu}, {"import", LogGpu}, {"walk", LogGpu}, {"coherence", LogGpu},
   {"display", LogDisplay}, {"direct scanout", LogDisplay}, {"scanout", LogDisplay}, {"dpu", LogDisplay}, {"swap", LogDisplay},
   {"wifi", LogWifi}, {"qrtr", LogWifi},
   {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
