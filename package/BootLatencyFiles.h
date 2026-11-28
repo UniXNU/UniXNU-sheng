@@ -56,7 +56,11 @@ static const char bl_phase1_paths[][68] BL_DC_STR = {
  "/Users/Shared/unixnu-test/obs5/pipelines-obs5.log",
  "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.pf.json",
  "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.pf.json",
- "/Users/Shared/unixnu-test/obs5/phase1.obs5.pf.json"
+ "/Users/Shared/unixnu-test/obs5/phase1.obs5.pf.json",
+ "/private/var/tmp/NativeAdrenoMetal.trace/phase1.ws.cpuprof.json",
+ "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.cpuprof.json",
+ "/Users/Shared/unixnu-test/obs5/phase1.obs5.cpuprof.json",
+ "/Users/Shared/unixnu-test/obs5/phase1.obs5.im.json"
 };
 static const char bl_session_prefix[] BL_DC_STR = "/Users/Shared/unixnu-test/";
 static inline unsigned bl_phase1_limit(const char *path) {
@@ -70,8 +74,10 @@ static inline unsigned bl_phase1_limit(const char *path) {
   return 256*1024;
  if(!strcmp(path,bl_phase1_paths[12]) || !strcmp(path,bl_phase1_paths[13]) ||
     !strcmp(path,bl_phase1_paths[17]) || !strcmp(path,bl_phase1_paths[18]) ||
-    !strcmp(path,bl_phase1_paths[19]))
-  return 64*1024;
+    !strcmp(path,bl_phase1_paths[19]) || !strcmp(path,bl_phase1_paths[20]) ||
+    !strcmp(path,bl_phase1_paths[21]) || !strcmp(path,bl_phase1_paths[22]) ||
+    !strcmp(path,bl_phase1_paths[23]))
+  return 128*1024;
  if(!strcmp(path,bl_phase1_paths[14]) || !strcmp(path,bl_phase1_paths[15]))
   return 1024*1024;
  if(!strcmp(path,bl_phase1_paths[16]))

@@ -390,9 +390,14 @@ enum {DiagShots = 24, DiagBurst = 6, DiagBurstEvery = 10};
 extern volatile uint64_t native_gop_virtual __attribute__((weak_import));
 extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));   // direct scanout: the surface on screen into the boot memory
 extern uint32_t native_legacy_phase1_latch_snapshot(void *, uint32_t) __attribute__((weak_import));
-enum { Phase1DisplayCapacity = 32 + 8192 * 48 };
+extern uint32_t native_legacy_phase1_e1_snapshot(void *, uint32_t) __attribute__((weak_import));
+enum { Phase1DisplayCapacity = 32 + 32768 * 48, Phase1E1Capacity = 32 + 8192 * 48 };
 static void *phase1_display_data;
 static uint32_t phase1_display_size;
+static void *phase1_e1_data;
+static uint32_t phase1_e1_size;
+static const char phase1_e1_name[] __attribute__((section("__DATA_CONST,__const"))) = "kernel.phase1.e1.bin";
+static const char phase1_e1_note[] __attribute__((section("__DATA_CONST,__const"))) = "phase1-e1-budget";
 static uint8_t *shot_data[DiagShots];
 static uint32_t shot_time[DiagShots], shot_index[DiagShots], shot_w, shot_h, shot_taken, shot_first, shot_first_read, shots_kept;
 static void shot_tick(unsigned now) {
@@ -544,6 +549,7 @@ uint64_t boot_diag_scan(uint64_t budget) {
     return used;
   }
   phase1_display_size = 0;
+  phase1_e1_size = 0;
   unsigned phase1=0, diag=0, trace=0;
   PE_parse_boot_argn("phase1-obs",&phase1,sizeof phase1);
   PE_parse_boot_argn("diag",&diag,sizeof diag);
@@ -560,6 +566,18 @@ uint64_t boot_diag_scan(uint64_t budget) {
       }
     }
   }
+  if (phase1==1 && &native_legacy_phase1_e1_snapshot) {
+    if (!phase1_e1_data) phase1_e1_data = IOMallocAligned(Phase1E1Capacity, PAGE_SIZE);
+    if (phase1_e1_data) {
+      uint32_t n = native_legacy_phase1_e1_snapshot(phase1_e1_data, Phase1E1Capacity);
+      if (n && used + 24 + strlen(phase1_e1_name) + n <= budget) {
+        phase1_e1_size = n;
+        used += 24 + strlen(phase1_e1_name) + n;
+      } else if (n) {
+        note(phase1_e1_note, phase1_e1_name, (int)n);
+      }
+    }
+  }
   if (phase1==1 && diag!=1 && trace!=1) {
     vfs_context_t ctx=vfs_context_kernel();
     for (unsigned i=0;i<sizeof bl_phase1_paths/sizeof bl_phase1_paths[0];++i)
@@ -571,7 +589,7 @@ uint64_t boot_diag_scan(uint64_t budget) {
       if (used + cost > budget) continue;
       f->keep=1; used+=cost; ++boot_diag_files;
     }
-    return (boot_diag_files || phase1_display_size) ? used : 0;
+    return (boot_diag_files || phase1_display_size || phase1_e1_size) ? used : 0;
   }
   latency_size=0;
   if(!latency_data)latency_data=IOMallocAligned(LatencyCapacity,PAGE_SIZE);
@@ -703,7 +721,7 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   if (!chunk) return -1;
   vfs_context_t ctx = vfs_context_kernel();
   int rc = emit("M2VCACH1", 8, arg);
-  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + !!path_trace + vsync_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + !!phase1_display_size + shots_kept + !!cache_keep;
+  const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + !!path_trace + vsync_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + !!phase1_display_size + !!phase1_e1_size + shots_kept + !!cache_keep;
   if (!rc) rc = emit(&root_len, 4, arg);
   if (!rc) rc = emit("/", 1, arg);
   if (!rc) rc = emit(&count, 4, arg);
@@ -733,6 +751,13 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
     for(uint32_t at=0;at<phase1_display_size && !rc;) {
       uint32_t n=phase1_display_size-at;if(n>65536)n=65536;
       rc=emit((const char *)phase1_display_data+at,n,arg);at+=n;
+    }
+  }
+  if(!rc && phase1_e1_size) {
+    rc=put_head(emit,arg,phase1_e1_name,0100644,0,0,phase1_e1_size);
+    for(uint32_t at=0;at<phase1_e1_size && !rc;) {
+      uint32_t n=phase1_e1_size-at;if(n>65536)n=65536;
+      rc=emit((const char *)phase1_e1_data+at,n,arg);at+=n;
     }
   }
   if (!rc && rings_keep) {

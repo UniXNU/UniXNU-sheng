@@ -122,6 +122,7 @@ extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import))
 extern volatile uint64_t native_adreno_obs3_stats[2][24] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_maint_scoped __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_state[12] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_pool_fallbacks[8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_pool_zero[4] __attribute__((weak_import));
@@ -1693,6 +1694,18 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
                (unsigned long long)c[7], (unsigned)c[6]);
       at = put(out, at, cap, c2, sizeof c2);
+    }
+    if (&native_legacy_e1_stats && native_legacy_e1_stats[1]) {
+      static const char e1_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[mfb e1] mode=%llu q=%llu r0=%llu r1=%llu z=%llu fb=%llu cont=%llu/%lluus/%lluus early=%llu sw=%lluus gw=%lluus";
+      const volatile uint64_t *e = native_legacy_e1_stats;
+      char e1[200];
+      snprintf(e1, sizeof e1, e1_fmt,
+               (unsigned long long)e[0], (unsigned long long)e[1], (unsigned long long)e[2],
+               (unsigned long long)e[3], (unsigned long long)e[4], (unsigned long long)e[5],
+               (unsigned long long)e[6], (unsigned long long)e[7], (unsigned long long)e[8],
+               (unsigned long long)e[9], (unsigned long long)e[10], (unsigned long long)e[11]);
+      at = put(out, at, cap, e1, sizeof e1);
     }
   }
   // CPU clusters and L3 as voted (CpuFreqProbe, refreshed every round) and the GPU's initial HFI perf/bandwidth vote.
