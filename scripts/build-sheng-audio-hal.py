@@ -55,3 +55,6 @@ detail = subprocess.run(['codesign', '--display', '--verbose=4', str(bundle)], c
 cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M).group(1)
 (out / 'trust.json').write_text(json.dumps({'cdhash': cdhash}, indent=2) + '\n')
 print(f'{bundle} CDHash {cdhash}')
+
+# Retire any settings-bundle manifest from an earlier local build.
+(out / 'extra-bundles.json').write_text('[]\n')

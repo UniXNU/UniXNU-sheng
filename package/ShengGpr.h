@@ -37,6 +37,17 @@ int gpr_decode(const uint8_t *in, uint32_t length, GprPacket *p);
 /* A basic result's {opcode, status}; returns 0 when the packet is one. */
 int gpr_basic_result(const GprPacket *p, uint32_t *opcode, uint32_t *status);
 
+/* Value-only request identity, safe to keep after the transmit buffer is reused. */
+typedef struct {
+    uint32_t src_domain, dst_domain, src_port, dst_port, token, opcode, expected_opcode;
+} GprCommand;
+enum {GprUnmatched = 0, GprMatchedResponse = 1, GprMatchedBasic = 2};
+/* Returns GprOk, or a decode error. expected_opcode must be nonzero. */
+int gpr_command_init(GprCommand *c, const uint8_t *request, uint32_t length, uint32_t expected_opcode);
+/* Reversed domains/ports and token must all match. A basic result must name the original command.
+ * This checks identity, not success: the caller must check the response status and kind. */
+int gpr_command_matches(const GprCommand *c, const GprPacket *p);
+
 /* Asking the APM whether the framework is ready: one query in flight; a "not ready" answer or a timeout lets the owner ask again after
  * its retry pause, up to max_queries. */
 enum {SpfIdle, SpfWaiting, SpfReady, SpfGaveUp};

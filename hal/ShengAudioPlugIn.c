@@ -20,6 +20,7 @@
 #include <string.h>
 #include <os/log.h>
 #include "ShengAudioAbi.h"
+#include "ShengAudioVolume.h"
 
 enum {kPlugIn = kAudioObjectPlugInObject, kDevice = 2, kOutStream = 3, kInStream = 4, kVolume = 5};
 #define kPlugInBundleID "org.unixnu.sheng.audio"
@@ -41,7 +42,7 @@ static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static int16_t *gOut, *gIn;
 static UInt32 gIoUsers;
-static Float32 gVolume = 1.0f;   // the volume control's scalar (slider position)
+static _Atomic(Float32) gVolume = 1.0f;   // the volume control's scalar (slider position)
 static Float64 gHostTicksPerFrame;
 static void setHostClock(void);
 
@@ -54,7 +55,10 @@ static int mapType(uint32_t type, void **out) {
     return 0;
 }
 static int connectService(void) {
-    if (gControl) return 0;
+    if (gControl) {
+        __atomic_store_n(&gControl->effects_mode, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(SHENG_AUDIO_CLASS));
     if (!service) return -1;
     kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &gConnect);
@@ -67,6 +71,7 @@ static int connectService(void) {
     ShengAudioControl *c = control;
     if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) {IOServiceClose(gConnect); gConnect = 0; return -1;}
     gOut = out; gIn = in; gControl = c;
+    __atomic_store_n(&c->effects_mode, 0, __ATOMIC_RELEASE);
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     setHostClock();
     return 0;
@@ -158,6 +163,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     keepImageResident();
     (void)d;
     gHost = host;
+    // Retired generic effects never restore the legacy ShengEffectsMode preference.
     pthread_mutex_lock(&gLock);
     const int connected = connectService();
     pthread_mutex_unlock(&gLock);
@@ -201,17 +207,26 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef d, AudioObjectID o
     return HasProperty(d, o, pid, a) ? 0 : kAudioHardwareUnknownPropertyError;
 }
 
-// The output volume spans kMinDb..0 dB on a squared curve over the scalar (loud in the middle, fine steps near the bottom); scalar 0
-// mutes. The audio server maps its user volume onto this range: a -96 dB floor made a third of full volume -56 dB (i532), a linear
-// -40 dB range still -26 dB (i533, quiet); now it is -16 dB.
-static const Float32 kMinDb = -36.0f;
-static Float32 toDb(Float32 scalar) {const Float32 r = 1.0f - (scalar < 0 ? 0 : scalar > 1 ? 1 : scalar); return kMinDb * r * r;}
-static Float32 toScalar(Float32 db) {return db <= kMinDb ? 0.0f : db >= 0 ? 1.0f : 1.0f - sqrtf(db / kMinDb);}
-static Float32 gain(void) {return gVolume <= 0.0f ? 0.0f : powf(10.0f, toDb(gVolume) / 20.0f);}
+// Board-specific quiet range and the normalized stock speaker curve. Scalar zero mutes.
+static const Float32 kMinDb = SHENG_VOLUME_MIN_DB;
+static Float32 toDb(Float32 scalar) { return sheng_volume_to_db(scalar); }
+static Float32 toScalar(Float32 db) { return sheng_volume_to_scalar(db); }
+static Float32 gain(void) {Float32 v=atomic_load(&gVolume);return v<=0?0:powf(10.0f,toDb(v)/20.0f);}
 
 static OSStatus setProperty(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 size, const void *data) {
+    if (o == kDevice && a->mSelector == SHENG_AUDIO_EFFECTS_PROPERTY) {
+        if(size != sizeof(CFPropertyListRef) || !data) return kAudioHardwareBadPropertySizeError;
+        CFPropertyListRef value=*(CFPropertyListRef const *)data;
+        Float64 raw=-1;
+        if(!value || CFGetTypeID(value)!=CFNumberGetTypeID() || !CFNumberGetValue((CFNumberRef)value,kCFNumberFloat64Type,&raw) || raw!=0)
+            return kAudioHardwareIllegalOperationError;
+        // Advertised read-only; direct legacy zero writes are harmless compatibility no-ops.
+        // No storage, notifications or effect activation (including Dolby) is implied.
+        return 0;
+    }
     if (o == kVolume && size >= sizeof(Float32)) {
         Float32 v = *(const Float32 *)data;
+        if (!isfinite(v)) return kAudioHardwareIllegalOperationError;
         if (a->mSelector == kAudioLevelControlPropertyDecibelValue) v = toScalar(v);
         else if (a->mSelector != kAudioLevelControlPropertyScalarValue) return kAudioHardwareUnknownPropertyError;
         gVolume = v < 0 ? 0 : v > 1 ? 1 : v;
@@ -251,6 +266,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t 
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef d, AudioObjectID o, pid_t pid, const AudioObjectPropertyAddress *a,
                                     UInt32 qs, const void *q, UInt32 *size) {
+    if(o==kDevice && a->mSelector==SHENG_AUDIO_EFFECTS_PROPERTY) {*size=sizeof(CFPropertyListRef);return 0;}
     UInt8 scratch[1024];
     UInt32 written = 0;
     OSStatus r = GetPropertyData(d, o, pid, a, qs, q, sizeof scratch, &written, scratch);
@@ -272,6 +288,18 @@ static UInt32 objects(AudioObjectID o, AudioObjectPropertyScope scope, AudioObje
 static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *a, UInt32 qs, const void *q, UInt32 inDataSize,
                              UInt32 *outDataSize, void *outData) {
     const AudioObjectPropertySelector s = a->mSelector;
+    if(o==kDevice && s==SHENG_AUDIO_EFFECTS_PROPERTY) {
+        if(inDataSize<sizeof(CFPropertyListRef))return kAudioHardwareBadPropertySizeError;
+        int mode=0; // Only the retired generic effects' bypass state; no Dolby capability claim.
+        CFNumberRef value=CFNumberCreate(NULL,kCFNumberIntType,&mode);
+        if(!value)return kAudioHardwareUnspecifiedError;
+        *(CFPropertyListRef *)outData=value;*outDataSize=sizeof value;return 0;
+    }
+    if(o==kDevice && s==kAudioObjectPropertyCustomPropertyInfoList) {
+        if(inDataSize < sizeof(AudioServerPlugInCustomPropertyInfo))return kAudioHardwareBadPropertySizeError;
+        *(AudioServerPlugInCustomPropertyInfo *)outData=(AudioServerPlugInCustomPropertyInfo){SHENG_AUDIO_EFFECTS_PROPERTY,kAudioServerPlugInCustomPropertyDataTypeCFPropertyList,kAudioServerPlugInCustomPropertyDataTypeNone};
+        *outDataSize=sizeof(AudioServerPlugInCustomPropertyInfo);return 0;
+    }
     // Lists every object answers, empty here: custom properties ('cust'), and on the plug-in its boxes and clock devices. The audio
     // server's device manager reads them for each new device and drops a device whose answer is an unknown-property error (i525).
     if (o <= kVolume && (s == kAudioObjectPropertyCustomPropertyInfoList || ((s == kAudioPlugInPropertyBoxList ||
@@ -639,7 +667,7 @@ static void noteThread(ShengAudioDiag *diag) {
     } else diag->io_tc = -1;
     mach_port_deallocate(mach_task_self(), self);
 }
-static inline int16_t toS16(Float32 v) {v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);}
+// Quantization uses a deterministic per-frame seed; IO contexts share no PRNG state.
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
@@ -661,7 +689,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = gain();
+        const Float32 targetGain = gain();
+        __atomic_store_n(&gControl->volume_gain_q24,(uint32_t)(targetGain*(1u<<24)),__ATOMIC_RELEASE);
+        static _Thread_local Float32 previousGain = -1.0f;
+        if(previousGain < 0) previousGain=targetGain;
+        const Float32 startGain=previousGain;
+        previousGain=frames>=480?targetGain:startGain+(targetGain-startGain)*(Float32)frames/480.0f;
         Float32 peak = 0;
         for (UInt32 i = 0; i < 2 * frames; ++i) {const Float32 v = fabsf(src[i]); if (v > peak) peak = v;}
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
@@ -684,8 +717,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         }
         for (UInt32 i = 0; i < frames; ++i, ++t) {
             int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            const Float32 ramp=(Float32)(i+1)/480.0f;
+            const Float32 g=ramp>=1?targetGain:startGain+(targetGain-startGain)*ramp;
+            const uint32_t seed=sheng_audio_hash((uint32_t)t ^ (uint32_t)(t>>32) ^ client);
+            dst[0]=sheng_audio_quantize(dst[0]/32767.0f+src[2*i]*g,seed,src[2*i]!=0 && g>0);
+            dst[1]=sheng_audio_quantize(dst[1]/32767.0f+src[2*i+1]*g,seed^0x9e3779b9u,src[2*i+1]!=0 && g>0);
         }
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
