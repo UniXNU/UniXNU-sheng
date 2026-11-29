@@ -67,6 +67,7 @@ LEGACY_MACOS_FAMILY = {
     'setColorRemapMode': ('set_color_remap_mode', 'IOReturn setColorRemapMode(uint32_t)'),
     'getColorRemapMode': ('get_color_remap_mode', 'IOReturn getColorRemapMode(uint32_t *)'),
     'swapSetColorMatrix': ('swap_set_color_matrix', 'IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)'),
+    'finfoSupportIOSharedQueue': ('finfo_support_io_shared_queue', 'bool finfoSupportIOSharedQueue()'),
 }
 
 

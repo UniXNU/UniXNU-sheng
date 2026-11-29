@@ -27,7 +27,11 @@ if [ -s /private/var/ngpu/test/share/graphics-comparison ]; then
     /private/var/ngpu/test/bin/gpu-scene --reset-session
     /bin/sleep 15
     if [ "$(/bin/cat /private/var/ngpu/test/share/graphics-comparison)" = shader-cache ]; then
-        /usr/bin/open '/Library/GPUBundles/Shader Cache.app'
+        if [ -d '/System/Library/Extensions/Shader Cache.app' ]; then
+            /usr/bin/open '/System/Library/Extensions/Shader Cache.app'
+        else
+            /usr/bin/open '/Library/GPUBundles/Shader Cache.app'
+        fi
         /bin/sleep 900
         exit 0
     fi
