@@ -1408,7 +1408,9 @@ void publishMetal() {
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     gMetalStage = 4;
-    if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
+    IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+    if (!attachParent) attachParent = IOService::getPlatform();
+    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
     gMetalRegistered = 1;
     gMetalStage = 5;
