@@ -43,7 +43,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: f5c9e727fa7fcbe3aab5673187c5182e5394e61f # firmware_tools staging and merged macOS/component fixes
+          ref: 47657585ad2b357de7d544e7bd94057d0cef6c13 # merged UniXNU #332 GPU/memory/display fixes and docs
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
