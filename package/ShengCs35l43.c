@@ -7,9 +7,9 @@ static void u(P *p, uint32_t reg, uint32_t mask, uint32_t value) {if (p->n < CS3
 static void r(P *p, uint32_t reg) {if (p->n < CS35_MAX_STEPS) p->p[p->n++] = (Cs35Step){Cs35Read, reg, 0, 0};}
 static void d(P *p, uint32_t ms) {if (p->n < CS35_MAX_STEPS) p->p[p->n++] = (Cs35Step){Cs35DelayMs, 0, 0, ms};}
 
-unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+static void board_init(P *program)
 {
-    P p = {out, 0};
+    P p = *program;
     r(&p, CS35_DEVID);
     r(&p, CS35_REVID);
     /* Errata the vendor applies after reset. */
@@ -28,6 +28,13 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     u(&p, CS35_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24);
     u(&p, CS35_VPBR_CONFIG, 0x00ffff1fu, 0u << 21 | 0u << 19 | 0u << 16 | 5u << 12 | 3u << 8 | 8u);
     u(&p, CS35_BLOCK_ENABLES2, 0x1000u, 0x1000u);
+    *program = p;
+}
+
+unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+{
+    P p = {out, 0};
+    board_init(&p);
     /* Serial port: I2S, clock and frame from the SoC, 16-bit slots and words, 48 kHz. */
     u(&p, CS35_ASP_CONTROL2, 0xff000000u | 0x700u | 0x40u | 0x10u | 0x4u | 0x1u, 16u << 24 | 2u << 8);
     u(&p, CS35_ASP_DATA_CONTROL5, 0x3fu, 16u);
@@ -45,6 +52,59 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     u(&p, CS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
     u(&p, CS35_AMP_GAIN, 0x3e0u, CS35_GAIN_DB << 5);
     u(&p, CS35_AMP_CTRL, 0x7u, 4u);
+    return p.n;
+}
+
+unsigned cs35_stock_transport_program(Cs35Step *out, unsigned rx1, unsigned rx2, unsigned gain)
+{
+    if (!out || rx1 > 3 || rx2 != rx1 + 4 || gain != CS35_GAIN_DB) return 0;
+    P p = {out, 0};
+    /* All later work, including failed/partial firmware loads, stays silent. */
+    u(&p, CS35_BLOCK_ENABLES, 1u, 0);
+    w(&p, CS35_GLOBAL_ENABLES, 0);
+    u(&p, CS35_DACPCM1_INPUT, 0x3fu, 0);
+    u(&p, CS35_ASP_ENABLES1, 0x3000fu, 0);
+    board_init(&p);
+    /* Manufacturer hw_params: channels > 2 selects DSP_A, NB_NF, slave.
+     * Word length and physical container width are distinct. */
+    u(&p, CS35_ASP_CONTROL2, 0xffff0755u, 32u << 24 | 32u << 16);
+    u(&p, CS35_ASP_DATA_CONTROL5, 0x3fu, 24);
+    u(&p, CS35_ASP_DATA_CONTROL1, 0x3fu, 24);
+    u(&p, CS35_GLOBAL_SAMPLE_RATE, 0x1fu, 3);
+    /* 4 * 48000 * 32 = 6144000 Hz; vendor PLL table entry 0x28. */
+    u(&p, CS35_REFCLK_INPUT, 0x800u, 0x800u);
+    u(&p, CS35_REFCLK_INPUT, 0x7e0u, 0x28u << 5);
+    u(&p, CS35_REFCLK_INPUT, 0x10u, 0);
+    u(&p, CS35_REFCLK_INPUT, 7u, 0);
+    u(&p, CS35_REFCLK_INPUT, 0x800u, 0);
+    u(&p, CS35_REFCLK_INPUT, 0x10u, 0x10u);
+    w(&p, CS35_FS_MON_0, 18u | 33u << 12);
+    /* DSP sensor inputs follow dsp_init. PCM remains Zero until qualification. */
+    const uint32_t sources[] = {0x08u, 0x09u, 0x29u, 0x19u, 0x18u, 0x28u};
+    for (unsigned i = 0; i < 6; ++i) w(&p, 0x4c40u + 4u * i, sources[i]);
+    u(&p, CS35_ASP_FRAME_CONTROL5, 0x3f3fu, rx1 | rx2 << 8);
+    u(&p, CS35_AMP_GAIN, 0x3e0u, gain << 5);
+    u(&p, CS35_AMP_CTRL, 7u, 4);
+    return p.n;
+}
+
+unsigned cs35_stock_amp_program(Cs35Step *out, const Cs35StockAmp *s)
+{
+    if (!s || s->noise_gate > 0x3fff || s->dre > 1 || s->tx_mask > 15) return 0;
+    uint32_t slots = 0, enabled = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (s->tx_slots[i] > 7 || (s->tx_sources[i] != 0 && s->tx_sources[i] != 0x36)) return 0;
+        slots |= s->tx_slots[i] << (8 * i);
+        if (s->tx_sources[i]) enabled |= 1u << i;
+    }
+    if (enabled != s->tx_mask) return 0;
+    const unsigned n = cs35_stock_transport_program(out, s->rx1, s->rx2, s->gain);
+    if (!n || n + 7 > CS35_MAX_STEPS) return 0;
+    P p = {out, n};
+    for (unsigned i = 0; i < 4; ++i) u(&p, 0x4c20 + 4 * i, 0x3f, s->tx_sources[i]);
+    u(&p, 0x4810, 0x3f3f3f3f, slots);
+    u(&p, 0x6808, 0x3fff, s->noise_gate);
+    u(&p, CS35_BLOCK_ENABLES2, 0x100000, s->dre << 20);
     return p.n;
 }
 
