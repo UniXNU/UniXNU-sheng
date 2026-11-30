@@ -56,6 +56,7 @@ uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
+bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
 }
 
 namespace {
@@ -174,6 +175,25 @@ void sampleDomains() {
     }
 }
 
+uint32_t gBoostSnapSeq = 0;
+ShengThermalBoostSnapshot gBoostSnap = {};
+
+void publishBoostSnapshot(uint32_t sampleCount) {
+    uint64_t doneNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
+    const uint32_t seq = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gBoostSnapSeq, seq + 1u, __ATOMIC_RELEASE);
+    gBoostSnap.sample_ns = doneNs;
+    gBoostSnap.period_ms = gPeriodMs;
+    gBoostSnap.sample_count = sampleCount;
+    gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
+    for (unsigned d = 0; d < 3; ++d) {
+        gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
+        gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
+    }
+    __atomic_store_n(&gBoostSnapSeq, seq + 2u, __ATOMIC_RELEASE);
+}
+
 void samplerThread(void *, wait_result_t) {
     for (;;) {
         IOSleep(gPeriodMs);
@@ -183,12 +203,30 @@ void samplerThread(void *, wait_result_t) {
 
 }  // namespace
 
+extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
+    if (!out) return false;
+    for (unsigned tries = 0; tries < 8; ++tries) {
+        const uint32_t s1 = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_ACQUIRE);
+        if (s1 == 0 || (s1 & 1u)) continue;
+        const ShengThermalBoostSnapshot copy = gBoostSnap;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2 = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_ACQUIRE);
+        if (s1 == s2 && copy.sample_count != 0 && copy.sample_ns != 0) {
+            *out = copy;
+            return true;
+        }
+    }
+    return false;
+}
+
 extern "C" void sheng_thermal_sample(void) {
     if (!gReady || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
     sampleTemperatures();
     sampleDomains();
-    native_thermal_info[1] = native_thermal_info[1] + 1;
+    const uint32_t count = native_thermal_info[1] + 1;
+    native_thermal_info[1] = count;
     native_thermal_info[0] = 2;
+    publishBoostSnapshot(count);
     __atomic_clear(&gBusy, __ATOMIC_RELEASE);
 }
 

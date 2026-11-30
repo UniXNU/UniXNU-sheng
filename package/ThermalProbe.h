@@ -222,4 +222,15 @@ static inline unsigned thermal_row_raw(char *row, unsigned size, unsigned contro
         n = mc[s] == THERMAL_NONE ? thermal_put(row, n, size, " -") : thermal_put(row, n, size, " %d", mc[s] / 100);
     return n;
 }
+
+/* Consistent thermal snapshot published by ThermalProbe after each completed sample for CPU Turbo admission. */
+typedef struct {
+    uint64_t sample_ns;     /* completion timestamp in nanoseconds (mach_absolute_time -> ns) */
+    uint32_t period_ms;     /* sampler period in ms (0 if one-shot) */
+    uint32_t sample_count;  /* monotonic completed sample counter */
+    uint32_t over_any;      /* non-zero if any TSENS controller reported upper/critical over-temp */
+    int32_t  cpu_mc[3];     /* hottest millidegrees for d0, d1, d2 (THERMAL_NONE when unavailable) */
+    uint32_t lmh_pending[3];/* 0 clear, 1 pending, 2 GIC distributor unmapped/unknown */
+} ShengThermalBoostSnapshot;
+
 #endif
