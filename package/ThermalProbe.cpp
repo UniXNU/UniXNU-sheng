@@ -193,9 +193,13 @@ extern "C" void sheng_thermal_sample(void) {
 }
 
 extern "C" void sheng_thermal_probe(void) {
-    unsigned mode = 0, periodMs = 0;
-    PE_parse_boot_argn("thermal", &mode, sizeof(mode));
+    unsigned mode = 0, periodMs = 0, cpufreqBoost = 0;
+    const bool hasThermal = PE_parse_boot_argn("thermal", &mode, sizeof(mode)) != 0;
     PE_parse_boot_argn("thermal-ms", &periodMs, sizeof(periodMs));
+    if (!hasThermal && PE_parse_boot_argn("cpufreq-boost", &cpufreqBoost, sizeof(cpufreqBoost)) && cpufreqBoost) {
+        mode = 1;
+        if (!periodMs) periodMs = 200;
+    }
     if (!mode || gReady || native_thermal_info[0]) return;
     native_thermal_info[2] = (mode & 0xff) | periodMs << 8;
     for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {
