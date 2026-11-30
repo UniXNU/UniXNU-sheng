@@ -274,6 +274,7 @@ ramdisk_max_bytes = 199229440
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 "target" = "macos27"
 "build" = "26C5035r"
+"focus_pen" = true
 # The Adreno Metal plugin (macos27 build) in the payload's addon, with the boot shim: the kernel writes it to /Library/GPUBundles.
 "gpu_addon" = true
 # The macOS seed keeps the Data template's owners, so it is made as root (runtime.py prints the command).
