@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build the sheng native Focus Pen addon layer; does not install or operate Bluetooth."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, env=None):
+    subprocess.run([str(arg) for arg in args], check=True, env=env)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def parse_version(text):
+    parts = [int(p) for p in re.findall(r'\d+', text or '')]
+    return tuple(parts[:2]) if len(parts) >= 2 else (parts[0], 0) if parts else (0, 0)
+
+
+def probe_sdk(developer_dir=None):
+    env = os.environ.copy()
+    if developer_dir:
+        env['DEVELOPER_DIR'] = str(developer_dir)
+    try:
+        sdk_path = subprocess.check_output(
+            ['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True, env=env, stderr=subprocess.DEVNULL
+        ).strip()
+        sdk_ver = subprocess.check_output(
+            ['xcrun', '--sdk', 'macosx', '--show-sdk-version'], text=True, env=env, stderr=subprocess.DEVNULL
+        ).strip()
+        return dict(developer_dir=str(developer_dir) if developer_dir else env.get('DEVELOPER_DIR'),
+                    sdk_path=sdk_path, sdk_version=sdk_ver, version_tuple=parse_version(sdk_ver), env=env)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+
+
+def detect_live_activity_sdk(explicit_dir=None, mode='auto'):
+    if mode == 'off':
+        return None
+    candidates = []
+    if explicit_dir:
+        candidates.append(explicit_dir)
+    if os.environ.get('SHENG_PEN_SDK_DEVELOPER_DIR'):
+        candidates.append(os.environ['SHENG_PEN_SDK_DEVELOPER_DIR'])
+    candidates.append(None)  # Active DEVELOPER_DIR / xcode-select
+    for fixed in (
+        '/Applications/Xcode-beta.app/Contents/Developer',
+        '/Applications/Xcode 27.3 beta 2.app/Contents/Developer',
+        '/Applications/Xcode 27.3 beta.app/Contents/Developer',
+        '/Applications/Xcode-27.3.app/Contents/Developer',
+        '/Applications/Xcode_27.3.app/Contents/Developer',
+    ):
+        candidates.append(fixed)
+    apps = Path('/Applications')
+    if apps.is_dir():
+        for app_bundle in sorted(apps.glob('Xcode*.app'), reverse=True):
+            candidates.append(str(app_bundle / 'Contents/Developer'))
+    seen = set()
+    for candidate in candidates:
+        key = candidate or '<default>'
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate and not Path(candidate).is_dir():
+            continue
+        info = probe_sdk(candidate)
+        if info and info['version_tuple'] >= (27, 3):
+            return info
+    if mode == 'on':
+        raise SystemExit('error: --live-activity=on requested, but no macOS 27.3+ SDK was found '
+                         '(set SHENG_PEN_SDK_DEVELOPER_DIR or --sdk-developer-dir)')
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', required=True, type=Path, help='Empty destination for the addon layer')
+    parser.add_argument('--target', choices=('arm64e-apple-macos27.0', 'arm64-apple-macos27.0'),
+                        default='arm64e-apple-macos27.0', help='arm64 is for host checks only')
+    parser.add_argument('--live-activity', choices=('auto', 'on', 'off'), default='auto',
+                        help='Build macOS 27.3+ Live Activity (.appex) when a 27.3+ SDK is available; '
+                             'otherwise fall back cleanly to the AppKit floating capsule')
+    parser.add_argument('--sdk-developer-dir', default=None,
+                        help='Optional Xcode 27.3+ Contents/Developer path used only for the Live Activity app/extension')
+    args = parser.parse_args()
+    out = args.out.resolve()
+    if out.exists() and any(out.iterdir()):
+        parser.error('output directory must be empty; never reuse a partially built addon')
+    out.mkdir(parents=True, exist_ok=True)
+    bin_dir = out / 'bin'
+    app = out / 'Applications/Xiaomi Pen.app'
+    resources = app / 'Contents/Resources'
+    app_bin = app / 'Contents/MacOS'
+    daemons, agents = out / 'Library/LaunchDaemons', out / 'Library/LaunchAgents'
+    for directory in (bin_dir, resources, app_bin, daemons, agents):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    common = ('xcrun', '--sdk', 'macosx', 'clang', '-target', args.target, '-O2', '-Wall', '-Wextra', '-Werror')
+    pressure = bin_dir / 'unixnu-focus-pen'
+    run(*common, '-std=c11', '-framework', 'IOKit', '-framework', 'CoreFoundation',
+        ROOT / 'scripts/focus-pen.c', '-o', pressure)
+
+    executable = app_bin / 'xiaomi-pen-status'
+    la_sdk = detect_live_activity_sdk(args.sdk_developer_dir, args.live_activity)
+    live_activity_enabled = la_sdk is not None
+    appex = None
+    if live_activity_enabled:
+        la_env = la_sdk['env']
+        la_dir = ROOT / 'scripts/pen/liveactivity'
+        with tempfile.TemporaryDirectory(prefix='sheng-pen-la-') as tmp:
+            tmp_path = Path(tmp)
+            app_obj = tmp_path / 'xiaomi-pen-status.o'
+            bridge_obj = tmp_path / 'PenLiveActivityBridge.o'
+            run('xcrun', '--sdk', 'macosx', 'clang', '-target', args.target, '-O2',
+                '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-DSHENG_PEN_LIVE_ACTIVITY=1',
+                '-c', ROOT / 'scripts/pen/xiaomi-pen-status.m', '-o', app_obj, env=la_env)
+            run('xcrun', '--sdk', 'macosx', 'swiftc', '-target', args.target, '-O', '-wmo',
+                '-parse-as-library', '-emit-object',
+                la_dir / 'PenDockAttributes.swift', la_dir / 'PenLiveActivityBridge.swift',
+                '-o', bridge_obj, env=la_env)
+            run('xcrun', '--sdk', 'macosx', 'swiftc', '-target', args.target, '-O',
+                app_obj, bridge_obj,
+                '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth', '-framework', 'IOKit',
+                '-Xlinker', '-weak_framework', '-Xlinker', 'ActivityKit',
+                '-Xlinker', '-weak_framework', '-Xlinker', 'SwiftUI',
+                '-Xlinker', '-rpath', '-Xlinker', '/usr/lib/swift',
+                '-o', executable, env=la_env)
+        appex = app / 'Contents/PlugIns/XiaomiPenLiveActivity.appex'
+        appex_bin = appex / 'Contents/MacOS'
+        appex_bin.mkdir(parents=True, exist_ok=True)
+        appex_target = args.target.replace('macos27.0', 'macos27.3')
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-target', appex_target, '-O',
+            '-parse-as-library', '-application-extension',
+            '-framework', 'WidgetKit', '-framework', 'SwiftUI', '-framework', 'ActivityKit',
+            la_dir / 'PenDockAttributes.swift', la_dir / 'XiaomiPenLiveActivityWidget.swift',
+            '-o', appex_bin / 'XiaomiPenLiveActivity', env=la_env)
+        appex_info = dict(
+            CFBundleIdentifier='org.unixnu.xiaomi-pen-status.live-activity',
+            CFBundleName='XiaomiPenLiveActivity',
+            CFBundleDisplayName='Xiaomi Pen Live Activity',
+            CFBundleExecutable='XiaomiPenLiveActivity',
+            CFBundleInfoDictionaryVersion='6.0',
+            CFBundlePackageType='XPC!',
+            CFBundleSupportedPlatforms=['MacOSX'],
+            CFBundleVersion='6',
+            CFBundleShortVersionString='0.6',
+            LSMinimumSystemVersion='27.3',
+            NSExtension=dict(NSExtensionPointIdentifier='com.apple.widgetkit-extension'),
+        )
+        (appex / 'Contents/Info.plist').write_bytes(plistlib.dumps(appex_info))
+    else:
+        run(*common, '-fobjc-arc', '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth', '-framework', 'IOKit',
+            ROOT / 'scripts/pen/xiaomi-pen-status.m', '-o', executable)
+
+    info = dict(CFBundleIdentifier='org.unixnu.xiaomi-pen-status', CFBundleName='Xiaomi Pen',
+                CFBundleDisplayName='Xiaomi Pen', CFBundleExecutable='xiaomi-pen-status',
+                CFBundlePackageType='APPL', CFBundleVersion='6', CFBundleShortVersionString='0.6',
+                CFBundleIconFile='AppIcon', NSHighResolutionCapable=True,
+                LSMinimumSystemVersion='27.0', LSUIElement=True,
+                NSBluetoothAlwaysUsageDescription='连接磁吸位置检测到的小米焦点触控笔，接收笔压和按键。')
+    if live_activity_enabled:
+        info['NSSupportsLiveActivities'] = True
+    (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    shutil.copy2(ROOT / 'scripts/pen/assets/AppIcon.icns', resources / 'AppIcon.icns')
+    source_dir = resources / 'Source'
+    source_dir.mkdir()
+    (source_dir / 'scripts').mkdir()
+    shutil.copytree(ROOT / 'scripts/pen', source_dir / 'scripts/pen',
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    for name in ('README.md', 'UPSTREAM.json'):
+        shutil.copy2(ROOT / 'scripts/pen' / name, resources / name)
+    shutil.copytree(ROOT / 'scripts/pen/licenses', resources / 'licenses')
+    shutil.copy2(Path(__file__), source_dir / 'scripts' / Path(__file__).name)
+    shutil.copy2(ROOT / 'scripts/focus-pen.c', source_dir / 'scripts/focus-pen.c')
+    motion_header = ROOT / 'drivers/ShengHidInput/PenMotion.h'
+    motion_source = source_dir / 'drivers/ShengHidInput'
+    motion_source.mkdir(parents=True)
+    shutil.copy2(motion_header, motion_source / motion_header.name)
+    settings_header = motion_header.with_name('PenMotionSettings.h')
+    shutil.copy2(settings_header, motion_source / settings_header.name)
+    ble_header = motion_header.with_name('PenBlePressure.h')
+    if ble_header.is_file():
+        shutil.copy2(ble_header, motion_source / ble_header.name)
+
+    # Native clients require system Bluetooth permissions, qualified on the target separately.
+    # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
+    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        '--identifier', 'org.unixnu.focus-pen', pressure)
+    if appex is not None:
+        run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+            '--identifier', 'org.unixnu.xiaomi-pen-status.live-activity', appex)
+    run('codesign', '--force', '--sign', '-', '--pagesize', '4096',
+        '--entitlements', ROOT / 'scripts/pen/status.entitlements', app)
+    verify_targets = [pressure, app] + ([appex] if appex is not None else [])
+    for target in verify_targets:
+        run('codesign', '--verify', '--strict', target)
+
+    daemon = dict(Label='org.unixnu.focus-pen', RunAtLoad=True, KeepAlive=True, ThrottleInterval=30,
+                  ProgramArguments=['/private/var/ngpu/bin/unixnu-focus-pen'])
+    agent = dict(Label='org.unixnu.xiaomi-pen-status', RunAtLoad=True, ThrottleInterval=30,
+                 LimitLoadToSessionType='Aqua',
+                 ProgramArguments=['/Applications/Xiaomi Pen.app/Contents/MacOS/xiaomi-pen-status', '--menu'])
+    (daemons / 'org.unixnu.focus-pen.plist').write_bytes(plistlib.dumps(daemon))
+    (agents / 'org.unixnu.xiaomi-pen-status.plist').write_bytes(plistlib.dumps(agent))
+
+    extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
+    sources = [ROOT / 'scripts/focus-pen.c', Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
+    files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
+    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status']
+    if live_activity_enabled:
+        runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
+    manifest = dict(
+        version=2,
+        target=args.target,
+        source_sha256=sources,
+        file_sha256=files,
+        runtime_identifiers=runtime_ids,
+        live_activity_enabled=live_activity_enabled,
+        live_activity_sdk=la_sdk['sdk_path'] if live_activity_enabled else None,
+        live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
+        live_activity_developer_dir=la_sdk['developer_dir'] if live_activity_enabled else None,
+        validation='compiled-and-signed-only; no device connection or pressure claim',
+        developer_dir=os.environ.get('DEVELOPER_DIR'),
+        sdk=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip(),
+    )
+    (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    print(json.dumps(dict(out=str(out), target=args.target, compiled=3 if live_activity_enabled else 2,
+                          live_activity_enabled=live_activity_enabled,
+                          live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
+                          installed=False)))
+
+
+if __name__ == '__main__':
+    main()
