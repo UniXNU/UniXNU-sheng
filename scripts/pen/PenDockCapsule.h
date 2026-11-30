@@ -18,6 +18,7 @@
 - (void)showDocked:(BOOL)docked battery:(NSNumber *)battery;
 - (void)configureDocked:(BOOL)docked battery:(NSNumber *)battery;
 - (void)updateBattery:(NSNumber *)battery;
+- (void)showStatusTitle:(NSString *)title detail:(NSString *)subtitle badge:(NSString *)badge accent:(NSColor *)accent symbolName:(NSString *)symbolName autoDismiss:(NSTimeInterval)seconds;
 - (void)dismiss;
 @end
 
@@ -178,6 +179,48 @@ static const CGFloat kPenPillCompactH = 34.0;
     if (!self.visible || !attached || !battery) return;
     if (![detail.stringValue isEqual:@"磁吸充电中"]) detail.stringValue = @"磁吸充电中";
     [self applyBadgeForDocked:YES battery:battery];
+}
+
+- (void)showStatusTitle:(NSString *)title detail:(NSString *)subtitle badge:(NSString *)badge accent:(NSColor *)accent symbolName:(NSString *)symbolName autoDismiss:(NSTimeInterval)seconds {
+    [dismissTimer invalidate];
+    dismissTimer = nil;
+    attached = NO;
+    headline.stringValue = title ?: @"";
+    detail.stringValue = subtitle ?: @"";
+    symbol.image = [NSImage imageWithSystemSymbolName:symbolName ?: @"pencil.tip" accessibilityDescription:@"触控笔"];
+    NSColor *tint = accent ?: [NSColor colorWithRed:0.30 green:0.68 blue:1.0 alpha:1.0];
+    symbol.contentTintColor = tint;
+    badgeLabel.stringValue = badge ?: @"";
+    badgeLabel.textColor = tint;
+    badgeView.layer.backgroundColor = [tint colorWithAlphaComponent:0.20].CGColor;
+
+    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    if (!screen) return;
+    if (!self.visible || !showing) {
+        NSRect startFrame = [self pillFrameForScreen:screen width:kPenPillCompactW height:kPenPillCompactH];
+        NSRect fullFrame = [self pillFrameForScreen:screen width:kPenPillFullW height:kPenPillFullH];
+        showing = YES;
+        self.alphaValue = 0.0;
+        [self setFrame:startFrame display:NO];
+        pillView.layer.cornerRadius = kPenPillCompactH / 2.0;
+        [self orderFrontRegardless];
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+            ctx.duration = 0.34;
+            ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.22f :1.26f :0.36f :1.0f];
+            ctx.allowsImplicitAnimation = YES;
+            [self.animator setFrame:fullFrame display:YES];
+            self.animator.alphaValue = 1.0;
+            pillView.layer.cornerRadius = kPenPillFullH / 2.0;
+        } completionHandler:nil];
+    }
+    if (seconds > 0) {
+        __weak PenDockCapsule *weakSelf = self;
+        dismissTimer = [NSTimer timerWithTimeInterval:seconds repeats:NO block:^(NSTimer *timer) {
+            (void)timer;
+            [weakSelf dismiss];
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:dismissTimer forMode:NSRunLoopCommonModes];
+    }
 }
 
 - (void)dismiss {
