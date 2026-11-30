@@ -306,3 +306,18 @@ daemon source/signing identity is unchanged in this version.
 
 Source and host preview qualification do not establish that a new kernel/App
 image has been deployed or that actual attach/remove latency is measured.
+
+## Application 0.6 hardware compatibility, kernel BLE intake, 3-key actions and dock-only pairing
+
+### Hardware compatibility and porting scope
+
+- **Required hardware combination**: **Xiaomi Pad 6S Pro (`sheng`) + Xiaomi Focus Pen (`M80p`, BLE HID `VendorID 0x22 / ProductID 0x4d80`)**.
+- **Dynamic per-pen identity**: No individual pen Bluetooth address or serial number is hardcoded. The target pen's public BLE address is read dynamically at runtime from `ShengBattery`'s `ShengPenState` upon magnetic attachment, so any Xiaomi Focus Pen (`0x22:0x4d80`) works out of the box on any Xiaomi Pad 6S Pro running this build.
+- **Other pen generations / models**: Other Xiaomi styluses (such as Xiaomi Smart Pen Gen 1 or Gen 2) may use different BLE `ProductID` values, pressure report formats, or button HID usages and require verifying their VID/PID and HID report descriptor before adapting.
+
+### Summary of 0.6 changes
+
+- **Dock-only pairing & faster fresh pairing**: Unpaired pens only start BLE discovery, connection, and native type-0 pairing consent while physically magnetically docked (`Hall3 == 0 || Hall4 == 0` with `PlaceError == 0`). Forgetting a pen off-dock clears cached paired state and stays silent without prompting, so users without a pen are never disturbed. Discovery and pairing callbacks immediately advance the state machine, and the top-centre capsule shows connecting/pairing progress through to connected state.
+- **Kernel-direct BLE pressure & 3-key intake (zero TCC permissions)**: `ShengHidInput` observes the `0x22:0x4d80` `IOHIDUserDevice` directly in kernel space (Report 5 little-endian 13-bit pressure `0..8191`, Report 2 keyboard usages `0x4e` A near tip, `0x4b` B near tail, `0x6e` Focus top dot) and exports read-only telemetry via `kern.unixnu_pen_ble_state`. `unixnu-focus-pen` no longer opens `IOHIDManager` or requires Input Monitoring / Accessibility permissions.
+- **Drag arbitration & V3 3-key 13-action mapping**: `Sheng Focus Pen Digitizer` yields while `Sheng Focus Pen Contact` holds primary drag to avoid pointer/WindowServer stutter. All three physical keys support 13 independent actions (scroll, native key, disabled, right/middle click, and kernel-emitted shortcuts `⌘⇧4`, `⌘Z`, `⌘⇧Z`, `⌘C`, `⌘V`, `⌘Space`, `E`, `B`) including off-screen air clicks.
+- **Dynamic Island-style capsule & dual-SDK build**: `PenDockCapsule` provides a spring-animated, non-activating top-centre HUD across macOS 27.2 and 27.3; `scripts/build-focus-pen.py` auto-detects Xcode SDK version (building cleanly on both 27.2 and 27.3).
