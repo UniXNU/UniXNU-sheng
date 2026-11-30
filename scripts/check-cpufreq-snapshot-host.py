@@ -137,6 +137,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
 
     c_source = temp / 'sysctl_host.c'
     c_object = temp / 'sysctl_host.o'
+    rpmh_object = temp / 'qcom_rpmh.o'
     c_source.write_text(sysctl_fixture())
     exe = temp / 'cpufreq-snapshot-host'
     cc = os.environ.get('CC', 'clang')
@@ -144,8 +145,9 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
     sanitizers = ['-fsanitize=address,undefined']
     common = ['-Wall', '-Wextra', '-Werror', '-O1', '-g'] + sanitizers
     run([cc, '-std=c11'] + common + ['-I', str(PACKAGE), '-c', str(c_source), '-o', str(c_object)])
+    run([cc, '-std=c11'] + common + ['-I', str(PACKAGE), '-c', str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_object)])
     run([cxx, '-std=gnu++2b'] + common + ['-Wno-unused-parameter', '-pthread', '-I', str(fake),
-         '-I', str(PACKAGE), str(FIXTURE), str(c_object), '-o', str(exe)])
+         '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
 
     scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
                  'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate')

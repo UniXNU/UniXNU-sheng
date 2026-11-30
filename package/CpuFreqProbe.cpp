@@ -93,6 +93,7 @@ constexpr uint32_t kRscTcsOffset = 0xd00u;
 constexpr unsigned kRscSharedTcs = 2u; // Shared with AudioProbe/VideoProbe via AppsSmmuLock
 constexpr uint64_t kCmdDbBase = 0x81c60000ULL, kCmdDbSize = 0x20000ULL;
 constexpr uint32_t kRegEnable = 0x0, kRegDomainState = 0x20, kRegDcvsCtrl = 0xb0, kRegFreqLut = 0x100, kRegIntrClr = 0x308, kRegPerfState = 0x320;
+constexpr uint32_t kIntrClrLmh = 1u << 2; // qcom-cpufreq-hw GT_IRQ_STATUS = BIT(2)
 constexpr uint32_t kRegL3Vote = 0x90;
 constexpr unsigned kLutEntries = 40;
 constexpr uint32_t kXoKHz = 19200;        // bi_tcxo_div2
@@ -222,6 +223,7 @@ struct MemBcmState {
     QcomRscLayout layout;
     BcmInfo mc0, sh0;
     bool ready;
+    bool inFlight;
     uint32_t tier, mc0Vote, sh0Vote, sends;
 };
 MemBcmState gMemBcm;
@@ -439,8 +441,20 @@ void initMemBcm() {
     gMemBcm.ready = true;
 }
 
-void applyMemBcmTier(uint32_t tier) {
-    if (!gMemBcm.ready || !gMemBcm.rscVa) return;
+void reclaimMemBcmInFlight() {
+    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
+    AppsSmmuLock tcsOwner;
+    if (!tcsOwner.ready()) return;
+    const uint32_t tcsBit = 1u << kRscSharedTcs;
+    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit)) return;
+    QcomRpmhWrite writes[16];
+    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    gMemBcm.inFlight = false;
+}
+
+bool applyMemBcmTier(uint32_t tier) {
+    if (!gMemBcm.ready || !gMemBcm.rscVa) return false;
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     static constexpr uint64_t kTierKBps[3] = {0ull, 34400000ull, 68800000ull};
@@ -460,21 +474,36 @@ void applyMemBcmTier(uint32_t tier) {
         vals[count] = encodeBcmCmd(mc0Vote, mc0Vote);
         ++count;
     }
-    if (!count) return;
+    if (!count) return false;
     AppsSmmuLock tcsOwner;
-    if (!tcsOwner.ready()) return;
+    if (!tcsOwner.ready()) return false;
+    const uint32_t tcsBit = 1u << kRscSharedTcs;
     QcomRpmhWrite writes[16];
+    if (gMemBcm.inFlight) {
+        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit))
+            return false;
+        const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
+        for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+        gMemBcm.inFlight = false;
+    }
     const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 16);
-    if (!n) return;
+    if (!n) return false;
     for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
-    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & (1u << kRscSharedTcs)))
+    gMemBcm.inFlight = true;
+    bool done = (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) != 0;
+    for (unsigned tries = 0; !done && tries < 10; ++tries) {
         IOSleep(1);
+        done = (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) != 0;
+    }
+    if (!done) return false;
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
+    gMemBcm.inFlight = false;
     gMemBcm.tier = tier;
     gMemBcm.mc0Vote = mc0Vote;
     gMemBcm.sh0Vote = sh0Vote;
     ++gMemBcm.sends;
+    return true;
 }
 
 uint8_t levelIndex(const Levels &l, unsigned at) {return at < l.count ? l.index[at] : l.boostIndex;}
@@ -502,7 +531,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
     }
     // Require LMh status to be explicitly clear (0); reject both pending (1) and unmapped/unknown (2).
     if (snap.lmh_pending[d] != 0) {
-        if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, 1);
+        if (snap.lmh_pending[d] == 1 && gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
         gBoostThermalLatched[d] = true;
         return false;
     }
@@ -712,11 +741,15 @@ void governorThread(void *, wait_result_t) {
             if (busy[2] >= 800 || busy[1] >= 800 || sumBusy >= 3000) wantTier = 2;
             else if (busy[2] >= 600 || busy[1] >= 600 || sumBusy >= 1500) wantTier = 1;
             if (wantTier > memTier) {
-                memTier = wantTier; memDown = 0; applyMemBcmTier(memTier);
+                memDown = 0;
+                if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
-                if (++memDown >= 60) { memTier = wantTier; memDown = 0; applyMemBcmTier(memTier); }
+                if (++memDown >= 60) {
+                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDown = 0; }
+                }
             } else {
                 memDown = 0;
+                if (gMemBcm.inFlight) reclaimMemBcmInFlight();
             }
         }
         if (native_cpufreq_rec *ring = native_cpufreq_ring) {

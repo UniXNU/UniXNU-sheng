@@ -39,6 +39,7 @@ class IOMemoryMap {
 public:
     explicit IOMemoryMap(uintptr_t address) : address(address) {}
     uintptr_t getVirtualAddress() const { return address; }
+    void release() {}
     uintptr_t address;
 };
 class IODeviceMemory {
@@ -78,6 +79,27 @@ volatile uint32_t native_thermal_info[9];
 volatile uint32_t native_thermal_over[3];
 volatile int32_t native_thermal_now[8];
 volatile uint32_t native_thermal_lmh[3][8];
+bool sm8550_apps_smmu_lock(void) { return true; }
+void sm8550_apps_smmu_unlock(void) {}
+}
+
+static uint64_t gThermalSampleNsOverride = 0;
+static uint32_t gThermalPeriodMs = 100;
+static bool gThermalFreezeSampleNs = false;
+
+extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
+    if (!out || native_thermal_info[0] != 2) return false;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    out->sample_ns = gThermalFreezeSampleNs ? gThermalSampleNsOverride : nowNs;
+    out->period_ms = gThermalPeriodMs;
+    out->sample_count = native_thermal_info[1] ? native_thermal_info[1] : 1u;
+    out->over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
+    for (unsigned d = 0; d < 3; ++d) {
+        out->cpu_mc[d] = native_thermal_now[d];
+        out->lmh_pending[d] = native_thermal_lmh[d][7];
+    }
+    return true;
 }
 
 static std::atomic<unsigned> checks;
@@ -337,8 +359,11 @@ static int mode1Test() {
     CHECK(lut.domain[1].flags == 0 && lut.domain[2].flags == 0);
     CHECK(lut.domain[1].duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX);
     CHECK(lut.domain[2].duplicate_frequency_index == SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX);
-    CHECK(gWindows[0][0x320 / 4] == 0 && gWindows[1][0x320 / 4] == 0);
-    CHECK(gMapAttempts == 3 && gMapSuccesses == 2);
+    const std::string l3 = lineFor(text, "l3 ");
+    CHECK(field(l3, "mapped") == 1 && field(l3, "enabled") == 1 && field(l3, "vote_valid") == 0);
+    CHECK(field(l3, "lut_min_khz") == 300000 && field(l3, "lut_max_khz") == 960000);
+    CHECK(gWindows[0][0x320 / 4] == 0 && gWindows[1][0x320 / 4] == 0 && gWindows[3][0x90 / 4] == 0);
+    CHECK(gMapAttempts == 4 && gMapSuccesses == 3);
     const uint64_t first = wideField(lineFor(text, "version="), "sequence");
     gAbsTime.fetch_add(rawForNs(777), std::memory_order_relaxed);
     sheng_cpufreq_poll();
@@ -359,7 +384,7 @@ static int mode2Test() {
     CHECK(field(lineFor(text, "d1 "), "vote_valid") == 0 && field(lineFor(text, "d2 "), "vote_valid") == 0);
     CHECK(gWindows[0][0x320 / 4] == 2 && gWindows[0][0x324 / 4] == 2 && gWindows[0][0x328 / 4] == 2);
     CHECK(gWindows[1][0x320 / 4] == 0 && gWindows[2][0x320 / 4] == 0);
-    CHECK(gWindows[3][0x90 / 4] == 0 && gMapAttempts == 3);
+    CHECK(gWindows[3][0x90 / 4] == 0 && gMapAttempts == 4);
     CHECK(field(lineFor(text, "d0 "), "lut_min_khz") == 300000 && field(lineFor(text, "d0 "), "lut_max_khz") == 768000);
     CHECK(field(lineFor(text, "d0 "), "min_khz") == 0 && field(lineFor(text, "d0 "), "max_khz") == 0);
     sheng_cpufreq_poll();
@@ -384,6 +409,8 @@ static int mode3Test() {
     CHECK(gWindows[0][0x324 / 4] == 3 && gWindows[0][0x328 / 4] == 3);
     CHECK(gWindows[1][0x324 / 4] == 3 && gWindows[1][0x32c / 4] == 3);
     CHECK(gWindows[3][0x90 / 4] == 4); // L3 includes the turbo row; CPU domains do not.
+    const std::string l3 = lineFor(text, "l3 ");
+    CHECK(field(l3, "mapped") == 1 && field(l3, "enabled") == 1 && field(l3, "vote_valid") == 1 && field(l3, "vote_khz") == 960000);
     const auto lut = lutSnapshot();
     for (unsigned d = 0; d < 3; ++d) {
         CHECK(lut.domain[d].flags == (SHENG_CPUFREQ_LUT_FLAG_CAPTURED | SHENG_CPUFREQ_LUT_FLAG_ENABLED | SHENG_CPUFREQ_LUT_FLAG_DUPLICATE_FREQUENCY));
@@ -424,7 +451,7 @@ static int mode4Test() {
     configure(4, 600, 500);
     sheng_cpufreq_probe();
     CHECK(gThreadStarts == 1 && gThreadDeallocations == 1 && gSnapshotLock == gLock);
-    CHECK(gMapAttempts == 4 && gMapSuccesses == 4);
+    CHECK(gMapAttempts == 5 && gMapSuccesses == 4);
     std::string text = snapshot();
     CHECK(text.find("mode=4 busy_valid=0") != std::string::npos);
     CHECK(field(lineFor(text, "d0 "), "vote_valid") == 0 && field(lineFor(text, "d0 "), "vote_khz") == 0);
@@ -637,12 +664,14 @@ static int boostThermalGateTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
     gWindows[2][0x20 / 4] = 50;
 
-    // 7. LMh interrupt pending -> immediate drop even at 70C.
+    // 7. LMh interrupt pending -> immediate drop even at 70C and clear EPSS REG_INTR_CLR (0x308).
     native_thermal_now[2] = 70000;
     native_thermal_lmh[2][7] = 1;
+    gWindows[2][0x308 / 4] = 0;
     text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
+    CHECK(gWindows[2][0x308 / 4] == 4);
     gWindows[2][0x20 / 4] = 40;
 
     // 8. LMh clears at 70C -> re-enters boost.
@@ -667,6 +696,40 @@ static int boostThermalGateTest() {
     text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
+
+    // 11. P2 regression: LMh status unknown (2 = GIC distributor unmapped) -> refuse boost without clearing 0x308.
+    gWindows[2][0x20 / 4] = 40;
+    gWindows[2][0x308 / 4] = 0;
+    native_thermal_now[2] = 70000;
+    native_thermal_lmh[2][7] = 2;
+    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
+    CHECK(gWindows[2][0x308 / 4] == 0);
+
+    // Recover when LMh status becomes explicitly clear (0).
+    native_thermal_lmh[2][7] = 0;
+    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
+
+    // 12. P2 regression: Stale thermal snapshot (> 1000 ms old when sampler stops) -> refuse boost.
+    gWindows[2][0x20 / 4] = 50;
+    uint64_t frozenNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &frozenNs);
+    gThermalSampleNsOverride = frozenNs;
+    gThermalFreezeSampleNs = true;
+    gAbsTime.fetch_add(rawForNs(1100000000ull), std::memory_order_relaxed);
+    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
+
+    // Fresh thermal sample resumes -> re-enters boost.
+    gThermalFreezeSampleNs = false;
+    gWindows[2][0x20 / 4] = 40;
+    text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
 
     cleanup();
     return 0;

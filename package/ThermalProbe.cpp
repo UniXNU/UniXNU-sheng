@@ -175,14 +175,15 @@ void sampleDomains() {
     }
 }
 
-uint32_t gBoostSnapSeq = 0;
+IOLock *gBoostLock = nullptr;
+IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initialized and the first sample is published.
 ShengThermalBoostSnapshot gBoostSnap = {};
 
 void publishBoostSnapshot(uint32_t sampleCount) {
+    if (!gBoostLock) return;
     uint64_t doneNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
-    const uint32_t seq = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_RELAXED);
-    __atomic_store_n(&gBoostSnapSeq, seq + 1u, __ATOMIC_RELEASE);
+    IOLockLock(gBoostLock);
     gBoostSnap.sample_ns = doneNs;
     gBoostSnap.period_ms = gPeriodMs;
     gBoostSnap.sample_count = sampleCount;
@@ -191,7 +192,7 @@ void publishBoostSnapshot(uint32_t sampleCount) {
         gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
     }
-    __atomic_store_n(&gBoostSnapSeq, seq + 2u, __ATOMIC_RELEASE);
+    IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
@@ -205,18 +206,14 @@ void samplerThread(void *, wait_result_t) {
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     if (!out) return false;
-    for (unsigned tries = 0; tries < 8; ++tries) {
-        const uint32_t s1 = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_ACQUIRE);
-        if (s1 == 0 || (s1 & 1u)) continue;
-        const ShengThermalBoostSnapshot copy = gBoostSnap;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        const uint32_t s2 = __atomic_load_n(&gBoostSnapSeq, __ATOMIC_ACQUIRE);
-        if (s1 == s2 && copy.sample_count != 0 && copy.sample_ns != 0) {
-            *out = copy;
-            return true;
-        }
-    }
-    return false;
+    IOLock *lock = __atomic_load_n(&gBoostSnapLock, __ATOMIC_ACQUIRE);
+    if (!lock) return false;
+    IOLockLock(lock);
+    const ShengThermalBoostSnapshot copy = gBoostSnap;
+    IOLockUnlock(lock);
+    if (copy.sample_count == 0 || copy.sample_ns == 0) return false;
+    *out = copy;
+    return true;
 }
 
 extern "C" void sheng_thermal_sample(void) {
@@ -255,11 +252,13 @@ extern "C" void sheng_thermal_probe(void) {
         for (unsigned i = 2; i < 7; ++i) native_thermal_limit[d][i] = THERMAL_NONE;
     }
     mapWindow(gGicd, kGicd);
+    gBoostLock = IOLockAlloc();
+    if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;   // a sample is about seventy register reads; faster than this measures the probe
     native_thermal_info[0] = 1;
     gReady = true;
     sheng_thermal_sample();
+    if (gBoostLock) __atomic_store_n(&gBoostSnapLock, gBoostLock, __ATOMIC_RELEASE);
     if (periodMs) {
-        gPeriodMs = periodMs < 10 ? 10 : periodMs;   // a sample is about seventy register reads; faster than this measures the probe
         thread_t thread = nullptr;
         if (kernel_thread_start(samplerThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
