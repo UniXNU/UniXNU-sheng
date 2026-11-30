@@ -63,6 +63,59 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
 
+// Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
+// Read with `sysctl -n kern.unixnu_charger_diag`.
+extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
+static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[1024];
+  size_t at = 0;
+  if (&native_battery_stats) {
+    const volatile int32_t *b = native_battery_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "battery: st=%d pct=%d mv=%d ma=%d temp=%d fl=%x cyc=%d ans=%d to=%x ntf=%d usb=%d full=%d design=%d cycles=%d drop=%x refuse=%d\n",
+                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_battery_raw) {
+    const volatile int32_t *r = native_battery_raw;
+    int n = snprintf(text + at, sizeof text - at,
+                     "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d\n",
+                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charger_stats) {
+    const volatile int32_t *c = native_charger_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "charger: on=%d type=%d adap=%d real=%d icl=%d max=%d mv=%d ma=%d st=%d ct=%d lvl=%d fcc=%d w=%d auth=%x lim=%x res=%d\n",
+                     c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charger_auth_stats) {
+    const volatile int32_t *a = native_charger_auth_stats;
+    int n = snprintf(text + at, sizeof text - at,
+                     "charger-auth: state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x\n",
+                     a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    n = snprintf(text + at, sizeof text - at,
+                 "charger-pd: svid=%x pdo2=%x id=%x apdo=%d watts=%d fast=%d quick=%d pps_ptf=%d fg_fast=%d version=%x adapter_mv=%d adapter_temp=%d\n",
+                 a[14], a[15], a[16], a[17], a[18], a[19], a[20], a[21], a[28], a[29], a[30], a[31]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    n = snprintf(text + at, sizeof text - at,
+                 "charger-pumps: ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d\n",
+                 a[22], a[23], a[24], a[25], a[26], a[27]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = 0;
+  return SYSCTL_OUT(req, text, at + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charger_diag, "A",
+            "Read-only battery, charger and MiPPS auth telemetry");
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
