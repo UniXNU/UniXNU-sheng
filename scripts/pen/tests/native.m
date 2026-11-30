@@ -155,7 +155,23 @@ static void testForgottenPeer(void) {
         p=(PenConnectionPolicy){.address=address,.deadline_ms=nowMs()+30000,.stable=2,.has_identity=1};setPolicy(s,p);
         [s pairingAgent:agent peerDidRequestPairing:peer type:0 passkey:nil];assert(agent.responses==1);
     }
-    puts("PASS actual forgot-peer tick/connect/pair callback: stale cache cannot request old profile; fresh arbitrary PMIC identities receive native type-0 consent; no Bluetooth session");
+    // Forgotten while undocked must never scan, connect, or request pairing.
+    agent=[PairingFixture new];s=consentStatus(agent);
+    central=[s valueForKey:@"central"];bluetooth=[BluetoothFixture new];
+    peer=[s valueForKey:@"target"];
+    NSMutableDictionary *undocked=[s.snapshot mutableCopy];undocked[@"Hall3"]=@1;undocked[@"Hall4"]=@1;s.snapshot=undocked;
+    [s setValue:bluetooth forKey:@"bluetooth"];[s setValue:nil forKey:@"target"];
+    [s setValue:@YES forKey:@"identityPaired"]; // stale cache after system Forget
+    s.fixtureHidAttached=NO;bluetooth.pairedValue=NO;
+    [s setValue:@NO forKey:@"ownsConnection"];[s setValue:@NO forKey:@"pairingPending"];
+    p=(PenConnectionPolicy){.address=0x123456789abcULL,.sequence=2,.stable=2,.has_identity=1,.was_docked=0};
+    setPolicy(s,p);[s tick];
+    assert(central.scans==0 && central.connections==0 && agent.pairRequests==0 && ![[s valueForKey:@"identityPaired"] boolValue]);
+    // Even if BLE link connects while undocked, didConnectPeripheral must refuse to initiate pairing.
+    [s setValue:peer forKey:@"target"];[s setValue:@YES forKey:@"ownsConnection"];
+    [s centralManager:(id)central didConnectPeripheral:(id)peer];
+    assert(agent.pairRequests==0 && ![[s valueForKey:@"pairingPending"] boolValue]);
+    puts("PASS actual forgot-peer tick/connect/pair callback: stale cache cannot request old profile; undocked forget never pairs; fresh arbitrary docked PMIC identities receive native type-0 consent; no Bluetooth session");
 }
 static void testDockNoticeParsing(void) {
     NSDictionary *d=@{@"Version":@1,@"ValidMask":@((1u<<5)|(1u<<6)),@"Sequence":@1,@"SampleTimeMs":@1000,@"Hall3":@0,@"Hall4":@1};

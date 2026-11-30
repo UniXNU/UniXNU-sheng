@@ -47,6 +47,8 @@ static inline int pen_connection_step(PenConnectionPolicy *p, PenConnectionInput
     if (p->sequence != in.sequence) { p->sequence = in.sequence; if (p->stable < 2) ++p->stable; }
     if (p->stable < 2) return PenWait;
     if (in.connected) {p->deadline_ms=p->next_action_ms=p->retry_ms=0;return PenConnected;}
+    // Only initiate or continue pairing when the pen is physically docked.
+    if (!in.docked && !in.paired) {p->deadline_ms=p->next_action_ms=p->retry_ms=0;return PenWait;}
     if (!in.powered) return PenWait;
     if (!p->deadline_ms) p->deadline_ms = now + 30000;
     if (now >= p->deadline_ms) {
