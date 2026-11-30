@@ -15,7 +15,11 @@
 #define SHENG_FINGERPRINT_H
 #include <stddef.h>
 #include <stdint.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
 #include <stdio.h>
+#endif
 #include <string.h>
 
 #define SHENG_FP_SUPPLY_NAME    "ldob9"
