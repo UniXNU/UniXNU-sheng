@@ -76,7 +76,12 @@ def main():
         assert prefix + 'Resources/Source/' + name in files
     extracted = out / 'extracted'
     hashes = runtime.addon_hashes(addon, extracted)
-    assert len(hashes) == 2
+    extension = prefix + 'PlugIns/XiaomiPenLiveActivity.appex/Contents/MacOS/XiaomiPenLiveActivity'
+    assert len(hashes) == 2 + int(extension in files)
+    if extension in files:
+        assert files[extension][0] == 0o755
+        subprocess.run(['codesign', '--verify', '--strict',
+                        str(extracted / 'Applications/Xiaomi Pen.app/Contents/PlugIns/XiaomiPenLiveActivity.appex')], check=True)
     subprocess.run(['codesign', '--verify', '--strict', str(extracted / 'Applications/Xiaomi Pen.app')], check=True)
     again = out / 'again.bin'
     args_merge = [sys.executable, str(core / 'scripts/addon-add-dir.py'), str(addon), str(again)]
