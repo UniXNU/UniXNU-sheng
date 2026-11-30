@@ -153,13 +153,23 @@ static void single_scan_channels_become_frequencies(void)
 // Repeated channels once; a band this driver does not report (6 GHz) left out; none left, or a list that does not fit, is every band.
 static void channel_lists_are_cleaned(void)
 {
-    static uint8_t req[0x80 + 64 * 12];
+    static uint8_t req[0x80 + (SHENG_WIFI_SCAN_FREQUENCIES + 2) * 12];
     uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES];
     memset(req, 0, sizeof req);
     static const uint32_t repeated[][2] = {{6, 0x8}, {6, 0x8}, {36, 0x10}, {37, 0x2000}};
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, repeated, 4);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 2);
     CHECK(mhz[0] == 2437 && mhz[1] == 5180);
+    // 38 channels (13x 2.4 GHz + 25x 5 GHz including UNII-3 149-165) must fit without falling back to 0
+    static const uint32_t full38[38][2] = {
+        {1,0x8},{2,0x8},{3,0x8},{4,0x8},{5,0x8},{6,0x8},{7,0x8},{8,0x8},{9,0x8},{10,0x8},{11,0x8},{12,0x8},{13,0x8},
+        {36,0x10},{40,0x10},{44,0x10},{48,0x10},{52,0x10},{56,0x10},{60,0x10},{64,0x10},
+        {100,0x10},{104,0x10},{108,0x10},{112,0x10},{116,0x10},{120,0x10},{124,0x10},{128,0x10},{132,0x10},{136,0x10},{140,0x10},{144,0x10},
+        {149,0x10},{153,0x10},{157,0x10},{161,0x10},{165,0x10}
+    };
+    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, full38, 38);
+    CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 38);
+    CHECK(mhz[33] == 5745 && mhz[37] == 5825);
     static const uint32_t six[][2] = {{37, 0x2000}};
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, six, 1);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
