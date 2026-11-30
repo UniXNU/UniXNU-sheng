@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Side-mounted FPC1020 fingerprint sensor hardware probe for Xiaomi Pad 6S Pro (sheng, SM8550).
-// Enabled explicitly with boot argument fingerprint=1 (off by default). Brings up PM8550B L9B (3.3 V)
-// via RPMh active TCS 2, pulses TLMM GPIO 41 reset, configures TLMM GPIO 40 IRQ input, and tracks
-// rising-edge touch/IRQ events in a read-only diagnostic snapshot.
+// Side-mounted FPC1020 fingerprint sensor hardware + QSEE TrustZone channel probe for Xiaomi Pad 6S Pro (sheng, SM8550).
+// Enabled explicitly with boot argument fingerprint=1 (off by default).
+// Stage 1-4: PM8550B L9B (3.3 V) via RPMh active TCS 2, TLMM GPIO 41 reset pulse, TLMM GPIO 40 IRQ observation.
+// QSEE Stage 1-5: Qualcomm QTEE SMCInvoke + SHMBridge + MinkIPC CAppLoader (UID 122) to load stock signed fpcsheng.mbn.
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -14,13 +15,23 @@
 extern "C" {
 #include "TouchBoard.h"
 #include "QcomRpmh.h"
+#include "QcomTeeWire.h"
 #include "ShengFingerprint.h"
+int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
+int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
+void sheng_fw_close(void *handle) __attribute__((weak_import));
 }
 
 // [0] stage, [1] powered, [2] resets, [3] irq_level, [4] irq_edges, [5] rail_found, [6] last_error, [7] boot_ms
 extern "C" { volatile int32_t native_fp_stats[8]; }
 
 namespace {
+
+constexpr char kFpcTaFirmware[] = "/private/var/ngpu/firmware/qcom/sm8550/sheng/fpcsheng.mbn";
+constexpr int64_t kScmInterrupted = 1;
+constexpr int64_t kScmBusy = -12;
+constexpr uint32_t kFpQseeInBytes = 2560u * 1024u;  // 2.5 MiB: holds fpcsheng.mbn (~2.2 MiB) + invoke headers
+constexpr uint32_t kFpQseeOutBytes = 4096u;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
@@ -38,14 +49,246 @@ void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
 }
 uint64_t nowMs() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000; }
 
+void flushRange(const void *ptr, size_t len) {
+    if (!ptr || !len) return;
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t(63);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    for (; addr < end; addr += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+struct ScmRes {
+    int64_t x0;
+    uint64_t x1;
+    uint64_t x2;
+    uint64_t x3;
+};
+
+ScmRes scmCall(uint32_t fn, uint32_t arginfo, uint64_t a0 = 0, uint64_t a1 = 0, uint64_t a2 = 0, uint64_t a3 = 0) {
+    ScmRes res = {-1, 0, 0, 0};
+    for (unsigned busy = 0; busy < 20; ++busy) {
+        uint64_t curFn = fn;
+        uint64_t session = 0;
+        for (unsigned resumes = 0;;) {
+            register uint64_t x0 __asm__("x0") = curFn;
+            register uint64_t x1 __asm__("x1") = arginfo;
+            register uint64_t x2 __asm__("x2") = a0;
+            register uint64_t x3 __asm__("x3") = a1;
+            register uint64_t x4 __asm__("x4") = a2;
+            register uint64_t x5 __asm__("x5") = a3;
+            register uint64_t x6 __asm__("x6") = session;
+            register uint64_t x7 __asm__("x7") = 0;
+            __asm__ volatile("smc #0"
+                             : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                             :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+            res = {static_cast<int64_t>(x0), x1, x2, x3};
+            if (res.x0 != kScmInterrupted || ++resumes > 200000) break;
+            curFn = static_cast<uint64_t>(kScmInterrupted);
+            session = x6;
+        }
+        if (res.x0 != kScmBusy) break;
+        IOSleep(30);
+    }
+    return res;
+}
+
+struct DmaBuf {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    void *va = nullptr;
+    uint64_t pa = 0;
+    uint32_t size = 0;
+    uint64_t shmHandle = 0;
+    bool hasShm = false;
+};
+
+bool allocDma(DmaBuf &buf, uint32_t size) {
+    static const uint64_t kMasks[2] = {0xffffffffULL & ~UINT64_C(4095), ~UINT64_C(4095)};
+    for (unsigned i = 0; i < 2; ++i) {
+        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, size, kMasks[i]);
+        if (!d) continue;
+        if (d->prepare() != kIOReturnSuccess) { d->release(); continue; }
+        IOByteCount segLen = 0;
+        const addr64_t pa = d->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        void *va = d->getBytesNoCopy();
+        if (pa && !(pa & 4095) && segLen >= size && va) {
+            memset(va, 0, size);
+            flushRange(va, size);
+            buf.desc = d; buf.va = va; buf.pa = pa; buf.size = size;
+            return true;
+        }
+        d->complete(); d->release();
+    }
+    return false;
+}
+
+bool registerShm(DmaBuf &buf, int32_t &errOut) {
+    const uint32_t arginfo = qcom_scm_args4(4, QCOM_SCM_ARG_VAL, QCOM_SCM_ARG_VAL, QCOM_SCM_ARG_VAL, QCOM_SCM_ARG_VAL);
+    const ScmRes r = scmCall(QCOM_SCM_FN_SHM_CREATE, arginfo,
+                             buf.pa | QCOM_SCM_PERM_RW,
+                             buf.pa | QCOM_SCM_PERM_RW,
+                             static_cast<uint64_t>(buf.size) | (1ULL << QCOM_SHM_BRIDGE_VM_SHIFT),
+                             QCOM_SCM_VMID_HLOS);
+    if (r.x0 != 0 || r.x1 != 0) {
+        errOut = static_cast<int32_t>(r.x0 ? r.x0 : r.x1);
+        return false;
+    }
+    buf.shmHandle = r.x2;
+    buf.hasShm = true;
+    return true;
+}
+
 struct FpHw {
     Region rst, irq, rsc;
     QcomRpmhResource rail;
     QcomRscLayout layout;
     bool railFound;
     ShengFpState state;
+    DmaBuf qseeIn, qseeOut;
+    bool shmEnabled;
+    uint32_t clientEnv;
+    uint32_t appLoader;
+    uint32_t appController;
 };
 FpHw gFp;
+
+int qseeInvoke(uint32_t cxt, uint32_t op,
+               const qtee_buf_desc *ib, unsigned nib,
+               const qtee_buf_desc *ob, unsigned nob, uint32_t *obSizes,
+               const uint32_t *io, unsigned nio,
+               uint32_t *oo, unsigned noo) {
+    const uint32_t used = qtee_pack_invoke(gFp.qseeIn.va, gFp.qseeIn.size, cxt, op, ib, nib, ob, nob, io, nio, noo);
+    if (!used) { gFp.state.qsee_err = -1; return -1; }
+    const uint32_t inSize = (used + 4095u) & ~4095u;
+    memset(gFp.qseeOut.va, 0, gFp.qseeOut.size);
+    flushRange(gFp.qseeIn.va, inSize);
+    flushRange(gFp.qseeOut.va, gFp.qseeOut.size);
+
+    const uint32_t invArgs = qcom_scm_args4(4, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL);
+    const uint32_t cbArgs = qcom_scm_args4(2, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL, 0, 0);
+    ScmRes r = scmCall(QCOM_SCM_FN_QTEE_INVOKE, invArgs, gFp.qseeIn.pa, inSize, gFp.qseeOut.pa, gFp.qseeOut.size);
+    for (unsigned iter = 0; iter < 64; ++iter) {
+        flushRange(gFp.qseeOut.va, gFp.qseeOut.size);
+        if (r.x0 != 0) { gFp.state.qsee_err = static_cast<int32_t>(r.x0); return -2; }
+        if (r.x1 != QTEE_RES_INBOUND_REQ) {
+            flushRange(gFp.qseeIn.va, inSize);
+            gFp.state.qsee_res = static_cast<uint32_t>(r.x2);
+            if (r.x2 != QTEE_MSG_OK) { gFp.state.qsee_err = -3; return -3; }
+            return qtee_unpack_invoke(gFp.qseeIn.va, inSize, ob, nob, obSizes, oo, noo) == 0 ? 0 : -4;
+        }
+        auto *cb = static_cast<qtee_msg_callback *>(gFp.qseeOut.va);
+        const uint32_t cbOp = cb->op & QTEE_OP_MASK;
+        uint32_t res = QTEE_MSG_ERROR_UNAVAIL;
+        if (cbOp == QTEE_OP_RETAIN || cbOp == QTEE_OP_RELEASE) {
+            res = QTEE_MSG_OK;
+        } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_YIELD) {
+            IOSleep(1); res = QTEE_MSG_OK;
+        } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_SLEEP && qtee_num_ib(cb->counts) >= 1) {
+            uint32_t ms = 1;
+            const uint32_t off = cb->args[0].b.offset;
+            if (off <= gFp.qseeOut.size - 4u && cb->args[0].b.size >= 4u)
+                memcpy(&ms, static_cast<const uint8_t *>(gFp.qseeOut.va) + off, 4);
+            if (ms > 1000u) ms = 1000u;
+            IOSleep(ms); res = QTEE_MSG_OK;
+        }
+        cb->result = res;
+        flushRange(gFp.qseeOut.va, gFp.qseeOut.size);
+        r = scmCall(QCOM_SCM_FN_QTEE_CB_RSP, cbArgs, gFp.qseeOut.pa, gFp.qseeOut.size);
+    }
+    gFp.state.qsee_err = -60;
+    return -5;
+}
+
+void probeQseeChannel() {
+    if (!allocDma(gFp.qseeIn, kFpQseeInBytes) || !allocDma(gFp.qseeOut, kFpQseeOutBytes)) {
+        gFp.state.qsee_stage = -1; gFp.state.qsee_err = -12; return;
+    }
+    const ScmRes en = scmCall(QCOM_SCM_FN_SHM_ENABLE, 0);
+    if (en.x0 != 0) { gFp.state.qsee_stage = -1; gFp.state.qsee_err = static_cast<int32_t>(en.x0); return; }
+    gFp.shmEnabled = (en.x1 != QCOM_SHM_BRIDGE_NOTSUPP);
+    if (gFp.shmEnabled) {
+        int32_t shmErr = 0;
+        if (!registerShm(gFp.qseeIn, shmErr) || !registerShm(gFp.qseeOut, shmErr)) {
+            gFp.state.qsee_stage = -1; gFp.state.qsee_err = shmErr; return;
+        }
+    }
+    gFp.state.qsee_stage = ShengFpQseeShmReady;
+
+    const uint32_t credObj = QTEE_OBJ_NULL;
+    uint32_t clientEnv = 0;
+    if (qseeInvoke(QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_WITH_CRED, nullptr, 0, nullptr, 0, nullptr,
+                   &credObj, 1, &clientEnv, 1) != 0 || !clientEnv) {
+        gFp.state.qsee_stage = -2; return;
+    }
+    gFp.clientEnv = clientEnv;
+    gFp.state.qsee_stage = ShengFpQseeClientEnv;
+
+    const uint32_t loaderUid = QTEE_UID_QSEECOM_LOADER;
+    const qtee_buf_desc loaderIb = {&loaderUid, nullptr, sizeof loaderUid};
+    uint32_t appLoader = 0;
+    if (qseeInvoke(gFp.clientEnv, QTEE_CLIENT_ENV_OP_OPEN, &loaderIb, 1, nullptr, 0, nullptr,
+                   nullptr, 0, &appLoader, 1) != 0 || !appLoader) {
+        gFp.state.qsee_stage = -3; return;
+    }
+    gFp.appLoader = appLoader;
+    gFp.state.qsee_stage = ShengFpQseeLoaderReady;
+
+    if (!&sheng_fw_open || !&sheng_fw_read || !&sheng_fw_close) {
+        gFp.state.qsee_stage = ShengFpQseeFwMissing; return;
+    }
+    static const char *const kFpcTaPaths[] = {
+        "modem:fpcsheng",
+        kFpcTaFirmware,
+    };
+    void *file = nullptr;
+    uint64_t fwSize = 0;
+    int openRc = -1;
+    for (unsigned tries = 0; tries < 8 && !file; ++tries) {
+        for (unsigned p = 0; p < 2 && !file; ++p) {
+            openRc = sheng_fw_open(kFpcTaPaths[p], &file, &fwSize);
+            if (openRc == 0 && file) break;
+            file = nullptr;
+        }
+        if (!file) IOSleep(250);
+    }
+    if (openRc != 0 || !file || !fwSize || fwSize > kFpQseeInBytes - 4096u) {
+        if (file) sheng_fw_close(file);
+        gFp.state.qsee_stage = ShengFpQseeFwMissing;
+        gFp.state.qsee_err = openRc ? -openRc : -22;
+        return;
+    }
+    uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
+    if (!fwBuf) { sheng_fw_close(file); gFp.state.qsee_stage = -4; gFp.state.qsee_err = -12; return; }
+    const int readRc = sheng_fw_read(file, 0, fwBuf, static_cast<size_t>(fwSize));
+    sheng_fw_close(file);
+    if (readRc != 0) {
+        IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+        gFp.state.qsee_stage = -4; gFp.state.qsee_err = -readRc; return;
+    }
+    gFp.state.qsee_fw_bytes = static_cast<uint32_t>(fwSize);
+
+    static const char kAppName[9] = "fpcsheng";
+    uint8_t distName[256];
+    memset(distName, 0, sizeof distName);
+    const qtee_buf_desc ib[2] = {
+        {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+        {kAppName, nullptr, sizeof kAppName},
+    };
+    const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
+    uint32_t obLen = 0, taObj = 0;
+    const int loadRc = qseeInvoke(gFp.appLoader, QTEE_LOADER_OP_LOAD_BUF, ib, 2, ob, 1, &obLen,
+                                  nullptr, 0, &taObj, 1);
+    IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+    if (loadRc != 0 || !taObj) {
+        gFp.state.qsee_stage = -5; return;
+    }
+    gFp.appController = taObj;
+    gFp.state.qsee_ta_obj = taObj;
+    gFp.state.qsee_err = 0;
+    gFp.state.qsee_stage = ShengFpQseeTaLoaded;
+}
 
 int hwRailSet(void *ctx, uint32_t mv, uint32_t enable) {
     FpHw *hw = static_cast<FpHw *>(ctx);
@@ -123,7 +366,6 @@ void fpThread(void *, wait_result_t) {
         !mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(SHENG_FP_GPIO_IRQ), 0x1000, gFp.irq)) {
         gFp.state.stage = -11; syncStats(); return;
     }
-    // GPIO 41: output, 2 mA, no pull; GPIO 40: input, no pull.
     wr32(gFp.rst.va, 4, 0);
     wr32(gFp.rst.va, 0, 1u << 9);
     wr32(gFp.irq.va, 0, 0);
@@ -139,7 +381,10 @@ void fpThread(void *, wait_result_t) {
     }
     native_fp_stats[7] = (int32_t)(nowMs() - t0);
     syncStats();
-    char line[160];
+
+    // Bring up the Qualcomm QSEE TrustZone channel (SHMBridge -> clientEnv -> CAppLoader -> fpcsheng.mbn).
+    probeQseeChannel();
+    char line[256];
     if (sheng_fp_format_status(&gFp.state, line, sizeof line) > 0)
         IOLog("[fingerprint] ready: %s\n", line);
 

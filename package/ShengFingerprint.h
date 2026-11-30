@@ -41,6 +41,15 @@ enum {
 };
 
 enum {
+    ShengFpQseeIdle = 0,
+    ShengFpQseeShmReady = 1,
+    ShengFpQseeClientEnv = 2,
+    ShengFpQseeLoaderReady = 3,
+    ShengFpQseeFwMissing = 4,
+    ShengFpQseeTaLoaded = 5,
+};
+
+enum {
     ShengFpOpRailOn = 1,
     ShengFpOpRailOff = 2,
     ShengFpOpResetLow = 3,
@@ -62,6 +71,11 @@ typedef struct {
     uint32_t irq_edges;
     uint32_t last_error;
     uint64_t last_irq_ms;
+    int32_t qsee_stage;
+    int32_t qsee_err;
+    uint32_t qsee_res;
+    uint32_t qsee_ta_obj;
+    uint32_t qsee_fw_bytes;
 } ShengFpState;
 
 typedef struct {
@@ -163,9 +177,10 @@ static inline int sheng_fp_format_status(const ShengFpState *st, char *buf, size
 {
     if (!st || !buf || cap == 0) return -1;
     return snprintf(buf, cap,
-                    "sensor=fpc1020 rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u",
+                    "sensor=fpc1020 rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d ta=0x%x fw=%u qerr=%d qres=0x%x",
                     SHENG_FP_SUPPLY_NAME, SHENG_FP_SUPPLY_MV, SHENG_FP_GPIO_RESET, SHENG_FP_GPIO_IRQ,
-                    st->stage, st->powered, st->reset_count, st->irq_level, st->irq_edges, st->last_error);
+                    st->stage, st->powered, st->reset_count, st->irq_level, st->irq_edges, st->last_error,
+                    st->qsee_stage, st->qsee_ta_obj, st->qsee_fw_bytes, st->qsee_err, st->qsee_res);
 }
 
 #endif
