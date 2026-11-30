@@ -298,6 +298,7 @@ static int instanceLock(void) {
     uint64_t nextPollMs,nextPowerNotifySetupMs;
     PenDockPolicy dockPolicy;
     PenDockCapsule *dockCapsule;
+    BOOL pairingToastActive;
     IONotificationPortRef powerNotifyPort;
     io_object_t powerInterest;
     BOOL powerNotifyActive;
@@ -645,7 +646,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         [services containsObject:[CBUUID UUIDWithString:@"1812"]];
     fprintf(stderr, "xiaomi-pen-status: matched exact PMIC pen; connectable=%s advertisedHID=%d\n",
         [connectable isKindOfClass:[NSNumber class]] ? ([connectable boolValue] ? "yes" : "no") : "unknown", advertisesHid);
-    target = peripheral; [central stopScan];nextPollMs=0;
+    target = peripheral; [central stopScan]; policy.next_action_ms = 0; nextPollMs = 0;
+    if (item) [self tick];
 }
 - (BOOL)isTargetPeer:(id)peer {
     return target && [peer isKindOfClass:[CBPeer class]] &&
@@ -664,7 +666,7 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 - (void)recoverConnectionFailure:(NSError *)error {
     nextPollMs=0;
     [self stopSession];target=nil;profileRequested=NO;
-    failure=error.localizedDescription;policy.next_action_ms=nowMs()+2000;
+    failure=error.localizedDescription;policy.next_action_ms=nowMs()+800;
     discoverySummaryLogged=NO;
     fprintf(stderr,"xiaomi-pen-status: link recovery scheduled; exact identity retained, peripheral will be rediscovered\n");
 }
@@ -680,8 +682,9 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
 - (void)pairingAgent:(id)agent peerDidCompletePairing:(id)peer {
     (void)agent;
     if (agent == pairing && [self isTargetPeer:peer]) {
-        pairingPending = NO; identityPaired = YES; failure = nil; policy.next_action_ms = 0;
+        pairingPending = NO; identityPaired = YES; failure = nil; policy.next_action_ms = 0; nextPollMs = 0;
         fprintf(stderr, "xiaomi-pen-status: exact pen native pairing completed\n");
+        if (item) [self tick];
     }
 }
 - (void)pairingAgent:(id)agent peerDidFailToCompletePairing:(id)peer error:(NSError *)error {
@@ -792,9 +795,11 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     else if (action == PenExpired) state = in.docked?@"连接暂未完成，磁吸期间稍后自动重试":@"等待重新磁吸后自动连接";
     else if (manualPairing) state = @"需要在系统蓝牙设置中确认配对";
     else if (action == PenScan) {
+        failure = nil;
         state = @"正在寻找电源侧检测到的笔";
         if (!central.isScanning) [central scanForPeripheralsWithServices:nil options:nil];
     } else if (action == PenConnect) {
+        failure = nil;
         if (central.isScanning) [central stopScan];
         if (target.state==CBPeripheralStateConnected && !in.paired && !pairingPending) {
             state=@"正在自动配对磁吸检测到的笔";
@@ -811,12 +816,38 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     else if (profileRequested) state = @"已配对，等待系统 HID 接入";
     else if (ownsConnection) state = @"正在建立笔的 BLE 连接";
     else if (central.isScanning) state = @"正在寻找电源侧检测到的笔";
-    if (failure.length && action != PenConnected && action != PenUnavailable)
+    if (failure.length && (action == PenExpired || manualPairing))
         state = [state stringByAppendingFormat:@"：%@", failure];
     if (![state isEqualToString:lastState]) {
         fprintf(stderr, "xiaomi-pen-status: %s\n", state.UTF8String); lastState = state;
     }
-    nextPollMs=now+((dockPolicy.stable || dockCapsule.visible)?1000:action==PenConnected?5000:action==PenUnavailable?2000:1000);
+    const BOOL activeConnecting = automatic && item && !in.connected &&
+        (action == PenScan || action == PenConnect || pairingPending || profileRequested || ownsConnection || central.isScanning);
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"ShowDockNotice"] && automatic && item) {
+        if (activeConnecting) {
+            pairingToastActive = YES;
+            if (!dockCapsule) dockCapsule = [PenDockCapsule new];
+            NSString *badge = pairingPending ? @"配对中" : profileRequested ? @"连接中" : @"搜索中";
+            NSString *title = pairingPending ? @"正在配对触控笔" : @"正在连接触控笔";
+            [dockCapsule showStatusTitle:title detail:state badge:badge
+                accent:[NSColor colorWithRed:0.32 green:0.70 blue:1.0 alpha:1.0]
+                symbolName:@"dot.radiowaves.left.and.right" autoDismiss:0];
+        } else if (pairingToastActive && in.connected) {
+            pairingToastActive = NO;
+            if (!dockCapsule) dockCapsule = [PenDockCapsule new];
+            NSNumber *bat = dockNoticeBattery(snapshot, now);
+            NSString *badge = bat ? [NSString stringWithFormat:@"%@%%", bat] : @"已连接";
+            [dockCapsule showStatusTitle:@"触控笔已连接" detail:@"笔压与按键已就绪" badge:badge
+                accent:[NSColor colorWithRed:0.32 green:0.94 blue:0.54 alpha:1.0]
+                symbolName:@"checkmark.circle.fill" autoDismiss:2.8];
+        } else if (pairingToastActive && (action == PenExpired || action == PenUnavailable || manualPairing)) {
+            pairingToastActive = NO;
+            if (dockCapsule) [dockCapsule showStatusTitle:@"触控笔暂未连接" detail:state badge:@"重试"
+                accent:[NSColor colorWithRed:1.0 green:0.62 blue:0.28 alpha:1.0]
+                symbolName:@"exclamationmark.circle" autoDismiss:2.5];
+        }
+    }
+    nextPollMs=now+((dockPolicy.stable || dockCapsule.visible || activeConnecting)?500:action==PenConnected?3000:action==PenUnavailable?2000:1000);
     if(![stateRow.title isEqual:state])stateRow.title=state;
     const BOOL socKnown = fresh &&
         (number(snapshot, @"ValidMask") & (1u << 4)) && [snapshot[@"Soc"] isKindOfClass:[NSNumber class]] && number(snapshot, @"Soc") <= 100;
