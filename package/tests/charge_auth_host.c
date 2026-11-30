@@ -28,7 +28,7 @@ static const uint8_t adapter_key[32] = {
 struct firmware {
     uint8_t gauge_challenge[2][32], adapter_challenge[16];
     uint32_t gauges, verified, pd_verified, vdm;
-    int corrupt, non_xiaomi;
+    int corrupt, non_xiaomi, svid_zeros, pdo2_zeros, host_role_seen, require_host_for_svid;
 };
 static unsigned answer(struct firmware *f, const uint8_t *request, unsigned bytes, uint8_t *reply) {
     const uint32_t opcode=word(request+8), property=word(request+(bytes==24?16:12));
@@ -64,9 +64,14 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     uint32_t value=0;
     if (property==3) value=f->gauges&1;
     else if (property==0xa5) value=(f->gauges>>1)&1;
-    else if (property==0x17) value=f->non_xiaomi?0x8086:0x2717;
-    else if (property==0x19) value=0xc0dc213c;
-    else if (property==0x1a) value=f->vdm;
+    else if (property==0x17) {
+        if (f->require_host_for_svid && !f->host_role_seen) value=0;
+        else if (f->svid_zeros>0) {f->svid_zeros--; value=0;}
+        else value=f->non_xiaomi?0x8086:0x2717;
+    } else if (property==0x19) {
+        if (f->pdo2_zeros>0) {f->pdo2_zeros--; value=0;}
+        else value=0x2d12c;
+    } else if (property==0x1a) value=f->vdm;
     else if (property==0x16) value=0x12345678;
     store(reply+16,value); return 24;
 }
@@ -74,7 +79,7 @@ static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {
     unsigned guard=0; uint64_t now=*time;
     while (a->state!=ChargeDone && a->state!=ChargeFailed && guard++<500) {
         uint8_t request[52], reply[52];
-        if (a->state==ChargeHostRole) a->host_ready=1;
+        if (a->state==ChargeHostRole) {a->host_ready=1; f->host_role_seen=1;}
         if (now<a->due_ms) now=a->due_ms;
         unsigned bytes=sheng_charge_auth_next(a,now,request);
         if (!bytes) {now++; continue;}
@@ -156,9 +161,41 @@ static void reconnect(void) {
     require(a.state==ChargeFailed && !a.gauge_verified && !a.adapter_verified && requests<100,
             "Unresponsive GLINK did not end authentication without publishing verification");
 }
+static void delayed_svid_and_throttle(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto={random_bytes,hmac};
+    // Exact Xiaomi 120W behavior: PDO2 (0x2d12c) is valid, SVID is 0 until after DR_Swap to host role,
+    // plus 2 delayed zero reads of SVID and 1 delayed zero read of PDO2.
+    struct firmware delayed={.svid_zeros=2, .pdo2_zeros=1, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
+    uint64_t now=0;
+    complete(&a,&delayed,&now);
+    require(delayed.host_role_seen && a.adapter_verified==1 && a.retries==3,
+            "Host-role-first Xiaomi 120W flow did not authenticate after delayed PDO2/SVID");
+    // Diagnostic refresh must be throttled for 30 s after ChargeDone.
+    uint8_t request[52];
+    sheng_charge_auth_observe(&a,1,6,now+1000);
+    require(sheng_charge_auth_next(&a,now+1000,request)==0,"Diagnostics re-ran before 30 s throttle window");
+    require(sheng_charge_auth_next(&a,now+30000,request)==24,"Diagnostics did not run after 30 s throttle window");
+    // Permanent PDO2==0 (e.g. Mac/PC 5V port) must stop cleanly without requesting host role.
+    struct firmware no_pdo2={.pdo2_zeros=100, .non_xiaomi=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
+    now=0;
+    complete(&a,&no_pdo2,&now);
+    require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
+            "Zero PDO2 partner unexpectedly requested host role or failed to converge");
+    // Permanent SVID==0 after host role must stop cleanly after 5 bounded retries.
+    struct firmware no_svid={.svid_zeros=100, .non_xiaomi=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
+    now=0;
+    complete(&a,&no_svid,&now);
+    require(no_svid.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
+            "Permanent SVID=0 did not stop cleanly after 5 retries");
+}
 int main(void) {
-    struct firmware authentic={0}, mismatch={.corrupt=1}, standard_pps={.non_xiaomi=1};
+    struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, replacement sources and retired replies/timeouts");
+    delayed_svid_and_throttle();
+    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry and diagnostic throttle");
 }

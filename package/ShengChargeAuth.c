@@ -128,9 +128,12 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeGaugeMark:
         return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
     case ChargeAdapterCheck:
-        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargeAdapterSvid) ? 0x19 : 0x17, 0);
+        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
     case ChargeHostRole:
-        if (a->host_ready > 0) {a->vdm_command = 1; a->state = ChargeVdmWrite; return sheng_charge_auth_next(a, now, out);}
+        if (a->host_ready > 0) {
+            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + 200;
+            return 0;
+        }
         if (a->host_ready < 0 || now >= a->deadline_ms) {failure(a, -95, now); return sheng_charge_auth_next(a, now, out);}
         a->due_ms = now + 100; return 0;
     case ChargeVdmWrite:
@@ -160,6 +163,7 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         if (a->diagnostic_cursor < ChargeDiagnosticCount)
             return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
         a->state = a->result ? ChargeFailed : ChargeDone;
+        a->due_ms = now + 30000;
         return 0;
     default:
         return 0;
@@ -204,15 +208,28 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         gauge_done(a, now);
         break;
     case ChargeAdapterCheck:
-        if (a->property == 0x17) {
-            a->diagnostic[ChargeAdapterSvid] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterSvid;
-            if (value != 0x2717) diagnostics(a, 0);
-        } else {
+        if (a->property == 0x19) {
+            if (!value && a->tries < 5) {
+                a->tries++; a->retries++; a->due_ms = now + 500;
+                break;
+            }
             a->diagnostic[ChargePdo2] = (int32_t)value; a->diagnostic_valid |= 1u << ChargePdo2;
+            a->tries = 0;
             if (!value) diagnostics(a, 0);
             else {
-                uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
                 a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + 5000;
+            }
+        } else {
+            if (!value && a->tries < 5) {
+                a->tries++; a->retries++; a->due_ms = now + 500;
+                break;
+            }
+            a->diagnostic[ChargeAdapterSvid] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterSvid;
+            a->tries = 0;
+            if (value != 0x2717) diagnostics(a, 0);
+            else {
+                uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
+                a->vdm_command = 1; a->state = ChargeVdmWrite;
             }
         }
         break;
