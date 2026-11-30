@@ -6,6 +6,7 @@
 //
 // Layouts below are those the framework reads and writes; where a field's meaning is not known it is left zero. Every request is written
 // to the log (type, direction, length) and a request that is not handled is refused, so which ones the framework needs shows in the log.
+#ifndef SHENG_WIFI_TX_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
@@ -476,21 +477,41 @@ void on_rx(const uint8_t *eth, size_t length) { on_rx_packet(const_cast<uint8_t 
 const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_lost, on_rx, flush_rx, on_rx_packet, on_link_update };
 
 // ---- the interface ----
+#endif
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
 void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
-errno_t if_output(ifnet_t, mbuf_t m) {
+// nw_wifi_tx_packet() returns Linux negative errnos (-ENOMEM=-12, -EINVAL=-22, -ENOBUFS=-105);
+// map explicitly to Darwin errno_t so XNU never sees Linux ABI numbers (and -INT_MIN cannot overflow).
+errno_t wifi_tx_errno(int result) {
+  switch (result) {
+    case -12: return ENOMEM;
+    case -22: return EINVAL;
+    case -105: return ENOBUFS;
+    default: return ENOBUFS;
+  }
+}
+errno_t if_output(ifnet_t ifp, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
+  errno_t error = EINVAL;
   if (length >= 14 && length <= 2000) {
     // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
     // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
-    if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
-    else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
+    int result = nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release);
+    if (result) {
+      if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)");
+      error = wifi_tx_errno(result);
+    } else {
+      if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(length), 0);
+      sheng_wifi_wake(); return 0;
+    }
   }
   mbuf_freem(m);
-  return 0;
+  if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
+  return error;
 }
+#ifndef SHENG_WIFI_TX_HOST_TEST
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 #if SHENG_WIFI_ETHERNET
 int ethernet_output(mbuf_t m) { return if_output(gIf, m); }
@@ -1069,3 +1090,4 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
       ifnet_capabilities_enabled(ifp));
 #endif
 }
+#endif

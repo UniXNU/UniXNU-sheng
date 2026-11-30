@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#ifndef SHENG_WIFI_TX_HOST_TEST
 // macOS: the board's network interface en0, an IOEthernetController of the original IONetworkingFamily (SDK headers; the build
 // checks its vtable against the collection's, net-ether-<build>.json). Its address is the WiFi radio's (WifiProbe.cpp: made from
 // /chosen/unique-chip-id), and it carries the WiFi module's frames (WifiNet.cpp, macOS: sheng_ethernet_wifi_attach): the stack's
@@ -242,13 +243,14 @@ public:
         setLinkStatus(kIONetworkLinkValid, nullptr);
         return kIOReturnSuccess;
     }
-    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
-    // as a controller with no carrier does.
+#endif
+    // The WiFi module consumes every frame and reports whether its queue accepted it.
     UInt32 outputPacket(mbuf_t packet, void *) override {
-        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
+        if (int (*output)(mbuf_t) = gWifiOutput) return output(packet) == 0 ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
         freePacket(packet);
         return kIOReturnOutputDropped;
     }
+#ifndef SHENG_WIFI_TX_HOST_TEST
     void link(bool up) {
         if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
         else setLinkStatus(kIONetworkLinkValid, nullptr);
@@ -355,3 +357,4 @@ extern "C" void sheng_ethernet_probe(void)
     thread_t thread = nullptr;
     if (kernel_thread_start(worker, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+#endif
