@@ -1749,8 +1749,9 @@ void audioThread(void *, wait_result_t) {
     if (gAudio.toneMs && !gAudio.outputBlocked) playTone();
     if (gAudio.mode & 4) micBringUp();
     if (!publishService()) {fail(58); return;}
-    if (!gAudio.outputBlocked)
-        __atomic_or_fetch(&gAudio.ctl->state, ShengAudioOutputReady, __ATOMIC_RELEASE);
+    const uint32_t ready = (gAudio.outputBlocked ? 0u : ShengAudioOutputReady) |
+        (gAudio.micReady ? ShengAudioInputReady : 0u);
+    __atomic_or_fetch(&gAudio.ctl->state, ready, __ATOMIC_RELEASE);
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - start);
     stage(60);
