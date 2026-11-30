@@ -227,7 +227,7 @@ static BOOL pairingResponseCompatible(Class cls) {
     return YES;
 }
 static BOOL pairingIdentityAuthorized(PenConnectionPolicy p, PenConnectionInput in, uint64_t address, uint64_t now) {
-    return in.valid && address && address != 0xffffffffffffULL && in.address == address &&
+    return in.valid && in.docked && address && address != 0xffffffffffffULL && in.address == address &&
         now >= in.sampled_ms && now - in.sampled_ms <= 5000 &&
         p.has_identity && p.address == address && p.stable >= 2 && p.deadline_ms > now;
 }
@@ -659,6 +659,12 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     failure=nil;
     fprintf(stderr, "xiaomi-pen-status: exact pen BLE link connected\n");
     if (![pairing isPeerPaired:target] && !pairingPending) {
+        const PenConnectionInput in = connectionInput([self currentPowerSnapshot]);
+        if (!in.docked) {
+            [self stopSession]; target = nil;
+            fprintf(stderr, "xiaomi-pen-status: skipped pairing because pen is not docked\n");
+            return;
+        }
         pairingPending = YES; [pairing pairPeer:target];
         fprintf(stderr, "xiaomi-pen-status: native pairing requested; awaiting confirmation\n");
     }
@@ -734,17 +740,27 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     // PMIC clears its address when the pen leaves the charging link. A known,
     // system-paired peer remains the same identity; it is never used for consent.
     const BOOL attached = targetAddress && [self hasPenHid:targetAddress];
+    const BOOL peerPaired = target && [pairing isPeerPaired:target];
+    const BOOL systemPaired = attached || peerPaired || (remembered && [remembered paired]);
+    if (identityPaired && !systemPaired && !pairingPending) {
+        identityPaired = NO;
+        if (targetAddress && [[[NSUserDefaults standardUserDefaults] stringForKey:@"PairedPenAddress"] isEqual:addressText(targetAddress)])
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"PairedPenAddress"];
+        if (!in.docked) {
+            [self stopSession]; target = nil; targetAddress = 0;
+            manualPairing = profileRequested = NO; failure = nil;
+            memset(&policy, 0, sizeof policy);
+        }
+    }
     const BOOL redocked=fresh && in.docked && !policy.was_docked;
     if(redocked && !attached) {
         [self stopSession];target=nil;manualPairing=profileRequested=NO;failure=nil;
         discoveries=rejectedAddresses=matchingDiscoveries=0;discoverySummaryLogged=NO;
     }
-    const BOOL retainedPair = targetAddress && (identityPaired || attached || (remembered && [remembered paired]));
+    const BOOL retainedPair = targetAddress && systemPaired;
     if (!in.address && retainedPair) {
         in = pen_retain_paired_identity(in, targetAddress, retainedPair, now);
         in.sequence = policy.sequence + 1;
-    } else if (fresh && !in.address && policy.stable >= 2 && policy.deadline_ms > now) {
-        in.address = targetAddress; // Only finish the existing bounded discovery window.
     }
     if (in.address && in.address != 0xffffffffffffULL && in.address != targetAddress && fresh) {
         [self stopSession]; target = nil; targetAddress = in.address; manualPairing = profileRequested = NO; failure = nil;
@@ -781,7 +797,8 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
         discoverySummaryLogged = YES;
     }
     NSString *state = pairingPending?@"等待系统完成笔配对":@"等待稳定的笔状态";
-    if (action == PenUnavailable || action == PenExpired || !in.powered) [self stopSession];
+    const BOOL idleUndockedUnpaired = !in.connected && !in.paired && !in.docked;
+    if (action == PenUnavailable || action == PenExpired || !in.powered || idleUndockedUnpaired) [self stopSession];
     if (action == PenConnected && central.isScanning) [central stopScan];
     if (!snapshot.count) state = @"系统尚未提供笔电源状态";
     else if (!automatic) state = @"只读观察笔状态，未启用蓝牙连接";
@@ -790,18 +807,19 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     else if (central.state == CBManagerStateUnsupported) state = @"系统 BLE 服务不可用";
     else if (in.connected) state = [health[@"input_access"] isEqual:@0] && number(health,@"running") && !number(health,@"bridge_error") ? @"笔已连接" : @"笔已连接，笔压服务未就绪";
     else if(in.docked && !freshPhysicalIdentity && !in.paired) state=@"已检测磁吸，等待笔身份；请贴回充电位置";
+    else if (idleUndockedUnpaired) { state = @"未配对，磁吸触控笔后自动配对"; manualPairing = NO; }
     else if (action == PenUnavailable) { state = @"笔地址不可用或状态已过期"; manualPairing = NO; }
     else if (!in.powered) state = @"等待系统蓝牙开启";
     else if (action == PenExpired) state = in.docked?@"连接暂未完成，磁吸期间稍后自动重试":@"等待重新磁吸后自动连接";
     else if (manualPairing) state = @"需要在系统蓝牙设置中确认配对";
     else if (action == PenScan) {
         failure = nil;
-        state = @"正在寻找电源侧检测到的笔";
+        state = @"正在寻找磁吸检测到的笔";
         if (!central.isScanning) [central scanForPeripheralsWithServices:nil options:nil];
     } else if (action == PenConnect) {
         failure = nil;
         if (central.isScanning) [central stopScan];
-        if (target.state==CBPeripheralStateConnected && !in.paired && !pairingPending) {
+        if (target.state==CBPeripheralStateConnected && !in.paired && !pairingPending && in.docked) {
             state=@"正在自动配对磁吸检测到的笔";
             ownsConnection=YES;pairingPending=YES;
             [central connectPeripheral:target options:nil];[pairing pairPeer:target];
@@ -815,13 +833,13 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     } else if (pairingPending) state = pairingConsentSent ? @"已确认本机磁吸笔，等待系统完成配对" : @"等待系统配对结果";
     else if (profileRequested) state = @"已配对，等待系统 HID 接入";
     else if (ownsConnection) state = @"正在建立笔的 BLE 连接";
-    else if (central.isScanning) state = @"正在寻找电源侧检测到的笔";
+    else if (central.isScanning) state = @"正在寻找磁吸检测到的笔";
     if (failure.length && (action == PenExpired || manualPairing))
         state = [state stringByAppendingFormat:@"：%@", failure];
     if (![state isEqualToString:lastState]) {
         fprintf(stderr, "xiaomi-pen-status: %s\n", state.UTF8String); lastState = state;
     }
-    const BOOL activeConnecting = automatic && item && !in.connected &&
+    const BOOL activeConnecting = automatic && item && !in.connected && !idleUndockedUnpaired &&
         (action == PenScan || action == PenConnect || pairingPending || profileRequested || ownsConnection || central.isScanning);
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"ShowDockNotice"] && automatic && item) {
         if (activeConnecting) {
@@ -840,6 +858,9 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
             [dockCapsule showStatusTitle:@"触控笔已连接" detail:@"笔压与按键已就绪" badge:badge
                 accent:[NSColor colorWithRed:0.32 green:0.94 blue:0.54 alpha:1.0]
                 symbolName:@"checkmark.circle.fill" autoDismiss:2.8];
+        } else if (pairingToastActive && idleUndockedUnpaired) {
+            pairingToastActive = NO;
+            [dockCapsule dismiss];
         } else if (pairingToastActive && (action == PenExpired || action == PenUnavailable || manualPairing)) {
             pairingToastActive = NO;
             if (dockCapsule) [dockCapsule showStatusTitle:@"触控笔暂未连接" detail:state badge:@"重试"

@@ -19,16 +19,20 @@ int main(void) {
     in.sampled_ms=2000;in.sequence++;
     assert(pen_connection_step(&p,in,2000)==PenScan&&p.deadline_ms==32000);
     assert(pen_connection_step(&p,in,3999)==PenWait);
-    in.docked=0;assert(pen_connection_step(&p,in,3999)==PenWait&&p.deadline_ms==32000);
-    in.sampled_ms=4000;assert(pen_connection_step(&p,in,4000)==PenScan);
-    in.found=1;in.sampled_ms=6000;assert(pen_connection_step(&p,in,6000)==PenConnect);
-    in.sampled_ms=32000;assert(pen_connection_step(&p,in,32000)==PenExpired&&p.retry_ms==47000);
-    in.sampled_ms=48000;assert(pen_connection_step(&p,in,48000)==PenExpired); // no off-dock retry
-    in.docked=1;in.sequence++;assert(pen_connection_step(&p,in,48001)==PenWait&&!p.deadline_ms);
-    in.sequence++;assert(pen_connection_step(&p,in,48002)==PenConnect); // same address redock
-    in.connected=in.paired=1;assert(pen_connection_step(&p,in,48003)==PenConnected&&!p.deadline_ms);
+    // Undocked + unpaired must immediately cancel pairing rather than prompting off-dock.
+    in.docked=0;assert(pen_connection_step(&p,in,3999)==PenWait&&!p.deadline_ms);
+    in.sampled_ms=4000;assert(pen_connection_step(&p,in,4000)==PenWait&&!p.deadline_ms);
+    // Redocking starts a fresh bounded pairing attempt.
+    in.docked=1;in.sequence++;assert(pen_connection_step(&p,in,4001)==PenWait&&!p.deadline_ms);
+    in.sequence++;in.sampled_ms=4002;assert(pen_connection_step(&p,in,4002)==PenScan&&p.deadline_ms==34002);
+    in.found=1;in.sampled_ms=6002;assert(pen_connection_step(&p,in,6002)==PenConnect);
+    in.sampled_ms=34002;assert(pen_connection_step(&p,in,34002)==PenExpired&&p.retry_ms==49002);
+    in.docked=0;in.paired=1;in.sampled_ms=49002;assert(pen_connection_step(&p,in,49002)==PenExpired); // no off-dock retry
+    in.docked=1;in.paired=0;in.sequence++;assert(pen_connection_step(&p,in,49003)==PenWait&&!p.deadline_ms);
+    in.sequence++;assert(pen_connection_step(&p,in,49004)==PenConnect); // same address redock
+    in.connected=in.paired=1;assert(pen_connection_step(&p,in,49005)==PenConnected&&!p.deadline_ms);
     in.connected=in.paired=in.found=0;in.sampled_ms=50000;
-    assert(pen_connection_step(&p,in,50000)==PenScan); // forgotten: discovery, not cached profile route
+    assert(pen_connection_step(&p,in,50000)==PenScan); // forgotten while docked: discovery, not cached profile route
     in.sampled_ms=80000;assert(pen_connection_step(&p,in,80000)==PenExpired);
     in.sampled_ms=94999;assert(pen_connection_step(&p,in,94999)==PenExpired);
     in.sampled_ms=95000;assert(pen_connection_step(&p,in,95000)==PenScan&&p.deadline_ms==125000);
