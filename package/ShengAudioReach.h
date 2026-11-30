@@ -45,8 +45,8 @@ extern "C" {
 
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_SPEAKER 0x4005u
-#define AR_SG_CAPTURE 0x4003u
-#define AR_SG_MIC 0x4007u
+#define AR_SG_CAPTURE 0x4e03u
+#define AR_SG_MIC 0x4e07u
 #define AR_IID_PLAY_SHMEM 0x6001u
 #define AR_IID_PLAY_DEC 0x6002u
 #define AR_IID_PLAY_CNV 0x6003u
