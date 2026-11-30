@@ -8,7 +8,7 @@ int main(void)
 {
     /* PHY mode mapping */
     assert(sheng_wifi_apple_phy_mode(NW_PHY_11AX, 5745) == SHENG_APPLE80211_MODE_11AX);
-    assert(sheng_wifi_apple_phy_mode(NW_PHY_11BE, 5745) == SHENG_APPLE80211_MODE_11AX);
+    assert(sheng_wifi_apple_phy_mode(NW_PHY_11BE, 5745) == SHENG_APPLE80211_MODE_11BE);
     assert(sheng_wifi_apple_phy_mode(NW_PHY_11AC, 5180) == SHENG_APPLE80211_MODE_11AC);
     assert(sheng_wifi_apple_phy_mode(NW_PHY_11N, 2437) == SHENG_APPLE80211_MODE_11N);
     assert(sheng_wifi_apple_phy_mode(NW_PHY_11G, 2412) == SHENG_APPLE80211_MODE_11G);
