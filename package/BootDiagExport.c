@@ -208,20 +208,25 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | C
 
 extern volatile int32_t native_mic_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
+extern volatile uint32_t native_mic_capture_dbg[8] __attribute__((weak_import));
 extern volatile int32_t native_audio_stats[16] __attribute__((weak_import));
 static int unixnu_mic_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_mic_stats) return ENOTSUP;
-  char text[384];
+  char text[512];
   const volatile int32_t *m = native_mic_stats;
   const volatile int32_t *c = &native_mic_capture ? native_mic_capture : NULL;
+  const volatile uint32_t *d = &native_mic_capture_dbg ? native_mic_capture_dbg : NULL;
   const int32_t dsp_status = &native_audio_stats ? native_audio_stats[1] : 0;
   const int n = snprintf(text, sizeof text,
                          "mic: st=%d prm=%x rail=%d swr=%x link=%x slaves=%x id=%x/%x scp=%x rdto=%d ms=%d dsp=%d\n"
-                         "capture: st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d\n",
+                         "capture: st=%d status=%d asked=%d back=%d bytes=%d peak=%d mean=%d nonzero=%d\n"
+                         "cap_dbg: h=%x rej=%u op=%x port=%x ah=%x sz=%u off=%u tok=%u\n",
                          m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[9], m[14], m[15], dsp_status,
                          c ? c[0] : 0, c ? c[1] : 0, c ? c[2] : 0, c ? c[3] : 0,
-                         c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0);
+                         c ? c[4] : 0, c ? c[5] : 0, c ? c[6] : 0, c ? c[7] : 0,
+                         d ? d[0] : 0u, d ? d[1] : 0u, d ? d[2] : 0u, d ? d[3] : 0u,
+                         d ? d[4] : 0u, d ? d[5] : 0u, d ? d[6] : 0u, d ? d[7] : 0u);
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
