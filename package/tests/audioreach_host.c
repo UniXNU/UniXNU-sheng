@@ -391,9 +391,9 @@ int main(void)
     r.opcode = AR_OP_WRITE_DONE; words[0] = 0x9000; words[1] = 0; words[2] = 0x55; words[3] = 0;
     n = gpr_encode(b, sizeof b, &r, words, 32);
     CHECK(ar_parse(b, n, &a) == ArWriteDone && a.address == 0x9000 && a.handle == 0x55);
-    r.opcode = AR_OP_READ_DONE; words[0] = 0; words[1] = 0xa000; words[2] = 0; words[3] = 0x56; words[4] = 1920;
+    r.opcode = AR_OP_READ_DONE; words[0] = 0; words[1] = 0xa000; words[2] = 0; words[3] = 0x56; words[4] = 1920; words[5] = 26716624;
     n = gpr_encode(b, sizeof b, &r, words, 40);
-    CHECK(ar_parse(b, n, &a) == ArReadDone && a.address == 0xa000 && a.data_bytes == 1920);
+    CHECK(ar_parse(b, n, &a) == ArReadDone && a.address == 0xa000 && a.data_bytes == 1920 && a.offset == 0);
     CHECK(ar_parse(b, 10, &a) == ArBad);
     r.opcode = GPR_OP_APM_SPF_STATE; words[0] = 1;
     n = gpr_encode(b, sizeof b, &r, words, 4);
