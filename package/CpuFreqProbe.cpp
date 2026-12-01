@@ -224,6 +224,7 @@ struct MemBcmState {
     BcmInfo mc0, sh0;
     bool ready;
     bool inFlight;
+    unsigned inFlightCmds;
     uint32_t tier, mc0Vote, sh0Vote, sends;
 };
 MemBcmState gMemBcm;
@@ -441,16 +442,33 @@ void initMemBcm() {
     gMemBcm.ready = true;
 }
 
+// Shared TCS 2 does not enable RSC_DRV_IRQ_ENABLE bit 2 (AdspProbe's SPI 5 handler only services TCS 1;
+// enabling bit 2 would trigger an unhandled level-IRQ storm on CPU 0). Confirm completion via either
+// irq_status (if enabled) or the per-TCS hardware status (CONTROLLER_IDLE bit 0) plus CMD_STATUS_COMPL
+// (BIT(16) at cmd_data + 4, matching Linux drivers/soc/qcom/rpmh-rsc.c) for every enabled command slot.
+bool memBcmTcsComplete(unsigned cmdCount) {
+    const uint32_t tcsBit = 1u << kRscSharedTcs;
+    if (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) return true;
+    const uint32_t base = gMemBcm.layout.tcs_stride * kRscSharedTcs;
+    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + base + gMemBcm.layout.status) & 1u)) return false;
+    const uint32_t cmdStatusOff = gMemBcm.layout.cmd_data + 4u;
+    for (unsigned c = 0; c < cmdCount; ++c) {
+        const uint32_t cmdBase = base + gMemBcm.layout.cmd_stride * c;
+        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + cmdBase + cmdStatusOff) & (1u << 16))) return false;
+    }
+    return cmdCount > 0;
+}
+
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
     AppsSmmuLock tcsOwner;
     if (!tcsOwner.ready()) return;
-    const uint32_t tcsBit = 1u << kRscSharedTcs;
-    if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit)) return;
+    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) return;
     QcomRpmhWrite writes[16];
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
     gMemBcm.inFlight = false;
+    gMemBcm.inFlightCmds = 0;
 }
 
 bool applyMemBcmTier(uint32_t tier) {
@@ -477,28 +495,30 @@ bool applyMemBcmTier(uint32_t tier) {
     if (!count) return false;
     AppsSmmuLock tcsOwner;
     if (!tcsOwner.ready()) return false;
-    const uint32_t tcsBit = 1u << kRscSharedTcs;
     QcomRpmhWrite writes[16];
     if (gMemBcm.inFlight) {
-        if (!(rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit))
+        if (!memBcmTcsComplete(gMemBcm.inFlightCmds))
             return false;
         const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
         for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
         gMemBcm.inFlight = false;
+        gMemBcm.inFlightCmds = 0;
     }
     const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, addrs, vals, count, writes, 16);
     if (!n) return false;
     for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
     gMemBcm.inFlight = true;
-    bool done = (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) != 0;
+    gMemBcm.inFlightCmds = count;
+    bool done = memBcmTcsComplete(count);
     for (unsigned tries = 0; !done && tries < 10; ++tries) {
         IOSleep(1);
-        done = (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) != 0;
+        done = memBcmTcsComplete(count);
     }
     if (!done) return false;
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
     gMemBcm.inFlight = false;
+    gMemBcm.inFlightCmds = 0;
     gMemBcm.tier = tier;
     gMemBcm.mc0Vote = mc0Vote;
     gMemBcm.sh0Vote = sh0Vote;

@@ -32,7 +32,8 @@ def run(command, **kwargs):
 def sysctl_fixture():
     source = EXPORT.read_text()
     start = source.index('// The cached CPU sampler is independent of diagnostic export;')
-    end = source.index('\nextern void native_wifi_logf', start)
+    lut_decl = source.index('SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut,', start)
+    end = source.index(';\n', lut_decl) + 2
     production = source[start:end]
     prefix = r'''#include <errno.h>
 #include <stddef.h>
@@ -150,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
          '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
 
     scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
-                 'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate')
+                 'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion')
     for scenario in scenarios:
         run([str(exe), scenario])
 
