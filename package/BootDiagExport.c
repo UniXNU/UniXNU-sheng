@@ -63,6 +63,56 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
 
+extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
+extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
+extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
+extern char native_wifi_note[128][112] __attribute__((weak_import));
+extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
+extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));
+extern size_t nw_wifi_diag_summary(char *, size_t) __attribute__((weak_import));
+static int unixnu_wifi_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_wifi_stats) return ENOTSUP;
+  enum {kWifiDiagCap = 4096};
+  char *text = IOMallocData(kWifiDiagCap);
+  if (!text) return ENOMEM;
+  size_t at = 0;
+  const int st = (int)native_wifi_stats[0];
+  const uint32_t ep = native_wifi_stats[15];
+  const int mhi = &native_wifi_mhi ? (int)native_wifi_mhi[0] : 0;
+  const uint32_t nw_st = &nw_wifi_stats ? nw_wifi_stats.stage : 0;
+  const uint32_t scans = &nw_wifi_stats ? nw_wifi_stats.scans : 0;
+  const uint32_t frames = &nw_wifi_stats ? nw_wifi_stats.frames : 0;
+  const uint32_t beacons = &nw_wifi_stats ? nw_wifi_stats.beacons : 0;
+  const uint32_t bss = &nw_wifi_stats ? nw_wifi_stats.bss_seen : 0;
+  const int err = &nw_wifi_stats ? nw_wifi_stats.last_err : 0;
+  const uint32_t lines = &native_wifi_text_n ? native_wifi_text_n : 0;
+  const uint32_t notes = &native_wifi_note_n ? native_wifi_note_n : 0;
+  int n = snprintf(text + at, kWifiDiagCap - at,
+                   "wifi: st=%d ep=%08x mhi=%d nw_st=%u scans=%u frames=%u beacons=%u bss=%u err=%d lines=%u notes=%u\n",
+                   st, ep, mhi, nw_st, scans, frames, beacons, bss, err, lines, notes);
+  if (n > 0) at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+  if (&nw_wifi_diag_summary && at + 1 < kWifiDiagCap) {
+    const size_t added = nw_wifi_diag_summary(text + at, kWifiDiagCap - at);
+    at += added < kWifiDiagCap - at ? added : kWifiDiagCap - at - 1;
+  }
+  if (&native_wifi_note && notes) {
+    const uint32_t show = notes > 24 ? 24 : notes;
+    const uint32_t start = notes - show;
+    for (uint32_t j = start; j < notes && at + 16 < kWifiDiagCap; ++j) {
+      n = snprintf(text + at, kWifiDiagCap - at, "note: %.110s\n", native_wifi_note[j % 128]);
+      if (n <= 0) break;
+      at += (size_t)n < kWifiDiagCap - at ? (size_t)n : kWifiDiagCap - at - 1;
+    }
+  }
+  text[at] = 0;
+  const int rc = SYSCTL_OUT(req, text, at + 1);
+  IOFreeData(text, kWifiDiagCap);
+  return rc;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_diag, "A",
+            "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices");
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
