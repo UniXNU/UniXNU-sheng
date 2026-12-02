@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 [ "$(id -u)" = 0 ] || { echo 'Run with sudo'; exit 1; }
+/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-login-policy --disable
+launchctl bootout system/org.unixnu.sheng-fingerprint 2>/dev/null || :
+rm -f /Library/LaunchDaemons/org.unixnu.sheng-fingerprint.plist
 [ ! -L /etc/pam.d/sudo_local ] || exit 1
 if [ -f /etc/pam.d/sudo_local ]; then
  tmp=$(mktemp /etc/pam.d/.sheng-fp.XXXXXX)

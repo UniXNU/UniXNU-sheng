@@ -16,7 +16,9 @@ codesign --verify --strict sheng-fp-manager
 codesign --verify --strict sheng-fp-cli
 codesign --verify --strict pam_sheng_fp.so
 [ ! -L /var/db/sheng-fp ] || { echo 'Unsafe DB directory'; exit 1; }
+new_owner=1
 if [ -e /var/db/sheng-fp/owner_uid ]; then
+  new_owner=0
   [ ! -L /var/db/sheng-fp/owner_uid ] || exit 1
   [ "$(cat /var/db/sheng-fp/owner_uid)" = "$uid" ] || { echo 'Database already assigned to another account'; exit 1; }
 fi
@@ -35,14 +37,16 @@ printf '%s\n' "$uid" > /var/db/sheng-fp/owner_uid
 chown root:wheel /var/db/sheng-fp/owner_uid
 chmod 600 /var/db/sheng-fp/owner_uid
 # Start disabled; the App's switch explicitly enables it after a successful DB read.
-printf 'disabled\n' > /var/db/sheng-fp/sudo_disabled
-chmod 600 /var/db/sheng-fp/sudo_disabled
+if [ "$new_owner" = 1 ]; then
+ printf 'disabled\n' > /var/db/sheng-fp/sudo_disabled
+ chmod 600 /var/db/sheng-fp/sudo_disabled
+fi
 helper=/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint
 [ ! -L "$helper" ] || exit 1
 install -d -o root -g wheel -m 755 "$helper"
 install -o root -g wheel -m 755 sheng-fp-cli sheng-fp-manager pam_sheng_fp.so "$helper/"
 install -o root -g wheel -m 755 uninstall.sh "$helper/uninstall.sh"
-if [ -e '/Applications/Xiaomi Fingerprint.app' ]; then mv '/Applications/Xiaomi Fingerprint.app' "/Applications/Xiaomi Fingerprint.previous-$stamp.app"; fi
+
 ditto 'Xiaomi Fingerprint.app' '/Applications/Xiaomi Fingerprint.app'
 chown -R root:wheel '/Applications/Xiaomi Fingerprint.app'
 chmod -R go-w '/Applications/Xiaomi Fingerprint.app'
@@ -62,5 +66,24 @@ if ! grep -q '^# BEGIN sheng fingerprint$' /etc/pam.d/sudo_local; then
  } > "$tmp"
  chown root:wheel "$tmp"; chmod 644 "$tmp"; mv "$tmp" /etc/pam.d/sudo_local
 fi
+install -o root -g wheel -m 755 bootstrap.sh "$helper/bootstrap.sh"
+runtime="$helper/runtime"
+[ ! -L "$runtime" ] || exit 1
+install -d -o root -g wheel -m 755 "$runtime"
+for name in sheng-fp-cli sheng-fp-manager pam_sheng_fp.so sheng-fp-login-policy bootstrap.sh; do
+ install -o root -g wheel -m 755 "$base/$name" "$runtime/$name"
+done
+ditto "$base/Xiaomi Fingerprint.app" "$runtime/Xiaomi Fingerprint.app"
+ditto "$base/ShengFingerprint.bundle" "$runtime/ShengFingerprint.bundle"
+chown -R root:wheel "$runtime"; chmod -R go-w "$runtime"
+job=$(mktemp /tmp/sheng-fp-job.XXXXXX)
+cp org.unixnu.sheng-fingerprint.plist "$job"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:1 $helper/bootstrap.sh" "$job"
+# bootstrap expects the whole bundle source; use an explicitly rooted live bundle.
+/usr/libexec/PlistBuddy -c "Add :ProgramArguments:2 string $runtime" "$job"
+install -o root -g wheel -m 644 "$job" /Library/LaunchDaemons/org.unixnu.sheng-fingerprint.plist
+rm "$job"
+launchctl bootout system/org.unixnu.sheng-fingerprint 2>/dev/null || :
+launchctl bootstrap system /Library/LaunchDaemons/org.unixnu.sheng-fingerprint.plist
 echo "Installed for $owner (UID $uid). Existing fingerprints retained."
 echo 'Open /Applications/Xiaomi Fingerprint.app, refresh and explicitly enable sudo fingerprint.'

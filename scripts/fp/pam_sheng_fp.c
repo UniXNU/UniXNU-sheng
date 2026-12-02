@@ -24,6 +24,7 @@
 #include "ShengFingerprint.h"
 #include "FingerprintDb.h"
 #include "FingerprintPolicy.h"
+#include "FingerprintBio.h"
 #include <pwd.h>
 
 #define FP_DB_DIR          "/var/db/sheng-fp"
@@ -120,7 +121,7 @@ static int fp_load_db(int fd, const char *db_path)
 {
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
     int32_t st = -1;
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_INIT, buf, sizeof(buf), &st) != 0)
+    if (sheng_fp_bio_ready(fd, fp_send_ta) != 0)
         return -1;
     struct stat sb;
     if (stat(db_path, &sb) != 0 || sb.st_size <= 0 || sb.st_size > (off_t)SHENG_FP_DB_MAX_BYTES)
