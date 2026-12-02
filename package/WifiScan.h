@@ -86,7 +86,7 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
 #define SHENG_WIFI_SCAN_MULTIPLE_CHANNELS 0x214u
 #define SHENG_WIFI_SCAN_CHANNEL_ENTRY 12u
 #define SHENG_WIFI_SCAN_CHANNELS_READ 64u   // entries read; a longer list is every band anyway
-#define SHENG_WIFI_SCAN_FREQUENCIES 32u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
+#define SHENG_WIFI_SCAN_FREQUENCIES 64u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
 #define SHENG_WIFI_CHANNEL_2GHZ 0x8u
 #define SHENG_WIFI_CHANNEL_5GHZ 0x10u
 
