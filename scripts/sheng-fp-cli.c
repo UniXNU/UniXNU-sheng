@@ -29,6 +29,7 @@
 #include <unistd.h>
 #include "ShengFingerprint.h"
 #include "fp/FingerprintDb.h"
+#include "fp/FingerprintPolicy.h"
 
 #define DEFAULT_DB_DIR       "/var/db/sheng-fp"
 #define DEFAULT_DB_PATH      "/var/db/sheng-fp/db.bin"
@@ -780,10 +781,13 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
+    int operation = fp_operation_lock();
+    if (operation < 0) { fprintf(stderr, "Fingerprint is busy or operation lock unavailable\n"); return 1; }
     int fd = fp_open();
     if (fd < 0) return 1;
 
     int exit_code = 0;
+    setvbuf(stdout, NULL, _IOLBF, 0);
     const char *cmd = argv[1];
 
     if (strcmp(cmd, "status") == 0) {
