@@ -79,8 +79,9 @@ volatile uint32_t native_thermal_info[9];
 volatile uint32_t native_thermal_over[3];
 volatile int32_t native_thermal_now[8];
 volatile uint32_t native_thermal_lmh[3][8];
-bool sm8550_apps_smmu_lock(void) { return true; }
-void sm8550_apps_smmu_unlock(void) {}
+static bool hostSharedHeld;
+bool sm8550_apps_smmu_lock(void) { if (hostSharedHeld) return false; hostSharedHeld = true; return true; }
+void sm8550_apps_smmu_unlock(void) { hostSharedHeld = false; }
 }
 
 static uint64_t gThermalSampleNsOverride = 0;
@@ -761,6 +762,7 @@ static int memBcmCompletionTest() {
     CHECK(!applyMemBcmTier(2));
     CHECK(gSleepCalls == 10);
     CHECK(gMemBcm.inFlight && gMemBcm.inFlightCmds == 2);
+    CHECK(hostSharedHeld && !sm8550_apps_smmu_lock());
     CHECK(gMemBcm.tier == 0 && gMemBcm.sends == 0);
     CHECK(rsc[cmdEnableIdx] == 3u);
 
@@ -777,13 +779,14 @@ static int memBcmCompletionTest() {
     rsc[cmd1StatusIdx] = 1u << 16;
     reclaimMemBcmInFlight();
     CHECK(!gMemBcm.inFlight && gMemBcm.inFlightCmds == 0);
+    CHECK(!hostSharedHeld && gMemBcm.tier == 2 && gMemBcm.sends == 1);
     CHECK(rsc[cmdEnableIdx] == 0u && rsc[ctrlIdx] == 0u);
 
     // 4. Subsequent tier 2 vote completes via status + CMD_STATUS_COMPL (irq_status=0) with 0 sleeps.
     gSleepCalls = 0;
     CHECK(applyMemBcmTier(2));
     CHECK(gSleepCalls == 0);
-    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 2 && gMemBcm.sends == 1);
+    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 2 && gMemBcm.sends == 2);
     CHECK(gMemBcm.mc0Vote == 16381u && gMemBcm.sh0Vote == 16381u);
     CHECK(rsc[cmdEnableIdx] == 0u && rsc[ctrlIdx] == 0u);
 
@@ -793,9 +796,12 @@ static int memBcmCompletionTest() {
     rsc[cmd1StatusIdx] = 0u;
     rsc[irqStatusIdx] = 1u << kRscSharedTcs;
     CHECK(applyMemBcmTier(1));
-    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 1 && gMemBcm.sends == 2);
+    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 1 && gMemBcm.sends == 3);
     CHECK(gMemBcm.mc0Vote == 8191u && gMemBcm.sh0Vote == 8191u);
 
+    CHECK(applyMemBcmTier(0));
+    CHECK(gMemBcm.tier == 0 && gMemBcm.mc0Vote == 0 && gMemBcm.sh0Vote == 0);
+    CHECK(!hostSharedHeld);
     gMemBcm = {};
     cleanup();
     return 0;
