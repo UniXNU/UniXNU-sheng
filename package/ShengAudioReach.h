@@ -2,7 +2,7 @@
 /* The audio DSP's graph manager (APM) commands for the sheng speaker and microphone paths, as GPR packets. Two graphs per direction:
  * a device graph that owns the hardware endpoint and a stream graph that owns the shared memory endpoint; the stream graph's open
  * carries the connection into the device graph. Instance numbers follow the board topology (device subgraph 0x4005 for the secondary
- * MI2S speakers, 0x4007 for codec DMA TX3, stream subgraphs 0x4001 playback and 0x4003 capture). Each packet stays within one GLINK
+ * MI2S speakers, 0x4e07 for codec DMA TX3, stream subgraphs 0x4001 playback and 0x4e03 capture). Each packet stays within one GLINK
  * intent (GPR_MAX_PACKET). Pure encoding: no I/O, no waits. */
 #ifndef SHENG_AUDIOREACH_H
 #define SHENG_AUDIOREACH_H
