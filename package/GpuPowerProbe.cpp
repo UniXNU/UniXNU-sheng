@@ -793,8 +793,14 @@ void irqAndTimer() {
     setRow(3, row);
 }
 
-NativeAdrenoSubmit gSubmit;
-NativeAdrenoUserClient gClient;
+// Heap-allocated on demand rather than statically placed in (__DATA,__data) (~35 KiB combined),
+// keeping the native kernel __DATA segment comfortably inside the fileset collection boundary.
+NativeAdrenoSubmit *gSubmit = nullptr;
+NativeAdrenoUserClient *gClient = nullptr;
+NativeAdrenoSubmit *ensureSubmit() {
+    if (!gSubmit) gSubmit = new NativeAdrenoSubmit;
+    return gSubmit;
+}
 extern "C" {
 // open, query, then per round: alloc/map status, submit, wait, verified words (of 4), cpu map/unmap, frees, GFSR
 uint32_t native_gpu_uc[16];
@@ -808,7 +814,8 @@ IOReturn ucCall(uint32_t method, const void *in, void *out) {
     setRow(6, mark);
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     const size_t os = NativeAdrenoUserClient::outputSize(method);
-    return gClient.dispatch(method, in, NativeAdrenoUserClient::inputSize(method), os ? out : nullptr, os, &clock);
+    if (!gClient) return kIOReturnNotOpen;
+    return gClient->dispatch(method, in, NativeAdrenoUserClient::inputSize(method), os ? out : nullptr, os, &clock);
 }
 // One round through the user-client dispatch only: two buffer objects (an indirect buffer, a target), mapped at fresh GPU
 // addresses, the IB writing three known dwords into the target with CP_MEM_WRITE, submitted, waited on by the CP timestamp
@@ -827,7 +834,7 @@ int ucRound(unsigned round, uint64_t ibIova, uint64_t tgtIova, uint32_t pattern,
     NativeAdrenoAbiBoMap mapIb{ib.handle, ibIova, 1, 0, 2, 0}, mapTgt{tgt.handle, tgtIova, 3, 0, 2, 0};
     NativeAdrenoAbiBoMapReply r1{}, r2{};
     if (!step(ucCall(NativeAdrenoMethodBoMap, &mapIb, &r1)) || !step(ucCall(NativeAdrenoMethodBoMap, &mapTgt, &r2))) return -1;
-    NativeAdrenoMemory *ibMem = gClient.memoryOf(ib.handle), *tgtMem = gClient.memoryOf(tgt.handle);
+    NativeAdrenoMemory *ibMem = gClient->memoryOf(ib.handle), *tgtMem = gClient->memoryOf(tgt.handle);
     if (!ibMem || !tgtMem) {step(kIOReturnNotFound); return -1;}
     volatile uint32_t *iw = static_cast<volatile uint32_t *>(ibMem->mapping()), *tw = static_cast<volatile uint32_t *>(tgtMem->mapping());
     for (unsigned i = 0; i < 1024; ++i) tw[i] = 0xdeadbeef;
@@ -899,7 +906,7 @@ void ucStress() {
     if (!bigStatus && !ucCall(NativeAdrenoMethodBoAlloc, &small, &ib)) {
         NativeAdrenoAbiBoMap mb{big.handle, kBigIova, 3, 0, 2, 0}, mi{ib.handle, kIbIova, 1, 0, 2, 0};
         NativeAdrenoAbiBoMapReply r{};
-        NativeAdrenoMemory *bm = gClient.memoryOf(big.handle), *im = gClient.memoryOf(ib.handle);
+        NativeAdrenoMemory *bm = gClient->memoryOf(big.handle), *im = gClient->memoryOf(ib.handle);
         if (bm) spans = unsigned(bm->spanCount());
         const uint64_t mapStart = ringNow(nullptr);
         const IOReturn bigMap = bm && im ? ucCall(NativeAdrenoMethodBoMap, &mb, &r) : kIOReturnNotReady;
@@ -942,7 +949,7 @@ void ucStress() {
         constexpr uint64_t kTgtIova = 0x10020000ull;
         NativeAdrenoAbiBoMap mt{tgt.handle, kTgtIova, 3, 0, 2, 0};
         NativeAdrenoAbiBoMapReply r{};
-        NativeAdrenoMemory *tm = gClient.memoryOf(tgt.handle), *im = gClient.memoryOf(ib.handle);
+        NativeAdrenoMemory *tm = gClient->memoryOf(tgt.handle), *im = gClient->memoryOf(ib.handle);
         if (tm && im && !ucCall(NativeAdrenoMethodBoMap, &mt, &r)) {
             volatile uint32_t *tw = static_cast<volatile uint32_t *>(tm->mapping());
             volatile uint32_t *iw = static_cast<volatile uint32_t *>(im->mapping());
@@ -985,7 +992,7 @@ void ucStress() {
     }
     // Drain and free what the stress made (the caller closes the client afterwards).
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
-    gSubmit.waitAll(&clock, 200000);
+    if (gSubmit) gSubmit->waitAll(&clock, 200000);
     const uint64_t leftovers[3] = {big.handle, ib.handle, tgt.handle};
     for (const uint64_t h : leftovers) {
         if (!h) continue;
@@ -1003,12 +1010,16 @@ void userClientTest() {
     if (!vm) {setRow(6, "U novm"); return;}
     IOReturn err = 0;
     int errAt = -1, ok = 0, n = 0;
-    const IOReturn attached = gSubmit.attach(vm, &gRing);
+    NativeAdrenoSubmit *submit = ensureSubmit();
+    if (!submit) {setRow(6, "U nosubmit"); return;}
+    gClient = new NativeAdrenoUserClient;
+    if (!gClient) {setRow(6, "U noclient"); return;}
+    const IOReturn attached = submit->attach(vm, &gRing);
     // input_bits 32: the 4 GiB TTBR0 aperture; output_bits 40 for the BO allocations
-    const IOReturn opened = attached ? attached : gClient.open(NativeAdrenoAbiVersion, vm, &gSubmit, &gRing, 32, 40);
+    const IOReturn opened = attached ? attached : gClient->open(NativeAdrenoAbiVersion, vm, submit, &gRing, 32, 40);
     u[0] = uint32_t(attached);
     u[1] = uint32_t(opened);
-    if (opened) {snprintf(row, sizeof row, "U open a%x o%x", u[0], u[1]); setRow(6, row); return;}
+    if (opened) {delete gClient; gClient = nullptr; snprintf(row, sizeof row, "U open a%x o%x", u[0], u[1]); setRow(6, row); return;}
     NativeAdrenoAbiParams params{};
     if (!ucCall(NativeAdrenoMethodQuery, nullptr, &params)) ok += params.input_bits == 32 && params.output_bits == 40;
     ++n;
@@ -1025,9 +1036,11 @@ void userClientTest() {
     u[7] = gSmmuMap ? *reinterpret_cast<volatile uint32_t *>(gSmmuMap->getVirtualAddress() + 0x48) : 0xdead;
     setRow(6, "U ok.. (stress running)");
     ucStress();
-    const IOReturn closed = gClient.close();
+    const IOReturn closed = gClient->close();
+    delete gClient;
+    gClient = nullptr;
     u[8] = uint32_t(closed);
-    u[9] = uint32_t(gSubmit.stats().completed);
+    u[9] = uint32_t(submit->stats().completed);
     // U ok<steps ok>/<steps> e<first error>@<step> v<round1>/<round2 dwords of 4> q<GPU irqs> c<close> s<CB0 FSR> G<GFSR>
     snprintf(row, sizeof row, "U ok%d/%d e%x@%d v%d/%d q%u c%x s%x G%x", ok, n, unsigned(err), errAt, v1, v2, u[6],
              unsigned(closed), gpuFsr(), u[7]);
@@ -1317,8 +1330,10 @@ void publishAndWrapperTest(bool rounds) {
     if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {setRow(5, "P nolink"); return;}
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr;
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
+    NativeAdrenoSubmit *submit = ensureSubmit();
+    if (!submit) {setRow(5, "P nosubmit"); return;}
     // userClientTest attaches the submit object; with the self-tests skipped it still has to be attached before a client opens.
-    if (vm) gSubmit.attach(vm, &gRing);
+    if (vm) submit->attach(vm, &gRing);
     // The CP's switch between the two rings, when the board asked for it: the trigger registers through the GPU's window and the GMU's
     // keepalive vote, each ring's record and SMMU info page (their GPU addresses and CPU mappings), and the clock the switches are
     // timed with.
@@ -1330,7 +1345,7 @@ void publishAndWrapperTest(bool rounds) {
         setup.pages.record_cpu[0] = const_cast<uint8_t *>(gGpuCpu[5]); setup.pages.record_cpu[1] = const_cast<uint8_t *>(gGpuCpu[6]);
         setup.pages.smmu_cpu[0] = const_cast<uint8_t *>(gGpuCpu[7]); setup.pages.smmu_cpu[1] = const_cast<uint8_t *>(gGpuCpu[8]);
         setup.now = ringNow; setup.clock = nullptr; setup.mode = gPreemptMode;
-        const IOReturn on = gSubmit.setPreemption(&gRing, &gRing1, setup, true);
+        const IOReturn on = submit->setPreemption(&gRing, &gRing1, setup, true);
         native_gpu_preempt[0] = uint32_t(on);
     }
     native_adreno_dram_read32 = dramRead32;
@@ -1342,7 +1357,7 @@ void publishAndWrapperTest(bool rounds) {
     openCpAperture();
     const unsigned ias = NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0;
     gDeviceInfo.va_size = ias > 32 ? (1ull << ias) - GpuClientVaStart : 0;
-    const IOReturn published = native_adreno_publish(vm, &gSubmit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
+    const IOReturn published = native_adreno_publish(vm, submit, &gRing, &clock, timer ? nullptr : &gTimer, &gDeviceInfo, ias, 40);
     IOService *svc = published ? nullptr : native_adreno_published_service();
     int ok = 0, n = 0, errAt = -1, v1 = -1, v2 = -1;
     IOReturn err = 0;
