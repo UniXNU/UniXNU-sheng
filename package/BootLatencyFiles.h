@@ -16,7 +16,7 @@ static const char bl_crash_proc_buf[][28] BL_DC_STR = {
  "STExtractionService","dasd","WidgetRenderer","FitnessWidget","CalendarWidget",
  "WindowServer","Finder","loginwindow","System Settings","WallpaperAgent","WallpaperVideoExtension",
  "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials",
- "Google Chrome","Obs5Bench","java"
+ "Google Chrome","Obs5Bench","java","NmShaderCachePrecompile"
 };
 enum {BlCrashProcessCount=sizeof bl_crash_proc_buf/sizeof bl_crash_proc_buf[0]};
 static inline int bl_crash_process(const char *path) {
@@ -62,7 +62,9 @@ static const char bl_phase1_paths[][68] BL_DC_STR = {
  "/private/var/tmp/NativeAdrenoMetal.cache/phase1.ws.cpuprof.json",
  "/Users/Shared/unixnu-test/obs5/phase1.obs5.cpuprof.json",
  "/Users/Shared/unixnu-test/obs5/phase1.obs5.im.json",
- "/Users/Shared/unixnu-test/nativemetal-oslog.log"
+ "/Users/Shared/unixnu-test/nativemetal-oslog.log",
+ "/Users/Shared/unixnu-test/chrome-gpu.log",
+ "/Users/Shared/unixnu-test/nm-shader-precompile.json"
 };
 static const char bl_session_prefix[] BL_DC_STR = "/Users/Shared/unixnu-test/";
 static inline unsigned bl_phase1_limit(const char *path) {
@@ -72,7 +74,8 @@ static inline unsigned bl_phase1_limit(const char *path) {
     !strcmp(path,bl_phase1_paths[8]) || !strcmp(path,bl_phase1_paths[9]) ||
     !strcmp(path,bl_phase1_paths[10]) || !strcmp(path,bl_phase1_paths[11]))
   return 400*1024;
- if(!strcmp(path,bl_phase1_paths[6]) || !strcmp(path,bl_phase1_paths[7]) || !strcmp(path,bl_phase1_paths[24]))
+ if(!strcmp(path,bl_phase1_paths[6]) || !strcmp(path,bl_phase1_paths[7]) || !strcmp(path,bl_phase1_paths[24]) ||
+    !strcmp(path,bl_phase1_paths[25]) || !strcmp(path,bl_phase1_paths[26]))
   return 256*1024;
  if(!strcmp(path,bl_phase1_paths[12]) || !strcmp(path,bl_phase1_paths[13]) ||
     !strcmp(path,bl_phase1_paths[17]) || !strcmp(path,bl_phase1_paths[18]) ||
@@ -102,7 +105,7 @@ static inline unsigned bl_macos_file_limit(const char *path) {
   "daemon.log","agent.log","graphics-events.log","graphics-events-previous.log",
   "graphics-state.log","video-probe.log","previous-video-probe.log","icon-probe.log",
   "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png",
-  "nativemetal-oslog.log"
+  "nativemetal-oslog.log","chrome-gpu.log","nm-shader-precompile.json"
  };
  if(!strncmp(path,cache,sizeof cache-1)) {
   const char *name=path+sizeof cache-1;
@@ -121,7 +124,7 @@ static inline unsigned bl_macos_file_limit(const char *path) {
   if(!strcmp(name,sess_n[7]) || !strcmp(name,sess_n[8]))return 256*1024;
   if(!strcmp(name,sess_n[9]) || !strcmp(name,sess_n[10]))return 2*1024*1024;
   if(!strcmp(name,sess_n[11]) || !strcmp(name,sess_n[12]))return 2*1024*1024;
-  if(!strcmp(name,sess_n[13]))return 256*1024;
+  if(!strcmp(name,sess_n[13]) || !strcmp(name,sess_n[14]) || !strcmp(name,sess_n[15]))return 256*1024;
  }
  return 0;
 }
