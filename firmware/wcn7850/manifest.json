@@ -12,9 +12,23 @@
       "bytes": 299660
     },
     "board-2.bin": {
-      "sha256": "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
-      "bytes": 2431968
+      "sha256": "80886540eb297dbf729895bac3007c0e1d0623d5de0070b78baa63c9aa35fef3",
+      "bytes": 2431960
+    },
+    "board.bin": {
+      "sha256": "d4f92e9f11bc530d7287f346b96ad3f7e56e6ad6c12f2a0977b267a0ee274a6a",
+      "bytes": 88760
     }
   },
-  "provenance": "Matches installed sheng WFW1 firmware, verified by read-only SHA-256 comparison on 2026-11-04."
+  "provenance": "Firmware is pinned to linux-firmware revision above. board-2.bin and board.bin are deterministically derived from its original board-2.bin by scripts/sheng_wifi_bdf.py; source and output hashes are verified. No Xiaomi vendor blobs are included.",
+  "bdf_derivation": {
+    "script": "scripts/sheng_wifi_bdf.py",
+    "source_sha256": "6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd",
+    "mobile_board_index": 7,
+    "replacement_indices": [
+      6,
+      20
+    ],
+    "fallback_board_index": 20
+  }
 }

@@ -76,3 +76,20 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-s
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps, the board.toml keys and the verification the run performs.
 
+
+## Wi-Fi integration draft
+
+The Wi-Fi device draft pairs with [Ath12kWifi #16](https://github.com/UniXNU/Ath12kWifi/pull/16). Until that component change is merged, fetch the published fork branch before checking out the pinned gitlink:
+
+```sh
+git -C drivers/Ath12kWifi fetch https://github.com/DinnerABC/Ath12kWifi.git fix/sheng-wifi-reg-bdf
+git -C drivers/Ath12kWifi checkout --detach e5fdea6
+python3 scripts/check-wifi-link-host.py
+python3 scripts/check-wifi-scan-host.py
+```
+
+The firmware manifest records the pinned upstream BDF source and derived outputs.
+The packaging script derives board data using `scripts/sheng_wifi_bdf.py` on a clean
+cache, then verifies the output sizes and hashes. No firmware binary is tracked.
+Regulatory/BDF fallback, scan and link reporting are included; this exact isolated
+source combination still needs device qualification.
