@@ -76,3 +76,43 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-s
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps, the board.toml keys and the verification the run performs.
 
+
+## Fingerprint development draft
+
+Fingerprint is opt-in (`fingerprint=1`). The macOS runtime now selects the native
+App/root service/PAM bundle automatically. Merge UniXNU #347 before this device
+PR #168. Host build and user-reported CLI DB/enrollment results do not qualify
+initial system login. A screensaver Authorization Plug-in is implemented with a
+preserved password fallback; real unlock is not yet qualified. CryptoTokenKit
+and initial login mechanisms remain unimplemented.
+Stock signed fpcsheng.mbn and keymint.mbn must be supplied in
+`.cache/firmware/qcom/sm8550/sheng/`; the runtime checks their pinned sizes/hashes
+and packages them automatically. Missing or mismatched firmware stops packaging.
+No TA binaries, tokens or templates are tracked.
+
+```sh
+python3 scripts/check-fingerprint-host.py
+clang -Wall -Wextra -Werror -O2 -Ipackage scripts/sheng-fp-cli.c -o /tmp/sheng-fp-cli
+clang -Wall -Wextra -Werror -O2 -arch arm64 -bundle -Ipackage scripts/fp/pam_sheng_fp.c -lpam -o /tmp/pam_sheng_fp.so
+```
+
+These commands build host artifacts only. Raw TA, enrollment, RPMB and PAM actions
+require separate device qualification; host compilation does not validate them.
+
+### Large encrypted database transfer
+
+The CLI/PAM shared transport streams encrypted blobs up to an 8 MiB host file
+bound through packets no larger than 4 KiB. The bound is not a TA storage quota
+or a fingerprint-count increase. The inspected stock TA has five template slots
+per group; this tool selects group 1. Commands 16/17 return remaining byte counts.
+`sheng-fp-cli db-save` exports existing TA state without bio_init or reenrollment.
+A complete export is written through a temporary file and renamed into place.
+Run `python3 scripts/check-fingerprint-db-host.py` for chunk/atomic-file regressions.
+
+### Native manager and optional sudo PAM
+
+Normal sheng macOS packaging builds and embeds Xiaomi Fingerprint.app, a root
+launchd service, protected CLI and account-bound optional sudo PAM. No target
+installer or repeated administrator authorization is needed. See the
+[system-service guide](scripts/fp/README.md) for stock TA inputs, first-account
+binding, default-disabled sudo, recovery and standalone development builds.
