@@ -94,3 +94,13 @@ clang -Wall -Wextra -Werror -O2 -arch arm64 -bundle -Ipackage scripts/fp/pam_she
 
 These commands build host artifacts only. Raw TA, enrollment, RPMB and PAM actions
 require separate device qualification; host compilation does not validate them.
+
+### Large encrypted database transfer
+
+The CLI/PAM shared transport streams encrypted blobs up to an 8 MiB host file
+bound through packets no larger than 4 KiB. The bound is not a TA storage quota
+or a fingerprint-count increase. The inspected stock TA has five template slots
+per group; this tool selects group 1. Commands 16/17 return remaining byte counts.
+`sheng-fp-cli db-save` exports existing TA state without bio_init or reenrollment.
+A complete export is written through a temporary file and renamed into place.
+Run `python3 scripts/check-fingerprint-db-host.py` for chunk/atomic-file regressions.

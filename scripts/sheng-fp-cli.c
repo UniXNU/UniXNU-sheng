@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "ShengFingerprint.h"
+#include "fp/FingerprintDb.h"
 
 #define DEFAULT_DB_DIR       "/var/db/sheng-fp"
 #define DEFAULT_DB_PATH      "/var/db/sheng-fp/db.bin"
@@ -246,40 +247,23 @@ static int ensure_bio_ready(int fd, const char *db_path)
     int32_t st = -1;
     /* bio_init is idempotent or re-inits cleanly if not yet initialized */
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_INIT, buf, sizeof(buf), &st) != 0) return -1;
-    /* Load encrypted DB blob if file exists and is non-empty */
+    if (st != 0) { fprintf(stderr, "bio_init failed: %d\n", st); return -1; }
     if (db_path) {
         struct stat sb;
-        if (stat(db_path, &sb) == 0 && sb.st_size > 0 && sb.st_size <= (off_t)(SHENG_FP_CTL_MAX_CMD_BYTES - 0x100u)) {
-            FILE *fp = fopen(db_path, "rb");
-            if (fp) {
-                uint32_t total = (uint32_t)sb.st_size;
-                uint8_t *blob = (uint8_t *)malloc(total);
-                if (blob && fread(blob, 1, total, fp) == total) {
-                    /* Cancel any stale transfer, then start mode=1 (load) */
-                    (void)ta_cmd(fd, SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_CANCEL, buf, sizeof(buf), &st);
-                    sheng_fp_pack_ta_cmd(buf, sizeof(buf), SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_START, sizeof(buf));
-                    sheng_fp_put_le32(buf + 0x18, 1u); /* mode = load */
-                    sheng_fp_put_le32(buf + 0x1c, total);
-                    if (fp_send_ta(fd, buf, sizeof(buf), &st) == 0 && st == 0) {
-                        uint32_t cmd_sz = (total + 0x20u < SHENG_FP_TA_DB_MIN_SIZE) ? SHENG_FP_TA_DB_MIN_SIZE : (total + 0x20u);
-                        uint8_t *wbuf = (uint8_t *)calloc(1, cmd_sz);
-                        if (wbuf) {
-                            sheng_fp_pack_ta_cmd(wbuf, cmd_sz, SHENG_FP_TA_TARGET_DB, DB_CMD_WRITE_CHUNK, cmd_sz);
-                            sheng_fp_put_le32(wbuf + 0x14, total);
-                            memcpy(wbuf + 0x18, blob, total);
-                            if (fp_send_ta(fd, wbuf, cmd_sz, &st) != 0 || st != 0) {
-                                fprintf(stderr, "db_blob load failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-                            }
-                            free(wbuf);
-                        }
-                    } else {
-                        fprintf(stderr, "db_blob load start failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-                    }
-                }
-                free(blob);
-                fclose(fp);
+        if (stat(db_path, &sb) == 0) {
+            if (sb.st_size <= 0 || sb.st_size > SHENG_FP_DB_MAX_BYTES) {
+                fprintf(stderr, "invalid encrypted DB size\n"); return -1;
             }
-        }
+            uint32_t total = (uint32_t)sb.st_size;
+            uint8_t *blob = (uint8_t *)malloc(total);
+            FILE *fp = fopen(db_path, "rb");
+            if (!blob || !fp) { free(blob); if (fp) fclose(fp); return -1; }
+            int ok = fread(blob, 1, total, fp) == total;
+            fclose(fp);
+            if (ok) ok = sheng_fp_db_transfer(fd, blob, total, 1, fp_send_ta) == 0;
+            free(blob);
+            if (!ok) { fprintf(stderr, "encrypted DB load failed\n"); return -1; }
+        } else if (errno != ENOENT) { perror("stat(db_path)"); return -1; }
     }
     /* Always set active GID = 1 */
     if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_SET_ACTIVE_GID, DEFAULT_GID, buf, sizeof(buf), &st) != 0 || st != 0) {
@@ -298,42 +282,19 @@ static int save_encrypted_db(int fd, const char *db_path)
         return -1;
     }
     uint32_t total = sheng_fp_get_le32(buf + 0x14);
-    if (total == 0 || total > SHENG_FP_CTL_MAX_CMD_BYTES - 0x100u) {
+    if (total == 0 || total > SHENG_FP_DB_MAX_BYTES) {
         fprintf(stderr, "unexpected wrapped DB size=%u\n", total);
         return -1;
     }
-    (void)ta_cmd(fd, SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_CANCEL, buf, sizeof(buf), &st);
-    sheng_fp_pack_ta_cmd(buf, sizeof(buf), SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_START, sizeof(buf));
-    sheng_fp_put_le32(buf + 0x18, 0u); /* mode = store/export */
-    sheng_fp_put_le32(buf + 0x1c, total);
-    if (fp_send_ta(fd, buf, sizeof(buf), &st) != 0 || st != 0) {
-        fprintf(stderr, "db_blob store start failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-        return -1;
-    }
-    uint32_t cmd_sz = (total + 0x20u < SHENG_FP_TA_DB_MIN_SIZE) ? SHENG_FP_TA_DB_MIN_SIZE : (total + 0x20u);
-    uint8_t *rbuf = (uint8_t *)calloc(1, cmd_sz);
-    if (!rbuf) return -1;
-    sheng_fp_pack_ta_cmd(rbuf, cmd_sz, SHENG_FP_TA_TARGET_DB, DB_CMD_READ_CHUNK, cmd_sz);
-    sheng_fp_put_le32(rbuf + 0x14, total);
-    if (fp_send_ta(fd, rbuf, cmd_sz, &st) != 0 || st != 0) {
-        fprintf(stderr, "db_blob read_chunk failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
-        free(rbuf);
-        return -1;
+    uint8_t *blob = (uint8_t *)malloc(total);
+    if (!blob) return -1;
+    if (sheng_fp_db_transfer(fd, blob, total, 0, fp_send_ta) != 0) {
+        fprintf(stderr, "chunked DB export failed; existing DB retained\n"); free(blob); return -1;
     }
     mkdir(DEFAULT_DB_DIR, 0700);
-    int outfd = open(db_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (outfd < 0) {
-        perror("open(db_path)");
-        free(rbuf);
-        return -1;
-    }
-    ssize_t written = write(outfd, rbuf + 0x18, total);
-    close(outfd);
-    free(rbuf);
-    if (written != (ssize_t)total) {
-        fprintf(stderr, "short write to %s (%zd/%u)\n", db_path, written, total);
-        return -1;
-    }
+    int stored = sheng_fp_db_store(db_path, blob, total);
+    free(blob);
+    if (stored) { perror("save encrypted DB"); return -1; }
     printf("Saved TrustZone-encrypted fingerprint DB (%u bytes) to %s\n", total, db_path);
     return 0;
 }
@@ -805,6 +766,7 @@ static void usage(const char *argv0)
             "  bio-init\n"
             "  wait-finger [timeout_ms]\n"
             "  enroll [db_path]\n"
+            "  db-save [db_path] (export existing TA state without bio_init)\n"
             "  identify [timeout_ms] [db_path]\n"
             "  list [db_path]\n"
             "  delete <fid> [db_path]\n"
@@ -870,6 +832,8 @@ int main(int argc, char **argv)
         int rc = wait_finger_down_and_capture(fd, timeout_ms, 0);
         if (rc == 0) printf("capture_image ok!\n");
         else exit_code = 1;
+    } else if (strcmp(cmd, "db-save") == 0) {
+        exit_code = save_encrypted_db(fd, argc >= 3 ? argv[2] : DEFAULT_DB_PATH) == 0 ? 0 : 1;
     } else if (strcmp(cmd, "enroll") == 0) {
         const char *db_path = (argc >= 3) ? argv[2] : DEFAULT_DB_PATH;
         exit_code = cmd_enroll(fd, db_path);

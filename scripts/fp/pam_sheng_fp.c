@@ -22,6 +22,7 @@
 #include <sys/sys_domain.h>
 #include <unistd.h>
 #include "ShengFingerprint.h"
+#include "FingerprintDb.h"
 
 #define FP_DB_DIR          "/var/db/sheng-fp"
 #define FP_DB_PATH         "/var/db/sheng-fp/db.bin"
@@ -120,7 +121,7 @@ static int fp_load_db(int fd, const char *db_path)
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_INIT, buf, sizeof(buf), &st) != 0)
         return -1;
     struct stat sb;
-    if (stat(db_path, &sb) != 0 || sb.st_size <= 0 || sb.st_size > (off_t)(SHENG_FP_CTL_MAX_CMD_BYTES - 0x100u))
+    if (stat(db_path, &sb) != 0 || sb.st_size <= 0 || sb.st_size > (off_t)SHENG_FP_DB_MAX_BYTES)
         return -1;
     FILE *fp = fopen(db_path, "rb");
     if (!fp) return -1;
@@ -133,22 +134,7 @@ static int fp_load_db(int fd, const char *db_path)
     }
     fclose(fp);
 
-    (void)ta_cmd(fd, SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_CANCEL, buf, sizeof(buf), &st);
-    sheng_fp_pack_ta_cmd(buf, sizeof(buf), SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_START, sizeof(buf));
-    sheng_fp_put_le32(buf + 0x18, 1u);
-    sheng_fp_put_le32(buf + 0x1c, total);
-    int ok = 0;
-    if (fp_send_ta(fd, buf, sizeof(buf), &st) == 0 && st == 0) {
-        uint32_t cmd_sz = (total + 0x20u < SHENG_FP_TA_DB_MIN_SIZE) ? SHENG_FP_TA_DB_MIN_SIZE : (total + 0x20u);
-        uint8_t *wbuf = (uint8_t *)calloc(1, cmd_sz);
-        if (wbuf) {
-            sheng_fp_pack_ta_cmd(wbuf, cmd_sz, SHENG_FP_TA_TARGET_DB, DB_CMD_WRITE_CHUNK, cmd_sz);
-            sheng_fp_put_le32(wbuf + 0x14, total);
-            memcpy(wbuf + 0x18, blob, total);
-            if (fp_send_ta(fd, wbuf, cmd_sz, &st) == 0 && st == 0) ok = 1;
-            free(wbuf);
-        }
-    }
+    int ok = sheng_fp_db_transfer(fd, blob, total, 1, fp_send_ta) == 0;
     free(blob);
     if (!ok) return -1;
     if (ta_cmd_param(fd, SHENG_FP_TA_TARGET_BIO, BIO_CMD_SET_ACTIVE_GID, FP_DEFAULT_GID, buf, sizeof(buf), &st) != 0 || st != 0)
@@ -163,26 +149,14 @@ static void fp_save_db(int fd, const char *db_path)
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_DB, SHENG_FP_TA_DB_GET_WRAPPED_SIZE, buf, sizeof(buf), &st) != 0 || st != 0)
         return;
     uint32_t total = sheng_fp_get_le32(buf + 0x14);
-    if (total == 0 || total > SHENG_FP_CTL_MAX_CMD_BYTES - 0x100u) return;
-    (void)ta_cmd(fd, SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_CANCEL, buf, sizeof(buf), &st);
-    sheng_fp_pack_ta_cmd(buf, sizeof(buf), SHENG_FP_TA_TARGET_DB, DB_CMD_TRANSFER_START, sizeof(buf));
-    sheng_fp_put_le32(buf + 0x18, 0u);
-    sheng_fp_put_le32(buf + 0x1c, total);
-    if (fp_send_ta(fd, buf, sizeof(buf), &st) != 0 || st != 0) return;
-    uint32_t cmd_sz = (total + 0x20u < SHENG_FP_TA_DB_MIN_SIZE) ? SHENG_FP_TA_DB_MIN_SIZE : (total + 0x20u);
-    uint8_t *rbuf = (uint8_t *)calloc(1, cmd_sz);
-    if (!rbuf) return;
-    sheng_fp_pack_ta_cmd(rbuf, cmd_sz, SHENG_FP_TA_TARGET_DB, DB_CMD_READ_CHUNK, cmd_sz);
-    sheng_fp_put_le32(rbuf + 0x14, total);
-    if (fp_send_ta(fd, rbuf, cmd_sz, &st) == 0 && st == 0) {
+    if (total == 0 || total > SHENG_FP_DB_MAX_BYTES) return;
+    uint8_t *blob = (uint8_t *)malloc(total);
+    if (!blob) return;
+    if (sheng_fp_db_transfer(fd, blob, total, 0, fp_send_ta) == 0) {
         mkdir(FP_DB_DIR, 0700);
-        int outfd = open(db_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (outfd >= 0) {
-            (void)write(outfd, rbuf + 0x18, total);
-            close(outfd);
-        }
+        (void)sheng_fp_db_store(db_path, blob, total);
     }
-    free(rbuf);
+    free(blob);
 }
 
 static void pam_say(pam_handle_t *pamh, const char *text)
