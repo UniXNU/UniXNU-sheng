@@ -76,3 +76,21 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-s
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps, the board.toml keys and the verification the run performs.
 
+
+## Fingerprint development draft
+
+Fingerprint is opt-in (`fingerprint=1`). The draft includes the kernel control bridge,
+CLI, Keymaster/Gatekeeper/RPMB listener work and experimental PAM source. It does
+not install or enable PAM. Enrollment persistence, identify and recovery remain
+unqualified. Signed firmware must be independently provisioned from the owner's
+stock source at `/private/var/ngpu/firmware/qcom/sm8550/sheng/fpcsheng.mbn` and
+`keymint.mbn`; no TA binaries, authentication tokens or templates are tracked.
+
+```sh
+python3 scripts/check-fingerprint-host.py
+clang -Wall -Wextra -Werror -O2 -Ipackage scripts/sheng-fp-cli.c -o /tmp/sheng-fp-cli
+clang -Wall -Wextra -Werror -O2 -arch arm64 -bundle -Ipackage scripts/fp/pam_sheng_fp.c -lpam -o /tmp/pam_sheng_fp.so
+```
+
+These commands build host artifacts only. Raw TA, enrollment, RPMB and PAM actions
+require separate device qualification; host compilation does not validate them.

@@ -85,6 +85,76 @@ int main(void) {
     assert(sheng_fp_run(&io, &st, up, n) == -6);
     assert(st.stage < 0 && st.powered == 0 && hw.rail_on == 0 && hw.rst_high == 0);
 
-    printf("fingerprint host tests: FPC1020 stock parameters, power/reset sequence, rollback, and IRQ debounce verified\n");
+    /* Case 6: fpcsheng QSEE outer request + inner common_get_version / sensor_init codec */
+    uint8_t qreq[SHENG_FP_QSEE_REQ_BYTES];
+    sheng_fp_pack_qsee_req(qreq, SHENG_FP_TA_COMMON_VER_SIZE, 0x123456789abcdef0ULL);
+    assert(sheng_fp_get_le32(qreq + 0) == SHENG_FP_TA_COMMON_VER_SIZE);
+    assert(sheng_fp_get_le32(qreq + 4) == 0x9abcdef0u);
+    assert(sheng_fp_get_le32(qreq + 8) == 0x12345678u);
+
+    uint8_t cmdbuf[SHENG_FP_QSEE_CMD_BUF_BYTES];
+    assert(sheng_fp_pack_ta_common_ver(cmdbuf, sizeof(cmdbuf)) == SHENG_FP_TA_COMMON_VER_SIZE);
+    assert(sheng_fp_get_le32(cmdbuf + 0x00) == SHENG_FP_TA_TARGET_COMMON);
+    assert(sheng_fp_get_le32(cmdbuf + 0x04) == SHENG_FP_TA_COMMON_GET_VER);
+    assert(sheng_fp_get_le32(cmdbuf + 0x1c) == SHENG_FP_TA_COMMON_VER_MAX);
+
+    const char *fake_ver = "FPC_TA_N81A_1.2.3";
+    sheng_fp_put_le32(cmdbuf + 0x1c, (uint32_t)(strlen(fake_ver) + 1));
+    memcpy(cmdbuf + 0x20, fake_ver, strlen(fake_ver) + 1);
+    char parsed[48];
+    assert(sheng_fp_parse_ta_common_ver(cmdbuf, sizeof(cmdbuf), parsed, sizeof(parsed)) == strlen(fake_ver));
+    assert(strcmp(parsed, fake_ver) == 0);
+
+    assert(sheng_fp_pack_ta_sensor_init(cmdbuf, sizeof(cmdbuf)) == SHENG_FP_TA_SENSOR_MIN_SIZE);
+    assert(sheng_fp_get_le32(cmdbuf + 0x00) == SHENG_FP_TA_TARGET_SENSOR);
+    assert(sheng_fp_get_le32(cmdbuf + 0x04) == SHENG_FP_TA_SENSOR_INIT);
+
+    memset(&st, 0, sizeof(st));
+    st.stage = ShengFpStageReady;
+    st.qsee_stage = ShengFpQseeSensorInit;
+    st.qsee_ta_obj = 4;
+    st.qsee_fw_bytes = 2232408;
+    st.ta_ver_rc = 0;
+    st.ta_sensor_rc = 0;
+    memcpy(st.ta_ver, fake_ver, strlen(fake_ver) + 1);
+    char full_text[256];
+    assert(sheng_fp_format_status(&st, full_text, sizeof(full_text)) > 0);
+    assert(strstr(full_text, "qsee=7") != NULL && strstr(full_text, "vrc=0x0 src=0x0 ver=FPC_TA_N81A_1.2.3") != NULL);
+
+    /* Case 7: org.unixnu.fingerprint kern_ctl framing and binary status struct */
+    ShengFpCtlStatus ctl_st;
+    sheng_fp_fill_ctl_status(&st, SHENG_FP_CTL_MAX_CMD_BYTES, &ctl_st);
+    assert(ctl_st.version == SHENG_FP_CTL_VERSION);
+    assert(ctl_st.stage == ShengFpStageReady && ctl_st.qsee_stage == ShengFpQseeSensorInit);
+    assert(ctl_st.cmd_buf_bytes == SHENG_FP_CTL_MAX_CMD_BYTES);
+    assert(strcmp(ctl_st.ta_ver, fake_ver) == 0);
+
+    uint8_t req_hdr[SHENG_FP_CTL_REQ_HDR_BYTES];
+    uint32_t parsed_len = 0;
+    sheng_fp_put_le32(req_hdr, SHENG_FP_TA_BIO_MIN_SIZE);
+    assert(sheng_fp_ctl_parse_req(req_hdr, SHENG_FP_CTL_REQ_HDR_BYTES + SHENG_FP_TA_BIO_MIN_SIZE,
+                                  SHENG_FP_CTL_MAX_CMD_BYTES, &parsed_len) == 0);
+    assert(parsed_len == SHENG_FP_TA_BIO_MIN_SIZE);
+    /* Reject truncated, oversized, or length-mismatched frames */
+    assert(sheng_fp_ctl_parse_req(req_hdr, SHENG_FP_CTL_REQ_HDR_BYTES + SHENG_FP_TA_BIO_MIN_SIZE - 1,
+                                  SHENG_FP_CTL_MAX_CMD_BYTES, &parsed_len) == -1);
+    sheng_fp_put_le32(req_hdr, 2u);
+    assert(sheng_fp_ctl_parse_req(req_hdr, SHENG_FP_CTL_REQ_HDR_BYTES + 2u,
+                                  SHENG_FP_CTL_MAX_CMD_BYTES, &parsed_len) == -1);
+    sheng_fp_put_le32(req_hdr, SHENG_FP_CTL_MAX_CMD_BYTES + 1u);
+    assert(sheng_fp_ctl_parse_req(req_hdr, SHENG_FP_CTL_REQ_HDR_BYTES + SHENG_FP_CTL_MAX_CMD_BYTES + 1u,
+                                  SHENG_FP_CTL_MAX_CMD_BYTES, &parsed_len) == -1);
+    assert(SHENG_FP_CTL_LOAD_KM == 3 && SHENG_FP_CTL_SELECT_TA == 4);
+
+    uint8_t rsp_hdr[SHENG_FP_CTL_RSP_HDR_BYTES];
+    sheng_fp_ctl_pack_rsp_hdr(rsp_hdr, -7, 0x80u);
+    int32_t parsed_status = 0;
+    assert(sheng_fp_ctl_parse_rsp_hdr(rsp_hdr, SHENG_FP_CTL_RSP_HDR_BYTES + 0x80u,
+                                      &parsed_status, &parsed_len) == 0);
+    assert(parsed_status == -7 && parsed_len == 0x80u);
+    assert(sheng_fp_ctl_parse_rsp_hdr(rsp_hdr, SHENG_FP_CTL_RSP_HDR_BYTES + 0x7fu,
+                                      &parsed_status, &parsed_len) == -1);
+
+    printf("fingerprint host tests: FPC1020 stock parameters, power/reset sequence, rollback, IRQ debounce, fpcsheng QSEE codec, and kern_ctl framing verified\n");
     return 0;
 }

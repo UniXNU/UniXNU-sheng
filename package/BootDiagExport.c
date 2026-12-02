@@ -63,6 +63,18 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
 
+extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
+static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_fp_status_text) return ENOTSUP;
+  char text[256];
+  const int n = sheng_fp_status_text(text, sizeof text);
+  if (n <= 0) return ENOTSUP;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fingerprint, "A",
+            "Read-only FPC1020 fingerprint hardware and QSEE channel status");
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */

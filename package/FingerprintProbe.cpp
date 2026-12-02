@@ -4,12 +4,17 @@
 // Stage 1-4: PM8550B L9B (3.3 V) via RPMh active TCS 2, TLMM GPIO 41 reset pulse, TLMM GPIO 40 IRQ observation.
 // QSEE Stage 1-5: Qualcomm QTEE SMCInvoke + SHMBridge + MinkIPC CAppLoader (UID 122) to load stock signed fpcsheng.mbn.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include <sys/kern_control.h>
+#include <sys/kern_control_private.h>
+#include <sys/kpi_mbuf.h>
+#include <sys/errno.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
 extern "C" {
@@ -20,6 +25,8 @@ extern "C" {
 int sheng_fw_open(const char *path, void **handle, uint64_t *size) __attribute__((weak_import));
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attribute__((weak_import));
 void sheng_fw_close(void *handle) __attribute__((weak_import));
+int native_ufs_query_desc(uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes) __attribute__((weak_import));
+int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status) __attribute__((weak_import));
 }
 
 // [0] stage, [1] powered, [2] resets, [3] irq_level, [4] irq_edges, [5] rail_found, [6] last_error, [7] boot_ms
@@ -140,19 +147,162 @@ bool registerShm(DmaBuf &buf, int32_t &errOut) {
     return true;
 }
 
+constexpr uint32_t kFpRpmbMemId = QTEE_OBJ_NS_BIT | 0x11u;
+constexpr uint32_t kFpRpmbCboId = QTEE_OBJ_NS_BIT | 0x12u;
+constexpr uint32_t kFpRpmbMapId = QTEE_OBJ_NS_BIT | 0x13u;
+
 struct FpHw {
     Region rst, irq, rsc;
     QcomRpmhResource rail;
     QcomRscLayout layout;
     bool railFound;
     ShengFpState state;
-    DmaBuf qseeIn, qseeOut;
+    DmaBuf qseeIn, qseeOut, qseeCmd, rpmbBuf;
+    uint8_t *rpmbScratch;
     bool shmEnabled;
+    bool rpmbRegistered;
+    bool rpmbInited;
+    uint32_t rpmbSectors;
+    uint32_t rpmbRelWr;
     uint32_t clientEnv;
+    uint32_t regCbo;
     uint32_t appLoader;
     uint32_t appController;
+    uint32_t kmController;
+    IOLock *cmdLock;
+    kern_ctl_ref ctlRef;
 };
 FpHw gFp;
+
+int hwResetSet(void *ctx, uint32_t high);
+int hwIrqRead(void *ctx, uint32_t *level);
+void syncStats();
+
+int fpRpmbInitDevice() {
+    if (gFp.rpmbInited) return 0;
+    if (!&native_ufs_query_desc || !&native_ufs_rpmb_scsi) return -1;
+    uint8_t dev[0x40], geo[0x48], unit[0x23];
+    uint32_t devLen = 0, geoLen = 0, unitLen = 0;
+    memset(dev, 0, sizeof dev); memset(geo, 0, sizeof geo); memset(unit, 0, sizeof unit);
+    if (native_ufs_query_desc(0x00, 0x00, dev, sizeof dev, &devLen) != 0) return -2;
+    if (native_ufs_query_desc(0x07, 0x00, geo, sizeof geo, &geoLen) != 0) return -3;
+    if (native_ufs_query_desc(0x02, 0xc4, unit, sizeof unit, &unitLen) != 0) return -4;
+    uint32_t sectors = 0, relWr = 0;
+    if (qtee_ufs_rpmb_params(dev, devLen, geo, geoLen, unit, unitLen, &sectors, &relWr) != 0) return -5;
+    uint8_t tur[6] = {};
+    for (unsigned tries = 0; tries < 2; ++tries) {
+        uint32_t scsi = 0;
+        if (native_ufs_rpmb_scsi(tur, sizeof tur, 0, nullptr, 0, &scsi) == 0 && scsi == 0) break;
+    }
+    gFp.rpmbSectors = sectors;
+    gFp.rpmbRelWr = relWr;
+    gFp.rpmbInited = true;
+    return 0;
+}
+
+int fpHandleRpmbDispatch() {
+    if (!gFp.rpmbBuf.va || !gFp.rpmbScratch) return -1;
+    flushRange(gFp.rpmbBuf.va, QTEE_RPMB_BUF_ALLOC);
+    uint32_t cmd = 0;
+    memcpy(&cmd, gFp.rpmbBuf.va, sizeof cmd);
+    if (cmd == QTEE_RPMB_CMD_INIT) {
+        qtee_rpmb_init_req req;
+        memcpy(&req, gFp.rpmbBuf.va, sizeof req);
+        int rc = fpRpmbInitDevice();
+        if (req.version <= 1u) {
+            qtee_rpmb_init_res_v1 res{};
+            res.cmd_id = req.cmd_id; res.version = 1u; res.status = rc;
+            res.num_sectors = rc == 0 ? gFp.rpmbSectors : 0;
+            res.rel_wr_count = rc == 0 ? gFp.rpmbRelWr : 0;
+            memcpy(gFp.rpmbBuf.va, &res, sizeof res);
+        } else {
+            qtee_rpmb_init_res_v2 res{};
+            res.cmd_id = req.cmd_id; res.version = 2u; res.status = rc;
+            res.num_sectors = rc == 0 ? gFp.rpmbSectors : 0;
+            res.rel_wr_count = rc == 0 ? gFp.rpmbRelWr : 0;
+            res.dev_type = QTEE_RPMB_DEV_UFS;
+            memcpy(gFp.rpmbBuf.va, &res, sizeof res);
+        }
+    } else if (cmd == QTEE_RPMB_CMD_READ) {
+        qtee_rpmb_rw_req req;
+        memcpy(&req, gFp.rpmbBuf.va, sizeof req);
+        qtee_rpmb_rw_res res{};
+        res.cmd_id = req.cmd_id; res.res_buff_offset = sizeof(res); res.version = req.version;
+        int rc = fpRpmbInitDevice();
+        const uint32_t rel = gFp.rpmbRelWr ? gFp.rpmbRelWr : 1u;
+        const uint32_t blkCnt = req.num_sectors;
+        const uint32_t numTrans = blkCnt ? ((blkCnt + rel - 1u) / rel) : 0;
+        const uint32_t reqNeed = numTrans * QTEE_RPMB_BLK_SIZE;
+        const uint32_t rspBytes = blkCnt * QTEE_RPMB_BLK_SIZE;
+        if (rc == 0 && (!blkCnt || rspBytes > QTEE_RPMB_MAX_DATA_LEN || reqNeed > QTEE_RPMB_MAX_DATA_LEN ||
+                        req.req_buff_offset > QTEE_RPMB_BUF_ALLOC || reqNeed > QTEE_RPMB_BUF_ALLOC - req.req_buff_offset ||
+                        sizeof(res) + rspBytes > QTEE_RPMB_BUF_ALLOC)) rc = -10;
+        if (rc == 0) {
+            memcpy(gFp.rpmbScratch, static_cast<const uint8_t *>(gFp.rpmbBuf.va) + req.req_buff_offset, reqNeed);
+            uint8_t *dst = static_cast<uint8_t *>(gFp.rpmbBuf.va) + sizeof(res);
+            uint32_t rem = blkCnt;
+            for (uint32_t i = 0; i < numTrans; ++i) {
+                const uint32_t chunk = rem > rel ? rel : rem;
+                const uint32_t inBytes = chunk * QTEE_RPMB_BLK_SIZE;
+                uint8_t cdbOut[12], cdbIn[12];
+                uint32_t scsi = 0;
+                qtee_build_rpmb_cdb(cdbOut, 0xb5u, QTEE_RPMB_BLK_SIZE);
+                if (native_ufs_rpmb_scsi(cdbOut, 12, 1, gFp.rpmbScratch + i * QTEE_RPMB_BLK_SIZE, QTEE_RPMB_BLK_SIZE, &scsi) != 0 || scsi != 0) { rc = -11; break; }
+                qtee_build_rpmb_cdb(cdbIn, 0xa2u, inBytes);
+                if (native_ufs_rpmb_scsi(cdbIn, 12, 2, dst, inBytes, &scsi) != 0 || scsi != 0) { rc = -12; break; }
+                dst += inBytes; rem -= chunk;
+            }
+        }
+        res.status = rc; res.res_buff_len = rc == 0 ? rspBytes : 0;
+        memcpy(gFp.rpmbBuf.va, &res, sizeof res);
+    } else if (cmd == QTEE_RPMB_CMD_WRITE) {
+        qtee_rpmb_rw_req req;
+        memcpy(&req, gFp.rpmbBuf.va, sizeof req);
+        qtee_rpmb_rw_res res{};
+        res.cmd_id = req.cmd_id; res.res_buff_offset = sizeof(res); res.version = req.version;
+        int rc = fpRpmbInitDevice();
+        const uint32_t maxRel = gFp.rpmbRelWr ? gFp.rpmbRelWr : 1u;
+        const uint32_t blkCnt = req.num_sectors;
+        const uint32_t reqBytes = blkCnt * QTEE_RPMB_BLK_SIZE;
+        const uint32_t perTrans = (req.rel_wr_count && req.rel_wr_count <= maxRel) ? req.rel_wr_count : maxRel;
+        if (rc == 0 && (!blkCnt || reqBytes > QTEE_RPMB_MAX_DATA_LEN ||
+                        req.req_buff_offset > QTEE_RPMB_BUF_ALLOC || reqBytes > QTEE_RPMB_BUF_ALLOC - req.req_buff_offset ||
+                        sizeof(res) + QTEE_RPMB_BLK_SIZE > QTEE_RPMB_BUF_ALLOC)) rc = -20;
+        if (rc == 0) {
+            memcpy(gFp.rpmbScratch, static_cast<const uint8_t *>(gFp.rpmbBuf.va) + req.req_buff_offset, reqBytes);
+            uint8_t *dst = static_cast<uint8_t *>(gFp.rpmbBuf.va) + sizeof(res);
+            uint8_t resReqFrame[QTEE_RPMB_BLK_SIZE] = {};
+            resReqFrame[510] = 0x00u; resReqFrame[511] = 0x05u;
+            uint32_t done = 0;
+            while (done < blkCnt) {
+                const uint32_t chunk = (blkCnt - done) > perTrans ? perTrans : (blkCnt - done);
+                const uint32_t outBytes = chunk * QTEE_RPMB_BLK_SIZE;
+                uint8_t cdbOut[12], cdbResOut[12], cdbIn[12];
+                uint32_t scsi = 0;
+                qtee_build_rpmb_cdb(cdbOut, 0xb5u, outBytes);
+                if (native_ufs_rpmb_scsi(cdbOut, 12, 1, gFp.rpmbScratch + done * QTEE_RPMB_BLK_SIZE, outBytes, &scsi) != 0 || scsi != 0) { rc = -21; break; }
+                qtee_build_rpmb_cdb(cdbResOut, 0xb5u, QTEE_RPMB_BLK_SIZE);
+                if (native_ufs_rpmb_scsi(cdbResOut, 12, 1, resReqFrame, QTEE_RPMB_BLK_SIZE, &scsi) != 0 || scsi != 0) { rc = -22; break; }
+                qtee_build_rpmb_cdb(cdbIn, 0xa2u, QTEE_RPMB_BLK_SIZE);
+                if (native_ufs_rpmb_scsi(cdbIn, 12, 2, dst, QTEE_RPMB_BLK_SIZE, &scsi) != 0 || scsi != 0) { rc = -23; break; }
+                done += chunk;
+            }
+        }
+        res.status = rc; res.res_buff_len = rc == 0 ? QTEE_RPMB_BLK_SIZE : 0;
+        memcpy(gFp.rpmbBuf.va, &res, sizeof res);
+    } else if (cmd == QTEE_RPMB_CMD_PARTITION) {
+        qtee_rpmb_part_req req;
+        memcpy(&req, gFp.rpmbBuf.va, sizeof req);
+        qtee_rpmb_part_res res{};
+        res.cmd_id = req.cmd_id; res.status = -1; res.rsp_buff_offset = sizeof(res);
+        memcpy(gFp.rpmbBuf.va, &res, sizeof res);
+    } else {
+        flushRange(gFp.rpmbBuf.va, QTEE_RPMB_BUF_ALLOC);
+        return -1;
+    }
+    flushRange(gFp.rpmbBuf.va, QTEE_RPMB_BUF_ALLOC);
+    return 0;
+}
 
 int qseeInvoke(uint32_t cxt, uint32_t op,
                const qtee_buf_desc *ib, unsigned nib,
@@ -169,7 +319,7 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
     const uint32_t invArgs = qcom_scm_args4(4, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL);
     const uint32_t cbArgs = qcom_scm_args4(2, QCOM_SCM_ARG_RW, QCOM_SCM_ARG_VAL, 0, 0);
     ScmRes r = scmCall(QCOM_SCM_FN_QTEE_INVOKE, invArgs, gFp.qseeIn.pa, inSize, gFp.qseeOut.pa, gFp.qseeOut.size);
-    for (unsigned iter = 0; iter < 64; ++iter) {
+    for (unsigned iter = 0; iter < 512; ++iter) {
         flushRange(gFp.qseeOut.va, gFp.qseeOut.size);
         if (r.x0 != 0) { gFp.state.qsee_err = static_cast<int32_t>(r.x0); return -2; }
         if (r.x1 != QTEE_RES_INBOUND_REQ) {
@@ -180,25 +330,97 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
         }
         auto *cb = static_cast<qtee_msg_callback *>(gFp.qseeOut.va);
         const uint32_t cbOp = cb->op & QTEE_OP_MASK;
+        const uint32_t counts = cb->counts;
+        const unsigned cNib = qtee_num_ib(counts), cNob = qtee_num_ob(counts);
+        const unsigned cNio = qtee_num_io(counts), cNoo = qtee_num_oo(counts);
+        uint32_t cbEnd = qtee_align8(static_cast<uint32_t>(sizeof(qtee_msg_callback) + (cNib + cNob + cNio + cNoo) * sizeof(qtee_msg_arg)));
+        for (unsigned i = 0; i < cNib + cNob; ++i) {
+            const uint32_t off = cb->args[i].b.offset, sz = cb->args[i].b.size;
+            if (off <= gFp.qseeOut.size && sz <= gFp.qseeOut.size - off) {
+                const uint32_t end = qtee_align8(off + sz);
+                if (end > cbEnd) cbEnd = end;
+            }
+        }
         uint32_t res = QTEE_MSG_ERROR_UNAVAIL;
         if (cbOp == QTEE_OP_RETAIN || cbOp == QTEE_OP_RELEASE) {
             res = QTEE_MSG_OK;
+        } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_MAP_REGION) {
+            if (cNob >= 1 && cNio >= 1 && cNoo >= 1) {
+                const uint32_t off = cb->args[cNib].b.offset, sz = cb->args[cNib].b.size;
+                const uint32_t memObj = cb->args[cNib + cNob].o;
+                if (memObj == kFpRpmbMemId && gFp.rpmbBuf.pa && off <= gFp.qseeOut.size &&
+                    sizeof(qtee_mapping_info) <= sz && sz <= gFp.qseeOut.size - off) {
+                    qtee_mapping_info info{gFp.rpmbBuf.pa, QTEE_RPMB_BUF_ALLOC, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(gFp.qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpRpmbMapId;
+                    res = QTEE_MSG_OK;
+                }
+            }
         } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_YIELD) {
             IOSleep(1); res = QTEE_MSG_OK;
-        } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_SLEEP && qtee_num_ib(cb->counts) >= 1) {
+        } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_SLEEP && cNib >= 1) {
             uint32_t ms = 1;
             const uint32_t off = cb->args[0].b.offset;
             if (off <= gFp.qseeOut.size - 4u && cb->args[0].b.size >= 4u)
                 memcpy(&ms, static_cast<const uint8_t *>(gFp.qseeOut.va) + off, 4);
             if (ms > 1000u) ms = 1000u;
             IOSleep(ms); res = QTEE_MSG_OK;
+        } else if (cb->cxt == kFpRpmbCboId) {
+            if (cbOp == QTEE_CBO_OP_REQUEST) {
+                const int drc = fpHandleRpmbDispatch();
+                for (unsigned i = 0; i < cNob; ++i) {
+                    const uint32_t off = cb->args[cNib + i].b.offset, sz = cb->args[cNib + i].b.size;
+                    if (off <= gFp.qseeOut.size && sz <= gFp.qseeOut.size - off && sz)
+                        memset(static_cast<uint8_t *>(gFp.qseeOut.va) + off, 0, sz);
+                    cb->args[cNib + i].b.size = (sz == 4u) ? 4u : 0u;
+                }
+                for (unsigned i = 0; i < cNoo; ++i) cb->args[cNib + cNob + cNio + i].o = QTEE_OBJ_NULL;
+                res = (drc == 0) ? QTEE_MSG_OK : QTEE_MSG_ERROR;
+            } else if (cbOp == QTEE_CBO_OP_WAIT) {
+                res = QTEE_MSG_OK;
+            }
         }
         cb->result = res;
+        if (cbEnd < gFp.qseeOut.size)
+            memset(static_cast<uint8_t *>(gFp.qseeOut.va) + cbEnd, 0, gFp.qseeOut.size - cbEnd);
         flushRange(gFp.qseeOut.va, gFp.qseeOut.size);
         r = scmCall(QCOM_SCM_FN_QTEE_CB_RSP, cbArgs, gFp.qseeOut.pa, gFp.qseeOut.size);
     }
     gFp.state.qsee_err = -60;
     return -5;
+}
+
+int sendTaCmdLocked(uint32_t cmdBytes, int32_t &taStatusOut) {
+    if (!gFp.appController || !gFp.qseeCmd.va || cmdBytes < SHENG_FP_CTL_MIN_CMD_BYTES || cmdBytes > gFp.qseeCmd.size)
+        return -22;
+    flushRange(gFp.qseeCmd.va, cmdBytes);
+    uint8_t req[SHENG_FP_QSEE_REQ_BYTES], rspIn[SHENG_FP_QSEE_RSP_BYTES];
+    uint8_t reqOut[SHENG_FP_QSEE_REQ_BYTES], rspOut[SHENG_FP_QSEE_RSP_BYTES];
+    sheng_fp_pack_qsee_req(req, cmdBytes, gFp.qseeCmd.pa);
+    memset(rspIn, 0, sizeof rspIn);
+    memset(reqOut, 0, sizeof reqOut);
+    memset(rspOut, 0, sizeof rspOut);
+    const uint32_t is64 = 1u;
+    const uint8_t empty = 0;
+    const qtee_buf_desc cib[4] = {
+        {req, nullptr, sizeof req},
+        {rspIn, nullptr, sizeof rspIn},
+        {&empty, nullptr, 0},
+        {&is64, nullptr, sizeof is64},
+    };
+    const qtee_buf_desc cob[2] = {
+        {nullptr, reqOut, sizeof reqOut},
+        {nullptr, rspOut, sizeof rspOut},
+    };
+    const uint32_t cio[4] = {QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
+    uint32_t cobSizes[2] = {0, 0};
+    const int rc = qseeInvoke(gFp.appController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
+                              cio, 4, nullptr, 0);
+    flushRange(gFp.qseeCmd.va, cmdBytes);
+    if (rc != 0 || cobSizes[1] < SHENG_FP_QSEE_RSP_BYTES) return rc ? rc : -6;
+    taStatusOut = static_cast<int32_t>(sheng_fp_get_le32(rspOut));
+    return 0;
 }
 
 void probeQseeChannel() {
@@ -287,7 +509,352 @@ void probeQseeChannel() {
     gFp.appController = taObj;
     gFp.state.qsee_ta_obj = taObj;
     gFp.state.qsee_err = 0;
+    gFp.state.ta_ver_rc = -1;
+    gFp.state.ta_sensor_rc = -1;
     gFp.state.qsee_stage = ShengFpQseeTaLoaded;
+
+    // Allocate SHM-registered command buffer (prefer 256 KiB for encrypted db_blob, with graceful fallback).
+    static const uint32_t kCmdSizes[3] = {SHENG_FP_CTL_MAX_CMD_BYTES, 65536u, SHENG_FP_QSEE_CMD_BUF_BYTES};
+    bool cmdAllocOk = false;
+    for (unsigned i = 0; i < 3 && !cmdAllocOk; ++i) cmdAllocOk = allocDma(gFp.qseeCmd, kCmdSizes[i]);
+    if (!cmdAllocOk) return;
+    if (gFp.shmEnabled) {
+        int32_t shmErr = 0;
+        if (!registerShm(gFp.qseeCmd, shmErr)) { gFp.state.qsee_err = shmErr; return; }
+    }
+
+    if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
+    const uint32_t verLen = sheng_fp_pack_ta_common_ver(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    int32_t verStatus = -1;
+    if (verLen && sendTaCmdLocked(verLen, verStatus) == 0) {
+        gFp.state.ta_ver_rc = verStatus;
+        if (verStatus == 0) {
+            sheng_fp_parse_ta_common_ver(static_cast<const uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size,
+                                         gFp.state.ta_ver, sizeof gFp.state.ta_ver);
+            gFp.state.qsee_stage = ShengFpQseeCmdReady;
+        }
+    }
+
+    const uint32_t senLen = sheng_fp_pack_ta_sensor_init(static_cast<uint8_t *>(gFp.qseeCmd.va), gFp.qseeCmd.size);
+    int32_t senStatus = -1;
+    if (senLen && sendTaCmdLocked(senLen, senStatus) == 0) {
+        gFp.state.ta_sensor_rc = senStatus;
+        if (senStatus == 0) gFp.state.qsee_stage = ShengFpQseeSensorInit;
+    }
+    if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
+}
+
+struct FpCtlClient {
+    uint32_t taSel;
+};
+
+void fpEnsureRpmbListenerLocked() {
+    if (gFp.rpmbRegistered || !gFp.clientEnv) return;
+    if (fpRpmbInitDevice() != 0) {
+        IOLog("[fingerprint] UFS RPMB init failed\n");
+        return;
+    }
+    if (!gFp.rpmbScratch) {
+        gFp.rpmbScratch = static_cast<uint8_t *>(IOMallocData(QTEE_RPMB_MAX_DATA_LEN));
+        if (!gFp.rpmbScratch) return;
+    }
+    if (!gFp.rpmbBuf.va && !allocDma(gFp.rpmbBuf, QTEE_RPMB_BUF_ALLOC)) return;
+    if (gFp.shmEnabled && !gFp.rpmbBuf.hasShm) {
+        int32_t shmErr = 0;
+        if (!registerShm(gFp.rpmbBuf, shmErr)) return;
+    }
+    if (!gFp.regCbo) {
+        const uint32_t uid = QTEE_UID_REG_LISTENER_CBO;
+        const qtee_buf_desc ib = {&uid, nullptr, sizeof uid};
+        uint32_t outObj = 0;
+        if (qseeInvoke(gFp.clientEnv, QTEE_CLIENT_ENV_OP_OPEN, &ib, 1, nullptr, 0, nullptr,
+                       nullptr, 0, &outObj, 1) != 0 || !outObj) {
+            IOLog("[fingerprint] open CRegisterListenerCBO failed\n");
+            return;
+        }
+        gFp.regCbo = outObj;
+    }
+    const uint32_t svc = QTEE_RPMB_SERVICE_ID;
+    const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
+    const uint32_t io[2] = {kFpRpmbCboId, kFpRpmbMemId};
+    if (qseeInvoke(gFp.regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
+                   io, 2, nullptr, 0) == 0) {
+        gFp.rpmbRegistered = true;
+        IOLog("[fingerprint] UFS RPMB listener (0x2000) registered sectors=%u relWr=%u\n",
+              gFp.rpmbSectors, gFp.rpmbRelWr);
+    } else {
+        IOLog("[fingerprint] UFS RPMB listener (0x2000) register rc qres=0x%x\n", gFp.state.qsee_res);
+    }
+}
+
+errno_t loadKmTa() {
+    if (!gFp.cmdLock || !gFp.appLoader || !&sheng_fw_open || !&sheng_fw_read || !&sheng_fw_close)
+        return ENXIO;
+    IOLockLock(gFp.cmdLock);
+    const bool already = (gFp.kmController != 0);
+    IOLockUnlock(gFp.cmdLock);
+    if (already) return 0;
+
+    void *file = nullptr;
+    uint64_t fwSize = 0;
+    const int openRc = sheng_fw_open("/private/var/ngpu/firmware/qcom/sm8550/sheng/keymint.mbn", &file, &fwSize);
+    if (openRc != 0 || !file || !fwSize || fwSize > kFpQseeInBytes - 4096u) {
+        if (file) sheng_fw_close(file);
+        return openRc ? openRc : EINVAL;
+    }
+    uint8_t *fwBuf = static_cast<uint8_t *>(IOMallocData(static_cast<size_t>(fwSize)));
+    if (!fwBuf) {
+        sheng_fw_close(file);
+        return ENOMEM;
+    }
+    const int readRc = sheng_fw_read(file, 0, fwBuf, static_cast<size_t>(fwSize));
+    sheng_fw_close(file);
+    if (readRc != 0) {
+        IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+        return readRc;
+    }
+
+    static const char kKmName[12] = "keymaster64";
+    uint8_t distName[256];
+    memset(distName, 0, sizeof distName);
+    const qtee_buf_desc ib[2] = {
+        {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+        {kKmName, nullptr, sizeof kKmName},
+    };
+    const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
+    uint32_t obLen = 0, kmObj = 0;
+
+    IOLockLock(gFp.cmdLock);
+    fpEnsureRpmbListenerLocked();
+    int loadRc = 0;
+    if (!gFp.kmController) {
+        loadRc = qseeInvoke(gFp.appLoader, QTEE_LOADER_OP_LOAD_BUF, ib, 2, ob, 1, &obLen,
+                            nullptr, 0, &kmObj, 1);
+        if (loadRc == 0 && kmObj) {
+            gFp.kmController = kmObj;
+            IOLog("[fingerprint] keymaster64 TA loaded obj=0x%x fw=%u rpmb=%u\n",
+                  kmObj, static_cast<uint32_t>(fwSize), gFp.rpmbRegistered ? 1u : 0u);
+        } else {
+            IOLog("[fingerprint] keymaster64 TA load failed rc=%d qerr=%d qres=0x%x\n",
+                  loadRc, gFp.state.qsee_err, gFp.state.qsee_res);
+        }
+    }
+    IOLockUnlock(gFp.cmdLock);
+    IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+    return (loadRc == 0 && (kmObj || gFp.kmController)) ? 0 : EIO;
+}
+
+int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_t rspCap, uint32_t &rspOutBytes) {
+    if (!gFp.kmController || !req || !rsp || reqBytes < SHENG_FP_CTL_MIN_CMD_BYTES ||
+        reqBytes > SHENG_FP_KM_MAX_CMD_BYTES || rspCap > SHENG_FP_KM_MAX_CMD_BYTES)
+        return -22;
+    uint8_t *reqOut = static_cast<uint8_t *>(IOMallocData(reqBytes));
+    uint8_t *rspIn = static_cast<uint8_t *>(IOMallocData(rspCap));
+    if (!reqOut || !rspIn) {
+        if (reqOut) IOFreeData(reqOut, reqBytes);
+        if (rspIn) IOFreeData(rspIn, rspCap);
+        return -12;
+    }
+    memset(reqOut, 0, reqBytes);
+    memset(rspIn, 0, rspCap);
+    memset(rsp, 0, rspCap);
+    const uint32_t is64 = 1u;
+    const uint8_t empty = 0;
+    const qtee_buf_desc cib[4] = {
+        {req, nullptr, reqBytes},
+        {rspIn, nullptr, rspCap},
+        {&empty, nullptr, 0},
+        {&is64, nullptr, sizeof is64},
+    };
+    const qtee_buf_desc cob[2] = {
+        {nullptr, reqOut, reqBytes},
+        {nullptr, rsp, rspCap},
+    };
+    const uint32_t cio[4] = {QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL};
+    uint32_t cobSizes[2] = {0, 0};
+    const int rc = qseeInvoke(gFp.kmController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
+                              cio, 4, nullptr, 0);
+    IOFreeData(reqOut, reqBytes);
+    IOFreeData(rspIn, rspCap);
+    if (rc != 0) return rc;
+    rspOutBytes = cobSizes[1] <= rspCap ? cobSizes[1] : rspCap;
+    return 0;
+}
+
+errno_t fpCtlConnect(kern_ctl_ref, sockaddr_ctl *, void **unitinfo) {
+    auto *c = static_cast<FpCtlClient *>(IOMallocData(sizeof(FpCtlClient)));
+    if (!c) return ENOMEM;
+    c->taSel = SHENG_FP_TA_SEL_FPC;
+    *unitinfo = c;
+    return 0;
+}
+
+errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
+    if (unitinfo) IOFreeData(unitinfo, sizeof(FpCtlClient));
+    return 0;
+}
+
+errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t *len) {
+    if (opt != SHENG_FP_CTL_GET_STATUS) return ENOPROTOOPT;
+    if (!len) return EINVAL;
+    if (!data || *len < sizeof(ShengFpCtlStatus)) {
+        *len = sizeof(ShengFpCtlStatus);
+        return EMSGSIZE;
+    }
+    ShengFpCtlStatus status{};
+    if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
+    uint32_t lvl = 0;
+    if (hwIrqRead(&gFp, &lvl) == 0) sheng_fp_observe_irq(&gFp.state, lvl, nowMs());
+    sheng_fp_fill_ctl_status(&gFp.state, gFp.qseeCmd.size, &status);
+    status.reserved = gFp.kmController;
+    if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
+    memcpy(data, &status, sizeof status);
+    *len = sizeof status;
+    return 0;
+}
+
+errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
+    if (opt == SHENG_FP_CTL_RESET) {
+        if (!gFp.cmdLock) return ENXIO;
+        IOLockLock(gFp.cmdLock);
+        if (!gFp.state.powered || !gFp.rst.va) {
+            IOLockUnlock(gFp.cmdLock);
+            return ENXIO;
+        }
+        hwResetSet(&gFp, 0);
+        IOSleep(SHENG_FP_RESET_LOW_MS);
+        hwResetSet(&gFp, 1);
+        IOSleep(SHENG_FP_RESET_HIGH_MS);
+        gFp.state.reset_count++;
+        syncStats();
+        IOLockUnlock(gFp.cmdLock);
+        return 0;
+    }
+    if (opt == SHENG_FP_CTL_LOAD_KM) {
+        return loadKmTa();
+    }
+    if (opt == SHENG_FP_CTL_SELECT_TA) {
+        if (!unitinfo || !data || len < sizeof(uint32_t)) return EINVAL;
+        uint32_t sel = 0;
+        memcpy(&sel, data, sizeof sel);
+        if (sel != SHENG_FP_TA_SEL_FPC && sel != SHENG_FP_TA_SEL_KM) return EINVAL;
+        static_cast<FpCtlClient *>(unitinfo)->taSel = sel;
+        return 0;
+    }
+    return ENOPROTOOPT;
+}
+
+errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, int) {
+    const uint32_t taSel = unitinfo ? static_cast<FpCtlClient *>(unitinfo)->taSel : SHENG_FP_TA_SEL_FPC;
+    const size_t totalLen = mbuf_pkthdr_len(m);
+    uint8_t hdr[SHENG_FP_CTL_REQ_HDR_BYTES] = {};
+    uint32_t payloadLen = 0;
+    const uint32_t maxLen = (taSel == SHENG_FP_TA_SEL_KM) ? SHENG_FP_KM_MAX_CMD_BYTES : SHENG_FP_CTL_MAX_CMD_BYTES;
+    if (totalLen < SHENG_FP_CTL_REQ_HDR_BYTES ||
+        mbuf_copydata(m, 0, SHENG_FP_CTL_REQ_HDR_BYTES, hdr) != 0 ||
+        sheng_fp_ctl_parse_req(hdr, totalLen, maxLen, &payloadLen) != 0) {
+        mbuf_freem(m);
+        return EINVAL;
+    }
+
+    if (taSel == SHENG_FP_TA_SEL_KM) {
+        const uint32_t rspCap = (payloadLen < 4096u) ? 4096u : payloadLen;
+        const size_t rspBytes = SHENG_FP_CTL_RSP_HDR_BYTES + static_cast<size_t>(rspCap);
+        uint8_t *reqBuf = static_cast<uint8_t *>(IOMallocData(payloadLen));
+        uint8_t *rspBuf = static_cast<uint8_t *>(IOMallocData(rspBytes));
+        if (!reqBuf || !rspBuf) {
+            if (reqBuf) IOFreeData(reqBuf, payloadLen);
+            if (rspBuf) IOFreeData(rspBuf, rspBytes);
+            mbuf_freem(m);
+            return ENOMEM;
+        }
+        const errno_t copyRc = mbuf_copydata(m, SHENG_FP_CTL_REQ_HDR_BYTES, payloadLen, reqBuf);
+        mbuf_freem(m);
+        if (copyRc != 0 || !gFp.cmdLock) {
+            IOFreeData(reqBuf, payloadLen);
+            IOFreeData(rspBuf, rspBytes);
+            return copyRc ? copyRc : ENXIO;
+        }
+        uint32_t rspOutLen = 0;
+        errno_t err = 0;
+        IOLockLock(gFp.cmdLock);
+        if (!gFp.kmController) {
+            err = ENXIO;
+        } else if (sendKmCmdLocked(reqBuf, payloadLen, rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES, rspCap, rspOutLen) != 0) {
+            err = EIO;
+        }
+        IOLockUnlock(gFp.cmdLock);
+        IOFreeData(reqBuf, payloadLen);
+        if (err != 0) {
+            IOFreeData(rspBuf, rspBytes);
+            return err;
+        }
+        sheng_fp_ctl_pack_rsp_hdr(rspBuf, 0, rspOutLen);
+        const errno_t enqRc = ctl_enqueuedata(ctlref, unit, rspBuf, SHENG_FP_CTL_RSP_HDR_BYTES + rspOutLen, CTL_DATA_EOR);
+        IOFreeData(rspBuf, rspBytes);
+        return enqRc;
+    }
+
+    if (payloadLen < 16u) {
+        mbuf_freem(m);
+        return EINVAL;
+    }
+    const size_t rspBytes = SHENG_FP_CTL_RSP_HDR_BYTES + static_cast<size_t>(payloadLen);
+    uint8_t *rspBuf = static_cast<uint8_t *>(IOMallocData(rspBytes));
+    if (!rspBuf) {
+        mbuf_freem(m);
+        return ENOMEM;
+    }
+    const errno_t copyRc = mbuf_copydata(m, SHENG_FP_CTL_REQ_HDR_BYTES, payloadLen, rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES);
+    mbuf_freem(m);
+    if (copyRc != 0) {
+        IOFreeData(rspBuf, rspBytes);
+        return copyRc;
+    }
+    if (!gFp.cmdLock) {
+        IOFreeData(rspBuf, rspBytes);
+        return ENXIO;
+    }
+    int32_t taStatus = -1;
+    errno_t err = 0;
+    IOLockLock(gFp.cmdLock);
+    if (!gFp.appController || !gFp.qseeCmd.va) {
+        err = ENXIO;
+    } else if (payloadLen > gFp.qseeCmd.size) {
+        err = EMSGSIZE;
+    } else {
+        memcpy(gFp.qseeCmd.va, rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES, payloadLen);
+        if (sendTaCmdLocked(payloadLen, taStatus) == 0) {
+            memcpy(rspBuf + SHENG_FP_CTL_RSP_HDR_BYTES, gFp.qseeCmd.va, payloadLen);
+        } else {
+            err = EIO;
+        }
+    }
+    IOLockUnlock(gFp.cmdLock);
+    if (err != 0) {
+        IOFreeData(rspBuf, rspBytes);
+        return err;
+    }
+    sheng_fp_ctl_pack_rsp_hdr(rspBuf, taStatus, payloadLen);
+    const errno_t enqRc = ctl_enqueuedata(ctlref, unit, rspBuf, rspBytes, CTL_DATA_EOR);
+    IOFreeData(rspBuf, rspBytes);
+    return enqRc;
+}
+
+void fpCtlRegister() {
+    if (gFp.ctlRef) return;
+    kern_ctl_reg reg{};
+    snprintf(reg.ctl_name, sizeof reg.ctl_name, "%s", SHENG_FP_CTL_NAME);
+    reg.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
+    reg.ctl_sendsize = SHENG_FP_CTL_MAX_CMD_BYTES + 4096u;
+    reg.ctl_recvsize = SHENG_FP_CTL_MAX_CMD_BYTES + 4096u;
+    reg.ctl_connect = fpCtlConnect;
+    reg.ctl_disconnect = fpCtlDisconnect;
+    reg.ctl_send = fpCtlSend;
+    reg.ctl_getopt = fpCtlGetOpt;
+    reg.ctl_setopt = fpCtlSetOpt;
+    const errno_t rc = ctl_register(&reg, &gFp.ctlRef);
+    if (rc != 0) IOLog("[fingerprint] kern_ctl register failed: %d\n", rc);
 }
 
 int hwRailSet(void *ctx, uint32_t mv, uint32_t enable) {
@@ -360,6 +927,7 @@ bool findRail() {
 
 void fpThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fingerprint");
+    gFp.cmdLock = IOLockAlloc();
     const uint64_t t0 = nowMs();
     if (!findRail()) { gFp.state.stage = -10; syncStats(); return; }
     if (!mapRegion(TB_TLMM_BASE + tb_tlmm_ctl(SHENG_FP_GPIO_RESET), 0x1000, gFp.rst) ||
@@ -384,16 +952,23 @@ void fpThread(void *, wait_result_t) {
 
     // Bring up the Qualcomm QSEE TrustZone channel (SHMBridge -> clientEnv -> CAppLoader -> fpcsheng.mbn).
     probeQseeChannel();
+    fpCtlRegister();
     char line[256];
     if (sheng_fp_format_status(&gFp.state, line, sizeof line) > 0)
         IOLog("[fingerprint] ready: %s\n", line);
 
     for (;;) {
         uint32_t lvl = 0;
+        bool edge = false;
+        uint32_t edges = 0;
+        if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
         if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
             syncStats();
-            IOLog("[fingerprint] irq edge=%u\n", gFp.state.irq_edges);
+            edge = true;
+            edges = gFp.state.irq_edges;
         }
+        if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
+        if (edge) IOLog("[fingerprint] irq edge=%u\n", edges);
         IOSleep(50);
     }
 }
