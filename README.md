@@ -79,12 +79,16 @@ fixed steps, the board.toml keys and the verification the run performs.
 
 ## Fingerprint development draft
 
-Fingerprint is opt-in (`fingerprint=1`). The draft includes the kernel control bridge,
-CLI, Keymaster/Gatekeeper/RPMB listener work and experimental PAM source. It does
-not install or enable PAM. Enrollment persistence, identify and recovery remain
-unqualified. Signed firmware must be independently provisioned from the owner's
-stock source at `/private/var/ngpu/firmware/qcom/sm8550/sheng/fpcsheng.mbn` and
-`keymint.mbn`; no TA binaries, authentication tokens or templates are tracked.
+Fingerprint is opt-in (`fingerprint=1`). The macOS runtime now selects the native
+App/root service/PAM bundle automatically. Merge UniXNU #347 before this device
+PR #168. Host build and user-reported CLI DB/enrollment results do not qualify
+initial system login. A screensaver Authorization Plug-in is implemented with a
+preserved password fallback; real unlock is not yet qualified. CryptoTokenKit
+and initial login mechanisms remain unimplemented.
+Stock signed fpcsheng.mbn and keymint.mbn must be supplied in
+`.cache/firmware/qcom/sm8550/sheng/`; the runtime checks their pinned sizes/hashes
+and packages them automatically. Missing or mismatched firmware stops packaging.
+No TA binaries, tokens or templates are tracked.
 
 ```sh
 python3 scripts/check-fingerprint-host.py
@@ -107,11 +111,8 @@ Run `python3 scripts/check-fingerprint-db-host.py` for chunk/atomic-file regress
 
 ### Native manager and optional sudo PAM
 
-Run `python3 scripts/build-fingerprint-app.py /tmp/sheng-fingerprint-stage2`
-to build the signed native AppKit application, native privileged helper, CLI/PAM
-and installation/removal scripts. See [stage-2 instructions](scripts/fp/README.md).
-The installer preserves the encrypted DB, binds it to one account, starts
-fingerprint sudo disabled and preserves password fallback. The App provides
-enrollment progress, names, deletion and an explicit sudo switch. Lock-screen
-and CryptoTokenKit integration are not included. Device App/PAM operation remains
-to be qualified; this draft does not claim those tests have run.
+Normal sheng macOS packaging builds and embeds Xiaomi Fingerprint.app, a root
+launchd service, protected CLI and account-bound optional sudo PAM. No target
+installer or repeated administrator authorization is needed. See the
+[system-service guide](scripts/fp/README.md) for stock TA inputs, first-account
+binding, default-disabled sudo, recovery and standalone development builds.

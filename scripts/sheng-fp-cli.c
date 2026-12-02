@@ -30,6 +30,8 @@
 #include "ShengFingerprint.h"
 #include "fp/FingerprintDb.h"
 #include "fp/FingerprintPolicy.h"
+#include "fp/FingerprintBio.h"
+#include "fp/FingerprintEnroll.h"
 
 #define DEFAULT_DB_DIR       "/var/db/sheng-fp"
 #define DEFAULT_DB_PATH      "/var/db/sheng-fp/db.bin"
@@ -198,6 +200,11 @@ static int run_simple_cmd(int fd, const char *label, uint32_t target, uint32_t c
     return rc != 0;
 }
 
+static uint64_t monotonic_ms(void) {
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+}
+
 static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
 {
     uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
@@ -209,10 +216,11 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
         return -1;
     }
     int detected = 0;
-    for (unsigned elapsed = 0; elapsed < timeout_ms; elapsed += 25u) {
+    uint64_t started = monotonic_ms();
+    while (monotonic_ms() - started < timeout_ms) {
         ShengFpCtlStatus cur;
         if (fp_get_status(fd, &cur) == 0 && (cur.irq_level != 0 || cur.irq_edges != st0.irq_edges)) {
-            if (!quiet) printf("  [IRQ %u ms] ", elapsed);
+            if (!quiet) printf("  [IRQ %llu ms] ", (unsigned long long)(monotonic_ms() - started));
             detected = 1;
             break;
         }
@@ -229,26 +237,26 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
     return 0;
 }
 
-static void wait_finger_up(int fd, unsigned max_ms)
+static int wait_finger_up(int fd, unsigned max_ms)
 {
     uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
     int32_t st_rc = -1;
-    for (unsigned elapsed = 0; elapsed < max_ms; elapsed += 50u) {
+    uint64_t started = monotonic_ms();
+    while (monotonic_ms() - started < max_ms) {
         if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, buf, sizeof(buf), &st_rc) == 0) {
             /* Verified on live wmf12: check_finger_lost returns 1 when finger is lifted/lost, 0 while present */
-            if (st_rc == 1) break;
+            if (st_rc == 1) return 0;
         }
         usleep(50000);
     }
+    return 1;
 }
 
 static int ensure_bio_ready(int fd, const char *db_path)
 {
     uint8_t buf[SHENG_FP_TA_BIO_MIN_SIZE];
     int32_t st = -1;
-    /* bio_init is idempotent or re-inits cleanly if not yet initialized */
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_INIT, buf, sizeof(buf), &st) != 0) return -1;
-    if (st != 0) { fprintf(stderr, "bio_init failed: %d\n", st); return -1; }
+    if (sheng_fp_bio_ready(fd, fp_send_ta) != 0) return -1;
     if (db_path) {
         struct stat sb;
         if (stat(db_path, &sb) == 0) {
@@ -673,38 +681,48 @@ static int cmd_enroll(int fd, const char *db_path)
     fflush(stdout);
 
     int done = 0;
-    for (unsigned step = 1; step <= 40 && !done; ++step) {
-        printf("Touch #%u: place finger... ", step);
+    unsigned long long step = 0;
+    ShengFpEnrollIdle idle;
+    sheng_fp_enroll_activity(&idle, monotonic_ms());
+    while (!done) {
+        if (sheng_fp_enroll_idle(&idle, monotonic_ms())) {
+            fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
+            return 1;
+        }
+        printf("Touch #%llu: place finger... ", ++step);
         fflush(stdout);
-        int cap = wait_finger_down_and_capture(fd, 20000u, 0);
+        unsigned remaining_idle = sheng_fp_enroll_remaining(&idle, monotonic_ms());
+        int cap = wait_finger_down_and_capture(fd, remaining_idle, 0);
         if (cap == 1) {
-            printf("timeout.\n");
+            fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
             return 1;
         }
-        if (cap != 0) {
-            printf("retrying...\n");
-            usleep(200000);
-            continue;
-        }
-        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_ENROLL, buf, sizeof(buf), &st) != 0) {
-            fprintf(stderr, "enroll io error\n");
+        if (cap < 0) {
+            fprintf(stderr, "Fingerprint sensor transport error during enrollment.\n");
             return 1;
         }
-        uint32_t remaining = sheng_fp_get_le32(buf + 0x10);
-        printf("enroll rc=%d, remaining=%u", st, remaining);
-        if (st == 0 && remaining == 0) {
-            printf(" -> COMPLETE!\n");
-            done = 1;
-        } else {
-            printf(" (lift finger)\n");
+        // A detected touch renews the idle period even if its image is rejected.
+        sheng_fp_enroll_activity(&idle, monotonic_ms());
+        printf("activity=touch\n");
+        if (cap == 0) {
+            if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_ENROLL, buf, sizeof(buf), &st) != 0) {
+                fprintf(stderr, "enroll io error\n"); return 1;
+            }
+            if (st < 0) { fprintf(stderr,"enroll failed: ta_status=%d (0x%x)\n",st,(uint32_t)st); return 1; }
+            uint32_t remaining = sheng_fp_get_le32(buf + 0x10);
+            printf("enroll rc=%d, remaining=%u", st, remaining);
+            if (st == 0 && remaining == 0) { printf(" -> COMPLETE!\n"); done=1; }
+            else { printf(" (lift finger)\n"); }
+        } else { printf("Capture rejected; lift finger and retry.\n"); }
+        if (!done) {
             fflush(stdout);
-            wait_finger_up(fd, 5000u);
+            if (wait_finger_up(fd, SHENG_FP_ENROLL_IDLE_MS) != 0) {
+                fprintf(stderr, "Enrollment idle timeout: finger was not lifted for 30 seconds.\n"); return 1;
+            }
+            sheng_fp_enroll_activity(&idle, monotonic_ms());
+            printf("activity=lift\n");
             usleep(150000);
         }
-    }
-    if (!done) {
-        fprintf(stderr, "Enrollment did not complete within 40 touches.\n");
-        return 1;
     }
     if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_END_ENROLL, buf, sizeof(buf), &st) != 0 || st != 0) {
         fprintf(stderr, "end_enroll failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
@@ -829,8 +847,7 @@ int main(int argc, char **argv)
         exit_code = run_simple_cmd(fd, "deep-sleep", SHENG_FP_TA_TARGET_SENSOR,
                                    SHENG_FP_TA_SENSOR_DEEP_SLEEP, SHENG_FP_TA_SENSOR_MIN_SIZE);
     } else if (strcmp(cmd, "bio-init") == 0) {
-        exit_code = run_simple_cmd(fd, "bio-init", SHENG_FP_TA_TARGET_BIO,
-                                   SHENG_FP_TA_BIO_INIT, SHENG_FP_TA_BIO_MIN_SIZE);
+        exit_code = sheng_fp_bio_ready(fd, fp_send_ta) == 0 ? 0 : 1;
     } else if (strcmp(cmd, "wait-finger") == 0) {
         unsigned timeout_ms = (argc >= 3) ? (unsigned)strtoul(argv[2], NULL, 0) : 15000u;
         int rc = wait_finger_down_and_capture(fd, timeout_ms, 0);

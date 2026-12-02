@@ -1,73 +1,90 @@
-# Xiaomi Fingerprint stage 2
+# Xiaomi Fingerprint system service
 
-This is the first native AppKit management/PAM integration package for sheng.
-It does not implement lock-screen login or CryptoTokenKit.
+The sheng macOS runtime enables `payload.runtime.fingerprint = true`. With the
+paired UniXNU runtime integration (PR #347), normal packaging compiles and signs
+Xiaomi Fingerprint.app, its root service, CLI and PAM module, merges them into
+the owner addon and includes all six Mach-O CDHashes in the owner trust cache.
+The device changes are in PR #168. Merge the core integration before the device
+selection; older core builders do not know this capability. iPadOS is unchanged.
+No user installation, Python runtime or per-operation admin prompt is required.
+Before the first build, place the stock signed fpcsheng.mbn and keymint.mbn from
+your own sheng firmware dump in `.cache/firmware/qcom/sm8550/sheng/`. They must match
+`firmware/fingerprint/manifest.json`. `stage-fingerprint-firmware.py` checks both
+files before writing any staged output; normal runtime packaging embeds them
+under `/private/var/ngpu/firmware/qcom/sm8550/sheng/`. Missing/mismatched inputs stop
+the build with the exact path rather than produce an unusable application.
+These proprietary inputs are never committed or fetched from an unverified URL.
 
-## Build
+At boot `org.unixnu.sheng-fingerprint` loads the root-owned bootstrap from the
+addon. It publishes the application under /Applications and copies signed helper
+binaries into /Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint.
+It binds group 1 once to the first regular local admin console account; before
+that login, launchd retries every 15 seconds. Existing owner_uid, encrypted db.bin,
+labels and the sudo enable/disable choice survive updates. Fresh ownership starts
+with sudo fingerprint disabled. Refresh and enable the App switch explicitly.
 
-From the device checkout on a Mac with Xcode:
+The GUI runs as the user. Its root daemon accepts only six fixed actions over a
+local socket, authenticates the kernel-provided peer UID and the root-owned owner
+record, serializes management actions and invokes a fixed protected CLI. Disable
+remains available while enrollment is busy. The GUI never supplies a trusted UID
+or arbitrary command path. The daemon never executes shell text from the GUI.
+Root privileges apply to this service's fixed actions. This does not grant the GUI
+all TCC permissions, Apple Secure Enclave/Touch ID identity, login authorization,
+secure tokens, full-disk access or keychain unlock. A headless privileged Authorization Plug-in handles the screensaver right, checks
+that the console is locked and owned by the configured UID, checks an available
+username context, and allows only a successful protected CLI identify. It refuses
+unrelated users/unlocked sessions, bounds the child to 20 seconds and keeps the
+original password rule as the second branch of a k-of-n=1 policy. Custom/managed
+screensaver rules are retained. It does not modify system.login.console or provide
+first-boot login, CryptoTokenKit or keychain unsealing. The original rule is saved
+under /var/db/sheng-fp/screensaver-original.plist and restored on uninstall.
+Create /var/db/sheng-fp/lockscreen_disabled to disable this mechanism immediately.
+
+The App supports five templates, streamed enrollment progress, local display
+names, deletion and a sudo switch. The stock TA has a pool of eight algorithm
+instances; repeated BIO_INIT consumes it. CLI/PAM now share a root-only receipt
+keyed by kern.bootsessionuuid and initialize once per boot while holding the
+operation lock. A pending/failed initialization is not retried in the same boot.
+The specific error -243285912 (0xf17fc068, mapped from algorithm result 104)
+comes from the stock pool-limit branch. After an older CLI exhausts that pool,
+restart once after updating. Preserve db.bin; no re-enrollment is required.
+Do not mix old CLI/PAM binaries with this lifecycle or bypass it with raw commands.
+
+## Development and recovery
+
+On the build Mac, from this device checkout:
 
 ```sh
 python3 scripts/check-fingerprint-app-host.py
 python3 scripts/check-fingerprint-db-host.py
 python3 scripts/check-fingerprint-host.py
-python3 scripts/build-fingerprint-app.py /tmp/sheng-fingerprint-stage2
+python3 scripts/build-fingerprint-app.py /tmp/sheng-fingerprint-system
 ```
 
-The build produces the App, native privileged manager, CLI, PAM module, signed
-artifacts, SHA256SUMS and install/uninstall scripts. It does not deploy anything.
-No Python runtime is needed on the tablet.
+The standalone output is for development updates to an existing installation;
+`install.sh <local-account>` is not part of the normal release workflow. It must
+only run on the tablet. Never point a root launchd job at user-writable /tmp files.
+The optional uninstall script unloads the service, removes only the marked PAM
+block and retains the encrypted database. A later runtime boot provisions it again.
 
-## Install on the tablet
+For manual operations use the protected helper directory's sheng-fp-cli. To disable
+fingerprint sudo immediately from an existing root/password session, create
+/var/db/sheng-fp/sudo_disabled. Busy, errors and unrelated accounts retain the PAM
+password path. sudo timestamp caching or a NOPASSWD rule can skip PAM entirely;
+check that policy before interpreting a password-free sudo as fingerprint success.
+Polling deadlines cannot guarantee a blocked synchronous kernel/TA call returns.
+Host lifecycle/policy/DB checks and compilation are separate from device enrollment,
+sudo and login qualification. System login and keychain support are not claimed.
 
-Copy the complete output directory to the tablet, then run there:
+## Enrollment timeout and application identity
 
-```sh
-sudo sh /tmp/sheng-fingerprint-stage2/install.sh dinnerabc
-open '/Applications/Xiaomi Fingerprint.app'
-```
-
-Use the actual local account name instead of dinnerabc if different. The
-installer binds the existing group-1 database to that account's numeric UID,
-backs up its files, preserves existing sudo_local rules and installs a marked
-optional PAM block. Fingerprint sudo starts disabled. Refresh in the App and
-explicitly enable its switch to use it. Do not run installation on the build Mac.
-
-The App provides a list (up to five templates in the inspected TA), streamed
-enrollment progress, local display-name editing, deletion, and a sudo switch.
-Managing fingerprints requires administrator authorization. Labels are metadata;
-TA fingerprint IDs and the encrypted database remain authoritative. Names live in
-/var/db/sheng-fp/names.json. The existing encrypted db.bin is retained.
-
-App/PAM/CLI coordinate through a root-owned operation lock. A busy or unavailable
-sensor falls back to the existing password path in PAM. Only the bound account
-can use this fingerprint database for sudo. The switch can disable authentication
-without contacting the TA. The helper binaries live under
-/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint, not the writable App.
-After installation use that directory's sheng-fp-cli for manual operations;
-older CLI versions do not honor the new operation lock.
-
-A sudo timestamp cache can suppress authentication. To request a fresh prompt:
-
-```sh
-sudo -k
-sudo whoami
-```
-
-Keep a working password/root session during first installation. To immediately
-disable the fingerprint path using that session:
-
-```sh
-sudo touch /var/db/sheng-fp/sudo_disabled
-```
-
-To remove only this package's PAM integration, preserving encrypted data:
-
-```sh
-sudo sh /Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/uninstall.sh
-```
-
-This package has host compilation/signature and policy/DB regression coverage.
-App interaction and actual sudo authentication remain to be qualified on sheng.
-Polling timeouts do not guarantee a hung synchronous kernel/TA call returns.
-Do not infer system-login, secure-token or keychain unlocking support.
+Each touch/capture/lift refreshes the 30-second idle period. There is no 40-touch
+limit and no overall 300-second GUI deadline while the service reports new
+activity. A finger held without lifting also expires after 30 seconds; rejected
+images may be retried after a real lift. Progress frames reset the IPC receive
+wait only when the manager publishes new activity. A silent hung service remains
+bounded. The UI shows the actual idle/transport/TA error instead of one generic
+failure. Only /Applications/Xiaomi Fingerprint.app is published; updates retain
+the same bundle identifier and remove only verified timestamped legacy copies.
+The in-app Lock Screen button invokes the system lock interface in its GUI session.
+Screensaver fingerprint operation must still be qualified on the target OS.

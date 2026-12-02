@@ -14,26 +14,23 @@ final class FingerprintApp:NSObject,NSApplicationDelegate,NSTableViewDataSource,
         let column=NSTableColumn(identifier:NSUserInterfaceItemIdentifier("finger"));column.title="已录入指纹";column.width=530;table.addTableColumn(column);table.dataSource=self;table.delegate=self;table.rowHeight=32
         let scroll=NSScrollView();scroll.documentView=table;scroll.hasVerticalScroller=true;scroll.heightAnchor.constraint(equalToConstant:190).isActive=true;scroll.widthAnchor.constraint(equalToConstant:590).isActive=true;stack.addArrangedSubview(scroll)
         let bar=NSStackView();bar.orientation = .horizontal
-        for (name,action) in [("刷新",#selector(refresh)),("录入指纹",#selector(enroll)),("重命名",#selector(rename)),("删除",#selector(deleteFinger))] {
+        for (name,action) in [("刷新",#selector(refresh)),("录入指纹",#selector(enroll)),("重命名",#selector(rename)),("删除",#selector(deleteFinger)),("锁定屏幕",#selector(lockScreen))] {
             let b=NSButton(title:name,target:self,action:action);b.bezelStyle = .rounded;buttons.append(b);bar.addArrangedSubview(b)
         };stack.addArrangedSubview(bar)
         toggle.target=self;toggle.action=#selector(toggleSudo);stack.addArrangedSubview(toggle)
         progress.isIndeterminate=false;progress.minValue=0;progress.maxValue=1;progress.widthAnchor.constraint(equalToConstant:590).isActive=true;stack.addArrangedSubview(progress)
         status.lineBreakMode = .byWordWrapping;status.maximumNumberOfLines=3;stack.addArrangedSubview(status)
         window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)
-        status.stringValue="点击刷新读取指纹；管理操作需要管理员授权。"
+        status.stringValue="系统指纹服务已就绪，点击刷新读取指纹。"
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {true}
     func numberOfRows(in tableView:NSTableView)->Int {rows.count}
     func tableView(_ tableView:NSTableView,viewFor tableColumn:NSTableColumn?,row:Int)->NSView? {NSTextField(labelWithString:"\(rows[row]["name"] ?? "指纹")    #\(rows[row]["id"] ?? "")")}
     func selected()->[String:String]? {let i=table.selectedRow;if i<0 || i>=rows.count {status.stringValue="请先选择一枚指纹";return nil};return rows[i]}
     func setBusy(_ value:Bool) {busy=value;buttons.forEach{$0.isEnabled = !value};toggle.isEnabled = !value}
-    func quote(_ text:String)->String {"'"+text.replacingOccurrences(of:"'",with:"'\\''")+"'"}
-    func appleQuote(_ text:String)->String {"\""+text.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"\"",with:"\\\"")+"\""}
     func perform(_ action:String,_ more:[String]=[]) {
-        guard !busy else{return};setBusy(true);request=UUID().uuidString;progress.doubleValue=0;status.stringValue="等待管理员授权…"
-        let args=["/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-manager",action,"--uid",String(getuid()),"--request",request]+more
-        let script="do shell script "+appleQuote(args.map(quote).joined(separator:" "))+" with administrator privileges"
+        guard !busy else{return};setBusy(true);request=UUID().uuidString;progress.doubleValue=0;status.stringValue="正在连接指纹系统服务…"
+        let args=[action,"--request",request]+more
         let previousToggle = toggle.state
         let current=request
         timer=Timer.scheduledTimer(withTimeInterval:0.2,repeats:true){[weak self] _ in
@@ -43,12 +40,7 @@ final class FingerprintApp:NSObject,NSApplicationDelegate,NSTableViewDataSource,
         DispatchQueue.global(qos:.userInitiated).async {
             var result:String?;var errorText:String?
             do {
-                let process=Process(),pipe=Pipe()
-                process.executableURL=URL(fileURLWithPath:"/usr/bin/osascript");process.arguments=["-e",script]
-                process.standardOutput=pipe;process.standardError=pipe
-                try process.run();let output=pipe.fileHandleForReading.readDataToEndOfFile();process.waitUntilExit()
-                let text=String(decoding:output,as:UTF8.self)
-                if process.terminationStatus==0 {result=text} else {errorText=text}
+                result = try fpRequest(args)
             } catch {errorText=error.localizedDescription}
             DispatchQueue.main.async {
                 self.timer?.invalidate();self.timer=nil;self.setBusy(false)
@@ -57,6 +49,13 @@ final class FingerprintApp:NSObject,NSApplicationDelegate,NSTableViewDataSource,
                 } else {self.status.stringValue=errorText ?? "操作未完成，请检查设备或安装状态";if action == "enable" || action == "disable" { self.toggle.state = previousToggle == .on ? .off:.on }}
             }
         }
+    }
+    @objc func lockScreen(){
+        guard !busy else{return}
+        guard let handle=dlopen("/System/Library/PrivateFrameworks/login.framework/login",RTLD_LAZY),let symbol=dlsym(handle,"SACLockScreenImmediate") else {status.stringValue="系统锁屏接口不可用，请使用系统菜单锁定屏幕";return}
+        typealias Lock = @convention(c) () -> Void
+        unsafeBitCast(symbol,to:Lock.self)()
+        dlclose(handle)
     }
     @objc func refresh(){perform("list")}
     @objc func enroll(){if rows.count>=5 {status.stringValue="最多5枚，请先删除一枚";return};perform("enroll")}
