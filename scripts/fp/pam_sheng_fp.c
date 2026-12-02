@@ -23,6 +23,8 @@
 #include <unistd.h>
 #include "ShengFingerprint.h"
 #include "FingerprintDb.h"
+#include "FingerprintPolicy.h"
+#include <pwd.h>
 
 #define FP_DB_DIR          "/var/db/sheng-fp"
 #define FP_DB_PATH         "/var/db/sheng-fp/db.bin"
@@ -176,7 +178,7 @@ static void pam_say(pam_handle_t *pamh, const char *text)
     }
 }
 
-PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
+static int fp_authenticate_impl(pam_handle_t *pamh, int flags, int argc, const char **argv)
 {
     (void)flags;
     (void)argc;
@@ -251,6 +253,19 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
 
     close(fd);
     return PAM_IGNORE;
+}
+
+PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, const char **argv)
+{
+    const char *user = NULL; uid_t owner;
+    if (pam_get_user(pamh, &user, NULL) != PAM_SUCCESS || !user || fp_owner_uid(&owner)) return PAM_IGNORE;
+    struct passwd *pw = getpwnam(user);
+    if (!pw || pw->pw_uid != owner) return PAM_IGNORE;
+    int operation = fp_operation_lock();
+    if (operation < 0) return PAM_IGNORE;
+    int result = fp_authenticate_impl(pamh, flags, argc, argv);
+    close(operation);
+    return result;
 }
 
 PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv)

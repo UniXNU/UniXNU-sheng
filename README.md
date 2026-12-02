@@ -104,3 +104,14 @@ per group; this tool selects group 1. Commands 16/17 return remaining byte count
 `sheng-fp-cli db-save` exports existing TA state without bio_init or reenrollment.
 A complete export is written through a temporary file and renamed into place.
 Run `python3 scripts/check-fingerprint-db-host.py` for chunk/atomic-file regressions.
+
+### Native manager and optional sudo PAM
+
+Run `python3 scripts/build-fingerprint-app.py /tmp/sheng-fingerprint-stage2`
+to build the signed native AppKit application, native privileged helper, CLI/PAM
+and installation/removal scripts. See [stage-2 instructions](scripts/fp/README.md).
+The installer preserves the encrypted DB, binds it to one account, starts
+fingerprint sudo disabled and preserves password fallback. The App provides
+enrollment progress, names, deletion and an explicit sudo switch. Lock-screen
+and CryptoTokenKit integration are not included. Device App/PAM operation remains
+to be qualified; this draft does not claim those tests have run.
