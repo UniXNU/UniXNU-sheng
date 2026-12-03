@@ -38,6 +38,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLF
 
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "FairPlayDiagExport.h"
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));
 extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
@@ -62,6 +63,7 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
+#endif
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
