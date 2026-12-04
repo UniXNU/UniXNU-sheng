@@ -913,7 +913,7 @@ result = "ShengAudio.driver builds and passes strict code signature verification
 id = "power"
 status = "implemented"
 components = ["AppleKeyStoreState"]
-paths = ["package/ShengSleep.*", "package/tests/sheng_sleep_host.c", "scripts/check-sheng-sleep-host.py", "package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*", "package/ThermalProbe.*", "package/ThermalLevel.*", "package/tests/thermallevel_host.c", "package/BoardClock.*", "package/tests/thermal_host.c", "package/tests/boardclock_host.c", "package/tests/battmgr_host.c", "package/*ChargeAuth*", "scripts/check-charger-auth-host.py", "scripts/charge-sheng-linux.py", "package/linux-log/charge.cpp", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/run-sheng-charge-test.py", "scripts/read-sheng-log.py"]
+paths = ["package/ShengSleep.*", "package/tests/sheng_sleep_host.c", "scripts/check-sheng-sleep-host.py", "package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*", "package/ThermalProbe.*", "package/ThermalLevel.*", "package/tests/thermallevel_host.c", "scripts/check-thermal-level-host.py", "package/BoardClock.*", "package/tests/thermal_host.c", "package/tests/boardclock_host.c", "package/tests/battmgr_host.c", "package/*ChargeAuth*", "scripts/check-charger-auth-host.py", "scripts/charge-sheng-linux.py", "package/linux-log/charge.cpp", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/run-sheng-charge-test.py", "scripts/read-sheng-log.py"]
 inputs = ["Board PMGR integration, clocks/regulators and per-peripheral power requirements.", "ADSP battery manager: PMIC GLINK owner 32778 on PMIC_RTR_ADSP_APPS; board properties use opcode 0x50; fuel gauges 0x8a/0x8b and 0xa6/0xa7."]
 configuration = ["CONFIG_XNU_SHENG_PMGR=y; pmgr=2 selects the board integration.", "AppleKeyStoreState is selected with the OS event integration.", "adsp=2 publishes the battery as an IOPMPowerSource; battery=0 leaves it off.", "usb-sdp-ma sets the input limit on a standard computer port (default 900; 0 keeps the firmware limit).", "cpufreq=4 scales the CPU domains with load (cpufreq-min sets a floor in MHz); cpufreq=3 fixes the highest non-turbo level.", "gpu-dcvs=1 scales the GPU clock with its busy time (gpu-dcvs-min sets the floor level, default 3); gpu-perf fixes a level instead."]
 procedure = ["Document each clock, regulator and firmware-owned state before enabling power transitions.", "Check battery units and update behavior separately from suspend/resume and peripheral power.", "Read the [battery], [battery-raw] and [charger] log lines with scripts/read-sheng-log.py."]
@@ -1001,6 +1001,11 @@ reference = "reports/macos-wifi-wake.md"
 revision = "c8f9e6b939c84aa6517aca8f740435fe3d98d846"
 command = "Existing driver lifecycle, cfg80211, supplicant, board scan, association and sleep checks"
 result = "Driver and board host checks passed with ASan/UBSan, including scan channels, sleep-aware ages, current scan-result timestamps and association events. The exported ABI check preserves all 24 functions. The complete macOS kernel built and prelinked successfully."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ThermalLevel.cpp"
+result = "Multi-source thermal fusion combines TSENS CPU, GPU, CPUSS and OTHER groups with battery pack temperature (native_battery_stats[4], 42/45/48 C with 1.5 C hysteresis) and charger BmThermalLevel (native_charger_stats[10], 8/12/15 with hysteresis 2), plus 3 s sustained critical overtemp admission (SoC >= 108 C or battery >= 52 C) into THERMAL_LEVEL_SLEEPING. Read-only trip tables and row formats are placed in __DATA_CONST,__const. On macOS, IOPMrootDomain thermal warnings stay at kIOPMThermalLevelNormal (0) through NOMINAL/MODERATE/HEAVY so mTPL updates without triggering ThermalTrap.app popups; only TRAPPING (100) and SLEEPING (110 with kIOPMOverTemp) notify IOPMrootDomain with a 10 s clear hold. Host verification covers scripts/check-thermal-level-host.py under ASan/UBSan and standalone arm64e XNU header compilation. Prior integrated macOS 27.3 hardware testing on Xiaomi Pad 6S Pro (sheng, SM8550) verified multi-source sampling, no ThermalTrap.app false triggers at HEAVY, steady-state temperatures around 62 to 66 C and zero false alarms; this isolated branch has not been separately rebuilt and booted on hardware."
 
 [[area]]
 id = "packaging"
@@ -1401,6 +1406,11 @@ reference = "scripts/check-fairplay-diag-export-host.py"
 command = "python3 -I scripts/check-fairplay-diag-export-host.py && python3 -I scripts/check-boot-watchdog-policy.py"
 revision = "86d3c7d1b25986e8e6d08e0c700c350e5fabd8c3"
 result = "PASS: FairPlayDiagExport.h formatting and truncation bounds under ASan and UBSan and the macOS PE_builtin_boot_args vmm-hide policy; PASS: the watchdog policy initializer."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-thermal-level-host.py"
+result = "Host ASan/UBSan suite covering thermal_host.c, backward-compatible thermallevel_host.c, multi-source fusion with hysteresis and 3 s sustained critical hold, and production ThermalLevel.cpp IOPMrootDomain gating, 10 s clear hold, kIOPMOverTemp and sleep gating."
 
 [[area]]
 id = "arm64e-os"
