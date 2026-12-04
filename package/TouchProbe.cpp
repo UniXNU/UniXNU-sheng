@@ -628,6 +628,7 @@ extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute_
 extern "C" {volatile uint32_t native_touch_irq_stats[4];}   // [0] 0 not armed, 1 armed, 2 attach failed, [1] interrupts, [2] spurious, [3] attach status
 static volatile uint32_t gTouchIrqEvents;
 static volatile uint32_t *gTouchPin;
+static uint32_t gTouchIrqCfg;
 static struct {
     IOLock *lock;
     touch_trace_row *ring;
@@ -722,6 +723,7 @@ static bool armTouchIrq(Session &s) {
     uint32_t cfg = gTouchPin[0x8 / 4];
     cfg &= ~((7u << 5) | (3u << 2) | (1u << 1) | 1u);
     cfg |= (3u << 5) | (1u << 2) | (1u << 1) | (1u << 4);   // application processor, rising edge, polarity high, raw status on
+    gTouchIrqCfg = cfg;
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -733,6 +735,20 @@ static bool armTouchIrq(Session &s) {
     gTouchPin[0x8 / 4] = cfg | 1u;   // enable last
     native_touch_irq_stats[0] = 1;
     return true;
+}
+static void setTouchIrqEnabled(bool enable) {
+    if (!gTouchPin) return;
+    if (enable) {
+        gTouchPin[0x8 / 4] = gTouchIrqCfg;
+        gTouchPin[0xc / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+        gTouchPin[0x8 / 4] = gTouchIrqCfg | 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+    } else {
+        gTouchPin[0x8 / 4] = gTouchIrqCfg & ~(1u | (1u << 4));
+        gTouchPin[0xc / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 }
 
 // The serial engine's interrupt (SpiWait). The line stays masked from here until the thread's next sleep.
@@ -873,13 +889,20 @@ static void touchThread(void *, wait_result_t) {
         const bool irqArmed = !pollOnly && armTouchIrq(*s);
         armSpiEngineIrq(*s);
         uint32_t seen = gTouchIrqEvents;
+        uint32_t consecutiveStale = 0;
+        bool staleDrained = false;
+        bool staleRedozed = false;
+        bool skipWait = false;
         for (;;) {
-            if (irqArmed) {
+            if (irqArmed && !skipWait) {
                 assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
                 if (gTouchIrqEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
                 else thread_block(THREAD_CONTINUE_NULL);
                 seen = gTouchIrqEvents;
+            } else if (irqArmed) {
+                seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
             }
+            skipWait = false;
             native_touch_cost[0] = native_touch_cost[0] + 1;
             for (;;) {   // every frame that is ready now
                 native_touch_loop_step = 1;
@@ -898,7 +921,25 @@ static void touchThread(void *, wait_result_t) {
                 for (unsigned q = 0; q < 24; ++q) s->thp[q] = pk[q];
                 if ((++rowTick & 255) == 0) rows(*s);
                 if (!nvt_peek_valid(pk)) {++s->bad; native_touch_cost[3] = native_touch_cost[3] + 1; break;}
-                if (nvt_peek_counter(pk) == lastCounter) {native_touch_cost[2] = native_touch_cost[2] + 1; break;}
+                if (nvt_peek_counter(pk) == lastCounter) {
+                    native_touch_cost[2] = native_touch_cost[2] + 1;
+                    if (irqArmed) {
+                        if (consecutiveStale < 0xffffffffu) ++consecutiveStale;
+                        if (consecutiveStale == 8 && !staleDrained) {
+                            staleDrained = true;
+                            const uint64_t readAt = touchTicks();
+                            if (nvt_read_frame(&s->chip, s->frame) == 0) {
+                                touchCostAdd(7, readAt);
+                                native_touch_cost[4] = native_touch_cost[4] + 1;
+                                ++s->reads;
+                            }
+                        }
+                    }
+                    break;
+                }
+                consecutiveStale = 0;
+                staleDrained = false;
+                staleRedozed = false;
                 ++s->fresh;
                 const unsigned peekType = nvt_peek_type(pk);
                 native_touch_doze[3] = peekType;
@@ -977,8 +1018,8 @@ static void touchThread(void *, wait_result_t) {
                 if ((++tick & 15) == 0) rows(*s);
                 if (irqArmed && gTouchIrqEvents == seen) break;   // no further pulse: the frame just read was the only one
             }
-            {
-                // After every wake, whatever it announced. A wake after a silence is the controller coming out of doze: the three
+            if (!irqArmed || consecutiveStale == 0) {
+                // After every non-stale wake, whatever it announced. A wake after a silence is the controller coming out of doze: the three
                 // seconds count from there, so the frames before the finger's first one do not send it back.
                 const uint64_t now = mach_absolute_time();
                 if (now - lastWake >= dozeAfter) {lastContact = now; dozeAsked = false;}
@@ -989,6 +1030,40 @@ static void touchThread(void *, wait_result_t) {
                     dozeAsked = true;
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
                     if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                }
+            } else if (consecutiveStale >= 16) {
+                // Bound a stuck high-rate GPIO 25 INT storm with unchanged frame counter: mask GPIO 25 across
+                // one idle doze re-arm and a 16->32 ms backoff sleep so CPU/IRQ load stays minimal while real
+                // touch still wakes within <= 32 ms.
+                setTouchIrqEnabled(false);
+                const uint64_t now = mach_absolute_time();
+                if (!staleRedozed && !gScriptedDown && now - lastContact >= dozeAfter) {
+                    staleRedozed = true;
+                    dozeAsked = true;
+                    native_touch_doze[0] = native_touch_doze[0] + 1;
+                    native_touch_doze[2] = 0;
+                    if (nvt_set_custom_cmd(&s->chip, 0x01, 0x02)) native_touch_doze[1] = native_touch_doze[1] + 1;
+                }
+                IOSleep(consecutiveStale >= 32 ? 32 : 16);
+                seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+                setTouchIrqEnabled(true);
+                // Peek once after unmasking so a real touch pulse/level during the masked sleep is never dropped,
+                // while still returning to 0 Hz sleep if the stale storm stopped.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                uint8_t wakePk[shengPen::kindOffset + 1];
+                const int wakePeek = penEnabled ? nvt_read(&s->chip,
+                    s->chip.map->event_buf + NVT_THP_HEADER_LEN - 1, wakePk, sizeof wakePk) :
+                    nvt_peek_frame_header(&s->chip, wakePk);
+#else
+                uint8_t wakePk[NVT_THP_PEEK_LEN];
+                const int wakePeek = nvt_peek_frame_header(&s->chip, wakePk);
+#endif
+                if (wakePeek == 0) {
+                    bool wakeValid = nvt_peek_valid(wakePk);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    wakeValid = wakeValid && shengFrameFormatValid(wakePk);
+#endif
+                    if (wakeValid && nvt_peek_counter(wakePk) != lastCounter) skipWait = true;
                 }
             }
             if (!irqArmed) IOSleep(pollOnly ? 2 : 10);   // fallback / diagnosis only
