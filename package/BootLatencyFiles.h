@@ -15,7 +15,8 @@ static inline int bl_latency_contains(const char *text,size_t size,const char *t
 static const char bl_crash_proc_buf[][28] BL_DC_STR = {
  "STExtractionService","dasd","WidgetRenderer","FitnessWidget","CalendarWidget",
  "WindowServer","Finder","loginwindow","System Settings","WallpaperAgent","WallpaperVideoExtension",
- "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials"
+ "WallpaperDynamicExtension","VTDecoderXPCService","iconservicesagent","iconservicesd","icon-probe","Aerials",
+ "Google Chrome","Obs5Bench","java"
 };
 enum {BlCrashProcessCount=sizeof bl_crash_proc_buf/sizeof bl_crash_proc_buf[0]};
 static inline int bl_crash_process(const char *path) {
@@ -99,13 +100,15 @@ static inline unsigned bl_macos_file_limit(const char *path) {
  static const char sess_n[][32] BL_DC_STR = {
   "daemon.log","agent.log","graphics-events.log","graphics-events-previous.log",
   "graphics-state.log","video-probe.log","previous-video-probe.log","icon-probe.log",
-  "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png"
+  "previous-icon-probe.log","icons.png","previous-icons.png","desktop-180.png","desktop-270.png",
+  "nativemetal-oslog.log"
  };
  if(!strncmp(path,cache,sizeof cache-1)) {
   const char *name=path+sizeof cache-1;
   if(!strcmp(name,cache_n[0]))return 512*1024;
   if(!strcmp(name,cache_n[1]))return 256*1024;
   if(!strcmp(name,cache_n[2]))return 1024;
+  if(!strncmp(name,"emit-fail-",10))return 256*1024;
   for(unsigned i=0;i<sizeof prime/sizeof prime[0];++i)if(!strcmp(name,prime[i]))return i==2?4*1024*1024:512*1024;
  }
  if(!strncmp(path,bl_session_prefix,sizeof bl_session_prefix-1)) {
@@ -117,6 +120,7 @@ static inline unsigned bl_macos_file_limit(const char *path) {
   if(!strcmp(name,sess_n[7]) || !strcmp(name,sess_n[8]))return 256*1024;
   if(!strcmp(name,sess_n[9]) || !strcmp(name,sess_n[10]))return 2*1024*1024;
   if(!strcmp(name,sess_n[11]) || !strcmp(name,sess_n[12]))return 2*1024*1024;
+  if(!strcmp(name,sess_n[13]))return 256*1024;
  }
  return 0;
 }
