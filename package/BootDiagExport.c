@@ -89,6 +89,26 @@ static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
             "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
 
+// Opt-in hardware-bypass battery charge limit via Xiaomi SM8550 ADSP XM_PROP_SMART_CHG (0x70); root-only write.
+extern volatile uint32_t sheng_charge_limit_pct __attribute__((weak_import));
+extern void sheng_battery_charge_limit_refresh(void) __attribute__((weak_import));
+static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_limit_pct) return ENOTSUP;
+  if (req->newptr && kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  int value = (int)__atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && (value < 60 || value > 95)) return EINVAL;
+  __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_limit[] __attribute__((section("__DATA_CONST,__const"))) =
+    "Opt-in battery charge limit percent (0=off, 60..95)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
+            d_charge_limit);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
