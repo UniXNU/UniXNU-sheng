@@ -140,7 +140,8 @@ ramdisk_max_bytes = 199229440
 "vmm-present" = 1
 # The kernel is built with CONFIG_VNODES=1024 (xsmall), so desiredvnodes clips to 1024; the desktop keeps about 1950 vnodes live and
 # vnode jetsam then kills daemons several times a second. XNU reads this value before it clips: memory/64K + 1024 for the owned 4864 MiB.
-"kern.maxvnodes" = 78848
+# Lowered from 78848 to 32768 (~4 KiB wired/vnode; saves ~110-180 MiB wired while staying well above desktop ~2k-30k active vnodes).
+"kern.maxvnodes" = 32768
 
 
 

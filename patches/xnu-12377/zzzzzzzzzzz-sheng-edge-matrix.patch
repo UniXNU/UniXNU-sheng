@@ -120,7 +120,7 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
  	return thread;
  }
  
-@@ -6399,10 +6449,26 @@
+@@ -6399,10 +6449,28 @@
  	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
  	/* E -> E */
  	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
@@ -144,13 +144,15 @@ diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
 -	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = weighted_spill;
 -	/* E -> P; sheng: an idle P core may steal E work, as no controller moves thread groups */
 -	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 1};
-+	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = no_spill;
++	uint32_t sheng_edge_pe_spill = 0;
++	PE_parse_boot_argn("edge-pe-spill", &sheng_edge_pe_spill, sizeof(sheng_edge_pe_spill));
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_E] = sheng_edge_pe_spill ? weighted_spill : no_spill;
 +	/* E -> P */
 +	edge_config_defaults[PSET_AMP_E][PSET_AMP_P] = (sched_clutch_edge){.sce_migration_weight = weighted_spill.sce_migration_weight, .sce_migration_allowed = 0, .sce_steal_allowed = 1};
  #if HAS_MCORE
  	/* M -> M */
  	edge_config_defaults[PSET_AMP_M][PSET_AMP_M] = free_spill;
-@@ -6486,8 +6552,10 @@
+@@ -6486,8 +6554,10 @@
  				 * values when deciding to enforce performance islands for certain buckets.
  				 */
  #endif /* CONFIG_SCHED_PERF_ISLANDS */

@@ -548,8 +548,12 @@ static void rings_build(void) {
   }
 }
 
-// The stream's length (without the 16-byte blob header) for at most budget bytes, after scanning the roots; 0 when nothing could be read.
-uint64_t boot_diag_scan(uint64_t budget) {
+// Lifecycle state shared by boot_diag_scan() and boot_diag_stream() so scan never races free/stream
+// and a second stream after staging release cannot emit a shorter length than boot_diag_scan() returned:
+// 0=idle, 1=scanning, 2=ready, 3=streaming.
+static volatile int diag_state = 0;
+
+static uint64_t boot_diag_scan_locked(uint64_t budget) {
   // The scan's only zero return is a failed allocation ([diag] status=-8 in i84edf75a1 and, with the table from page memory,
   // in id02fe1633): both come from page allocations, as the export's staging does (IOMallocAligned, 256 KiB, which works), and
   // boot_diag_alloc names the one that failed.
@@ -732,6 +736,20 @@ uint64_t boot_diag_scan(uint64_t budget) {
   return used;
 }
 
+// The stream's length (without the 16-byte blob header) for at most budget bytes, after scanning the roots; 0 when nothing could be read.
+uint64_t boot_diag_scan(uint64_t budget) {
+  int expected = 0;
+  if (!__atomic_compare_exchange_n(&diag_state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    expected = 2;
+    if (!__atomic_compare_exchange_n(&diag_state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+      return 0;
+    }
+  }
+  uint64_t used = boot_diag_scan_locked(budget);
+  __atomic_store_n(&diag_state, used ? 2 : 0, __ATOMIC_RELEASE);
+  return used;
+}
+
 typedef int (*boot_diag_emit_t)(const void *, uint32_t, void *);
 static int put_head(boot_diag_emit_t emit, void *arg, const char *path, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t size) {
   uint8_t head[24];
@@ -743,8 +761,10 @@ static int put_head(boot_diag_emit_t emit, void *arg, const char *path, uint32_t
 // Emits the stream the last scan measured; each file goes out at its scanned size (zero-filled when it shrank or could not be read, cut
 // when it grew), so the length always equals boot_diag_scan's. Returns the first nonzero emit result.
 int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
+  int expected = 2;
+  if (!__atomic_compare_exchange_n(&diag_state, &expected, 3, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return -1;
   uint8_t *chunk = IOMallocAligned(DiagChunk, PAGE_SIZE);
-  if (!chunk) return -1;
+  if (!chunk) {__atomic_store_n(&diag_state, 2, __ATOMIC_RELEASE); return -1;}
   vfs_context_t ctx = vfs_context_kernel();
   int rc = emit("M2VCACH1", 8, arg);
   const uint32_t root_len = 1, count = boot_diag_files + 1 + rings_keep + client_keep + touch_keep + !!path_trace + vsync_keep + cpufreq_keep + cpu_keep + boalloc_keep + ptime_keep + !!gpu_trace_size[0] + !!latency_size + !!phase1_display_size + !!phase1_e1_size + shots_kept + !!cache_keep;
@@ -969,5 +989,21 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   if (!rc) rc = put_head(emit, arg, "diag-skipped.txt", 0100644, 0, 0, DiagNote);
   if (!rc) {memset(diag_note + diag_note_used, 0, DiagNote - diag_note_used); rc = emit(diag_note, DiagNote, arg);}
   IOFreeAligned(chunk, DiagChunk);
+  // Release ~48-50 MiB of temporary export staging buffers only after a clean stream (rc == 0);
+  // failed streams keep staging intact for retry, and diag-keep-staging=1 always keeps them wired.
+  uint32_t keep_staging = 0;
+  PE_parse_boot_argn("diag-keep-staging", &keep_staging, sizeof keep_staging);
+  int next_state = 2;
+  if (rc == 0 && keep_staging != 1) {
+    if (latency_data) {IOFreeAligned(latency_data, LatencyCapacity); latency_data = NULL; latency_size = 0;}
+    for (unsigned i = 0; i < 1; ++i) {
+      if (gpu_trace_data[i]) {IOFreeAligned(gpu_trace_data[i], gpu_trace_capacity[i]); gpu_trace_data[i] = NULL; gpu_trace_size[i] = 0;}
+    }
+    if (rings_text) {IOFreeAligned(rings_text, DiagRings); rings_text = NULL; rings_len = 0; rings_keep = 0;}
+    if (phase1_display_data) {IOFreeAligned(phase1_display_data, Phase1DisplayCapacity); phase1_display_data = NULL; phase1_display_size = 0;}
+    if (phase1_e1_data) {IOFreeAligned(phase1_e1_data, Phase1E1Capacity); phase1_e1_data = NULL; phase1_e1_size = 0;}
+    next_state = 0;
+  }
+  __atomic_store_n(&diag_state, next_state, __ATOMIC_RELEASE);
   return rc;
 }
