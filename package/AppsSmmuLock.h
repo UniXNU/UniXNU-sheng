@@ -8,6 +8,7 @@ class AppsSmmuLock {
 public:
     AppsSmmuLock():held(sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock && sm8550_apps_smmu_lock()) {}
     ~AppsSmmuLock(){if(held)sm8550_apps_smmu_unlock();}
+    bool transfer() {bool owned = held; held = false; return owned;}
     bool ready() const {return held || !sm8550_apps_smmu_lock;}
     AppsSmmuLock(const AppsSmmuLock&)=delete;
     AppsSmmuLock& operator=(const AppsSmmuLock&)=delete;
