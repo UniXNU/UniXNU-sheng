@@ -24,3 +24,4 @@ sheng-headless-startup-checkpoints.patch
 sheng-startup-failure-log.patch
 sheng-process-exit-log.patch
 sheng-platform-sleep.patch
+packed-seed-memory-release.patch

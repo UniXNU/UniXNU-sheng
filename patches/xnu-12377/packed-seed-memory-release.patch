@@ -1,0 +1,105 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 07143d5..11d1250 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1949,6 +1949,32 @@ ml_static_unslide(
+ 
+ extern tt_entry_t *arm_kva_to_tte(vm_offset_t va);
+ 
++/*
++ * The image tail: what the loader placed behind the kernel collection, up to
++ * boot_args.topOfKernelData (the boot arguments, the device tree and the
++ * ranges of /chosen/memory-map). Without a monitor and without
++ * ARM_LARGE_MEMORY the physical aperture has no alias of it: phystokv() of a
++ * tail page is its address in the static region, which
++ * arm_vm_physmap_init() maps read-write and never executable, as it maps the
++ * aperture. ml_static_protect() and ml_static_mfree() take a range of the
++ * tail by that address, so a page given to the VM keeps it as its kernel
++ * address. This is what ml_static_mfree() does with memory of the loaded
++ * image on a kernel whose aperture lies below the static region
++ * (ARM_LARGE_MEMORY without a monitor).
++ */
++static bool
++ml_static_in_image_tail(vm_offset_t vaddr, vm_size_t size)
++{
++#if !XNU_MONITOR && !defined(CONFIG_SPTM) && !defined(ARM_LARGE_MEMORY)
++	const vm_offset_t tail_end = (vm_offset_t)(first_avail_phys - gPhysBase) + gVirtBase;
++
++	return vaddr >= end_kern && vaddr < tail_end && size <= tail_end - vaddr;
++#else
++#pragma unused(vaddr, size)
++	return false;
++#endif
++}
++
+ kern_return_t
+ ml_static_protect(
+ 	vm_offset_t vaddr, /* kernel virtual address */
+@@ -1977,7 +2003,7 @@ ml_static_protect(
+ 	ppnum_t       ppn;
+ 	kern_return_t result = KERN_SUCCESS;
+ 
+-	if (vaddr < physmap_base) {
++	if (vaddr < physmap_base && !ml_static_in_image_tail(vaddr, size)) {
+ 		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
+ 		return KERN_FAILURE;
+ 	}
+@@ -2146,6 +2172,38 @@ ml_release_deferred_pages(void)
+ 	ml_static_mfree_queue_up = false;
+ }
+ 
++/*
++ * What became of the requests to ml_static_mfree(), for the sysctl
++ * kern.boot_payload_memory: the pages given to the VM, and the requests
++ * dropped whole because their address lies below the physical aperture.
++ * Only memory the aperture aliases can be given back. A kernel without a
++ * monitor and without ARM_LARGE_MEMORY aliases the memory in front of the
++ * kernel collection and the memory behind boot_args.topOfKernelData, so a
++ * request for a segment of the collection (the fileset's __LINKEDIT,
++ * __BOOTDATA, __KLDDATA) is dropped there.
++ */
++uint64_t ml_static_mfree_pages;
++uint64_t ml_static_mfree_dropped_calls;
++uint64_t ml_static_mfree_dropped_bytes;
++
++/*
++ * Whether ml_static_mfree() will give [vaddr, vaddr + size) to the VM without
++ * a panic: the address is one it takes, and every mapped page of the range
++ * accepts the protections of free memory, which this call applies. A caller
++ * that knows a range only from the loader asks first.
++ */
++bool ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size);
++
++bool
++ml_static_mfree_prepare(vm_offset_t vaddr, vm_size_t size)
++{
++	if ((vaddr & PAGE_MASK) != 0 || size < PAGE_SIZE ||
++	    (vaddr < physmap_base && !ml_static_in_image_tail(vaddr, size))) {
++		return false;
++	}
++	return ml_static_protect(vaddr, trunc_page(size), VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS;
++}
++
+ /*
+  *	Routine:        ml_static_mfree
+  *	Function:
+@@ -2163,7 +2221,9 @@ ml_static_mfree(
+ 
+ 
+ 	/* It is acceptable (if bad) to fail to free. */
+-	if (vaddr < physmap_base) {
++	if (vaddr < physmap_base && !ml_static_in_image_tail(vaddr, size)) {
++		os_atomic_inc(&ml_static_mfree_dropped_calls, relaxed);
++		os_atomic_add(&ml_static_mfree_dropped_bytes, (uint64_t)size, relaxed);
+ 		return;
+ 	}
+ 
+@@ -2216,6 +2276,8 @@ ml_static_mfree(
+ 		}
+ 	}
+ 
++	os_atomic_add(&ml_static_mfree_pages, (uint64_t)freed_pages, relaxed);
++
+ 	vm_page_lockspin_queues();
+ 	vm_page_wire_count -= freed_pages;
+ 	vm_page_wire_count_initial -= freed_pages;
