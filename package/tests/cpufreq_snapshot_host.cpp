@@ -798,6 +798,24 @@ static int memBcmCompletionTest() {
     CHECK(applyMemBcmTier(1));
     CHECK(!gMemBcm.inFlight && gMemBcm.tier == 1 && gMemBcm.sends == 3);
     CHECK(gMemBcm.mc0Vote == 8191u && gMemBcm.sh0Vote == 8191u);
+    // 5b. With SM8550 ACV BCM present, tier 2 votes ACV perfmode=8 (BIT(3)) and tier 0 clears it.
+    gMemBcm.acv = {0x30000u, 1u, 1, 2, true};
+    CHECK(applyMemBcmTier(2));
+    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 2 && gMemBcm.acvVote == 8u);
+    CHECK(applyMemBcmTier(0));
+    CHECK(!gMemBcm.inFlight && gMemBcm.tier == 0 && gMemBcm.acvVote == 0u);
+    gMemBcm.acv = {};
+    // 5c. Monotonic thermalCapPercent boundary checks (89999/90000/90001/92500/95000).
+    CHECK(thermalCapPercent(89999, false) == 100u);
+    CHECK(thermalCapPercent(89999, true) == 75u);
+    CHECK(thermalCapPercent(90000, false) == 75u);
+    CHECK(thermalCapPercent(90001, false) == 75u);
+    CHECK(thermalCapPercent(92500, false) == 63u);
+    CHECK(thermalCapPercent(95000, false) == 50u);
+    CHECK(thermalCapPercent(99000, false) == 50u);
+    CHECK(thermalCapPercent(90000, false) >= thermalCapPercent(90001, false));
+    CHECK(thermalCapPercent(90001, false) >= thermalCapPercent(92500, false));
+    CHECK(thermalCapPercent(92500, false) >= thermalCapPercent(95000, false));
 
     CHECK(applyMemBcmTier(0));
     CHECK(gMemBcm.tier == 0 && gMemBcm.mc0Vote == 0 && gMemBcm.sh0Vote == 0);
