@@ -1049,22 +1049,10 @@ static void touchThread(void *, wait_result_t) {
                 setTouchIrqEnabled(true);
                 // Peek once after unmasking so a real touch pulse/level during the masked sleep is never dropped,
                 // while still returning to 0 Hz sleep if the stale storm stopped.
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                uint8_t wakePk[shengPen::kindOffset + 1];
-                const int wakePeek = penEnabled ? nvt_read(&s->chip,
-                    s->chip.map->event_buf + NVT_THP_HEADER_LEN - 1, wakePk, sizeof wakePk) :
-                    nvt_peek_frame_header(&s->chip, wakePk);
-#else
                 uint8_t wakePk[NVT_THP_PEEK_LEN];
-                const int wakePeek = nvt_peek_frame_header(&s->chip, wakePk);
-#endif
-                if (wakePeek == 0) {
-                    bool wakeValid = nvt_peek_valid(wakePk);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-                    wakeValid = wakeValid && shengFrameFormatValid(wakePk);
-#endif
-                    if (wakeValid && nvt_peek_counter(wakePk) != lastCounter) skipWait = true;
-                }
+                if (nvt_peek_frame_header(&s->chip, wakePk) == 0 &&
+                    nvt_peek_valid(wakePk) && nvt_peek_counter(wakePk) != lastCounter)
+                    skipWait = true;
             }
             if (!irqArmed) IOSleep(pollOnly ? 2 : 10);   // fallback / diagnosis only
         }
