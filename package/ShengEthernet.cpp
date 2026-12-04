@@ -30,6 +30,8 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
+#include <IOKit/network/IONetworkData.h>
+#include <IOKit/network/IONetworkStats.h>
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
 #pragma clang diagnostic pop
 
@@ -46,7 +48,8 @@ extern "C" volatile int sheng_ethernet_state = 0;
 static int (*volatile gWifiOutput)(mbuf_t);
 static int (*volatile gWifiRequest)(unsigned long, void *);
 static int (*volatile gWifiKernelRequest)(unsigned long, void *, void *, uint32_t);
-static volatile bool gWifiLink;
+extern "C" unsigned sheng_wifi_tx_room(void) __attribute__((weak_import));
+extern "C" errno_t ifnet_set_link_quality(ifnet_t interface, int quality);
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -214,11 +217,39 @@ OSDefineMetaClassAndStructors(ShengWifiInterface, IOEthernetInterface)
 class ShengEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(ShengEthernet)
     IOEthernetInterface *interface = nullptr;
+    IORecursiveLock *packetLock = nullptr;
+    IORecursiveLock *linkLock = nullptr;
+    bool enabled = false;
+    bool carrier = true;  // preserve the initial interface until the radio attaches
+    IONetworkStats *packetStats = nullptr;
     const IONetworkMedium *medium = nullptr;
     uint8_t address[6] = {};
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override {
+        if (packetLock) IORecursiveLockFree(packetLock);
+        if (linkLock) IORecursiveLockFree(linkLock);
+        IOEthernetController::free();
+    }
+    unsigned receiveBatch(mbuf_t packets) {
+        IORecursiveLockLock(packetLock);
+        if (!interface || !interface->getIfnet()) {
+            IORecursiveLockUnlock(packetLock);
+            mbuf_freem_list(packets);
+            return 0;
+        }
+        while (packets) {
+            mbuf_t frame = packets;
+            packets = mbuf_nextpkt(frame);
+            mbuf_setnextpkt(frame, nullptr);
+            interface->inputPacket(frame, 0, IONetworkInterface::kInputOptionQueuePacket);
+        }
+        const unsigned submitted = interface->flushInputQueue();
+        if (packetStats) packetStats->inputPackets += submitted;
+        IORecursiveLockUnlock(packetLock);
+        return submitted;
+    }
     // The family's start waits for IOBSD unless the controller says not to; that wait needs IOResources matched, which it is not while
     // this controller, attached to IOResources, is being started there: a random boot deadlock (macOS-DroidVM 0855e2a, DroidVMEthernet).
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -232,29 +263,79 @@ public:
         memcpy(out->bytes, address, sizeof address);
         return kIOReturnSuccess;
     }
-    IOReturn enable(IONetworkInterface *) override {
-        enabled = true;
-        link(!gWifiOutput || gWifiLink);
+    bool configureInterface(IONetworkInterface *net) override {
+        return IOEthernetController::configureInterface(net) &&
+               net->configureOutputPullModel(0) == kIOReturnSuccess;
+    }
+    IOReturn enable(IONetworkInterface *) override { return updateLink(true, true); }
+    IOReturn disable(IONetworkInterface *) override { return updateLink(true, false); }
+    void link(bool up) { updateLink(false, up); }
+    IOReturn updateLink(bool administrative, bool value) {
+        IORecursiveLockLock(linkLock);
+        if (administrative) enabled = value;
+        else carrier = value;
+        IOReturn status = kIOReturnNotAttached;
+        ifnet_t ifp = nullptr;
+        bool active = false;
+        if (interface) {
+            ifp = interface->getIfnet();
+            if (enabled && carrier) {
+                status = interface->startOutputThread();
+                if (status == kIOReturnSuccess) {
+                    setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+                    active = true;
+                }
+            } else {
+                status = interface->stopOutputThread();
+                interface->flushOutputQueue();
+                setLinkStatus(kIONetworkLinkValid, nullptr);
+            }
+        }
+        if (ifp) (void)ifnet_set_link_quality(ifp, active ? 100 : -2);
+        IORecursiveLockUnlock(linkLock);
+        return status;
+    }
+    IOReturn outputStart(IONetworkInterface *net, IOOptionBits) override {
+        const unsigned room = &sheng_wifi_tx_room ? sheng_wifi_tx_room() : 32u;
+        if (!room) return kIOReturnNoResources;
+        mbuf_t packets = nullptr;
+        const IOReturn status = net->dequeueOutputPackets(room, &packets, nullptr, nullptr, nullptr);
+        if (status != kIOReturnSuccess) return status;
+        const auto output = gWifiOutput;
+        unsigned accepted = 0, errors = 0;
+        while (packets) {
+            mbuf_t packet = packets;
+            packets = mbuf_nextpkt(packet);
+            mbuf_setnextpkt(packet, nullptr);
+            if (output) {
+                if (output(packet)) ++errors;
+                else ++accepted;
+            } else {
+                freePacket(packet);
+                ++errors;
+            }
+        }
+        IORecursiveLockLock(packetLock);
+        if (packetStats) {
+            packetStats->outputErrors += errors;
+            packetStats->outputPackets += accepted;
+        } else if (interface && interface->getIfnet()) {
+            ifnet_stat_increment_out(interface->getIfnet(), accepted, 0, errors);
+        }
+        IORecursiveLockUnlock(packetLock);
         return kIOReturnSuccess;
     }
-    IOReturn disable(IONetworkInterface *) override {
-        enabled = false;
-        setLinkStatus(kIONetworkLinkValid, nullptr);
-        return kIOReturnSuccess;
+    void resumeOutput() {
+        IORecursiveLockLock(packetLock);
+        if (interface) interface->signalOutputThread();
+        IORecursiveLockUnlock(packetLock);
     }
-    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
-    // as a controller with no carrier does.
-    UInt32 outputPacket(mbuf_t packet, void *) override {
-        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
-        freePacket(packet);
-        return kIOReturnOutputDropped;
+    ifnet_t bsdIfnet() const {
+        IORecursiveLockLock(packetLock);
+        ifnet_t result = interface ? interface->getIfnet() : nullptr;
+        IORecursiveLockUnlock(packetLock);
+        return result;
     }
-    void link(bool up) {
-        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
-        else setLinkStatus(kIONetworkLinkValid, nullptr);
-    }
-    ifnet_t bsdIfnet() const {return interface ? interface->getIfnet() : nullptr;}
-    bool enabled = false;
     IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
     IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
@@ -266,7 +347,9 @@ static ShengEthernet *volatile gController;   // the started controller (never s
 
 bool ShengEthernet::start(IOService *provider)
 {
-    if (!radioAddress(address) || !IOEthernetController::start(provider)) return false;
+    packetLock = IORecursiveLockAlloc();
+    linkLock = IORecursiveLockAlloc();
+    if (!packetLock || !linkLock || !radioAddress(address) || !IOEthernetController::start(provider)) return false;
     OSDictionary *media = OSDictionary::withCapacity(1);
     // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
     IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
@@ -278,7 +361,13 @@ bool ShengEthernet::start(IOService *provider)
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
+    IONetworkData *data = interface->getNetworkData(kIONetworkStatsKey);
+    if (data && data->getSize() == sizeof(IONetworkStats))
+        packetStats = static_cast<IONetworkStats *>(const_cast<void *>(data->getBuffer()));
+    interface->setProperty("IOBuiltin", true);
+    interface->setProperty("IOPrimaryInterface", true);
     interface->setProperty("IO80211InterfaceRole", "Infrastructure");
+    interface->setProperty("ShengWiFiOutputPull", true);
     // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
     interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
     interface->registerService();
@@ -287,7 +376,18 @@ bool ShengEthernet::start(IOService *provider)
 
 void ShengEthernet::stop(IOService *provider)
 {
-    if (interface) {detachInterface(interface); OSSafeReleaseNULL(interface);}
+    IORecursiveLockLock(linkLock);
+    if (interface) {
+        interface->stopOutputThread();
+        interface->flushOutputQueue();
+    }
+    IORecursiveLockLock(packetLock);
+    IOEthernetInterface *retired = interface;
+    interface = nullptr;
+    packetStats = nullptr;
+    IORecursiveLockUnlock(packetLock);
+    IORecursiveLockUnlock(linkLock);
+    if (retired) { detachInterface(retired); retired->release(); }
     IOEthernetController::stop(provider);
 }
 
@@ -326,25 +426,37 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
 {
     ShengEthernet *controller = gController;
     if (!controller || !output) return false;
-    gWifiLink = false;
     gWifiRequest = request;
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
-    if (controller->enabled) controller->link(false);
+    controller->link(false);
     return true;
 }
 // The module's link: up after a join, down when it is lost or left.
 extern "C" void sheng_ethernet_wifi_link(bool up)
 {
-    gWifiLink = up;
     ShengEthernet *controller = gController;
-    if (controller && controller->enabled) controller->link(up);
+    if (controller) controller->link(up);
 }
 // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
 extern "C" ifnet_t sheng_ethernet_ifnet(void)
 {
     ShengEthernet *controller = gController;
     return controller ? controller->bsdIfnet() : nullptr;
+}
+
+extern "C" void sheng_wifi_resume_output(void)
+{
+    ShengEthernet *controller = gController;
+    if (controller) controller->resumeOutput();
+}
+
+extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets)
+{
+    ShengEthernet *controller = gController;
+    if (controller) return controller->receiveBatch(packets);
+    mbuf_freem_list(packets);
+    return 0;
 }
 
 // The board entry (LegacyDisplayProbe.cpp's late probes), macOS only: ethernet=1.

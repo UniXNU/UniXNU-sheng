@@ -1839,6 +1839,7 @@ constexpr uint32_t kGpuMHz[9] = {0, 220, 295, 348, 401, 475, 550, 615, 680};
 constexpr unsigned kGpuTop = 8;
 constexpr unsigned kGpuSpanMax = 8;   // `gpu-dcvs-span` at most
 constexpr unsigned kGpuKeep = 16;     // windows whose busiest span decides a step down
+extern "C" volatile uint64_t native_legacy_last_display_wait __attribute__((weak_import));
 extern "C" {
 // [0] 1 running, [1] level now, [2] changes, [3] failed votes, [4] busy % over the last 10 s, [5..12] % of those 10 s at levels 1..8,
 // [13] touch boosts, [14] wake boosts
@@ -1979,14 +1980,25 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
+        const uint64_t dispWait = &native_legacy_last_display_wait
+            ? __atomic_load_n(&native_legacy_last_display_wait, __ATOMIC_RELAXED) : 0ull;
+        uint64_t dispAgeNs = UINT64_MAX;
+        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        const bool lightActive = sumBusy * 100 >= sumNs * 3;
+        const bool displayBound = lightActive && dispAgeNs <= 250000000ull;
+        // Level 6 (550 MHz / 10.7 GB/s on SM8550 A740) keeps active 3K@120Hz compositing out of DDR starvation.
+        const unsigned activeFloor = floor > 6u ? floor : (6u <= kGpuTop ? 6u : kGpuTop);
         unsigned want = cur, reason = 0;
         bool rested = false;
-        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull) {
+        if (sumBusy * 100 > sumNs * 85 || runNs >= 50000000ull || displayBound) {
             want = kGpuTop;reason = 1;
         } else if (gpuLevelFor(need * 11 / 10) > cur) {
             want = gpuLevelFor(need * 11 / 10);reason = 2;
-        } else if (spanActive) {
-            if (cur > floor && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
+        } else if (lightActive || spanActive) {
+            const unsigned minActive = lightActive ? activeFloor : floor;
+            if (cur < minActive) {
+                want = minActive;reason = 2;
+            } else if (cur > minActive && peak * 10 <= (uint64_t)kGpuMHz[cur - 1] * 8) {
                 if (++down >= 4 + hold) {want = cur - 1;reason = 3;}
             } else {
                 down = 0;
@@ -1994,9 +2006,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             uint64_t quiet = 0;
             absolutetime_to_nanoseconds(t - idleSince, &quiet);
-            if (quiet >= 80000000ull) {want = floor;reason = 4;rested = true;}
+            if (quiet >= 400000000ull) {want = floor;reason = 4;rested = true;}
         }
-        if (active) idleSince = t;
+        if (active || lightActive) idleSince = t;
         // Idle only after those 80 ms: one empty window at the floor is the gap between two light frames, not a rest, and the wake boost
         // after it took the level to the top about once a second with the GPU under 1 % busy (run54: 96 % of the time above the floor).
         if (rested && !idle) native_gpu_dcvs_windows[6] = native_gpu_dcvs_windows[6] + 1;

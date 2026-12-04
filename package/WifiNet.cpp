@@ -50,6 +50,8 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
                                            int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
 extern "C" void sheng_ethernet_wifi_link(bool up);
 extern "C" ifnet_t sheng_ethernet_ifnet(void);
+extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets);
+extern "C" void sheng_wifi_resume_output(void);
 #else
 #define SHENG_WIFI_ETHERNET 0
 #endif
@@ -382,8 +384,20 @@ void age_rx_spares() {
 }
 void flush_rx() {
   if (gRxHead) {
-    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
-    gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets;
+    gRxHead = gRxTail = nullptr; gRxPendingPackets = 0;
+#if SHENG_WIFI_ETHERNET
+    gRxPendingBytes = 0;
+    const uint64_t began = rx_now();
+    const unsigned submitted = sheng_receive_ethernet_batch(packets);
+    gRxTime.input += rx_now() - began;
+    gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+    gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
+    gRxFrames += submitted;
+    if (submitted < count) { gRxErrors += count - submitted; gRxLastError = ENXIO; }
+#else
+    const uint32_t bytes = gRxPendingBytes;
+    gRxPendingBytes = 0;
     struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
     const uint64_t began = rx_now();
     const errno_t error = ifnet_input(gIf, packets, &inc);
@@ -391,6 +405,7 @@ void flush_rx() {
     gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
     gRxBatchSizes[count >= 64 ? 6 : count >= 32 ? 5 : count >= 16 ? 4 : count >= 8 ? 3 : count >= 4 ? 2 : count >= 2 ? 1 : 0]++;
     if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
+#endif
   }
   // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
   // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
@@ -464,8 +479,13 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
+#if SHENG_WIFI_ETHERNET
+  // IONetworkInterface removes the Ethernet header after servicing its input tap.
+  mbuf_pkthdr_setlen(m, length);
+#else
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
+#endif
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
   gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
@@ -477,20 +497,52 @@ const struct nw_wifi_events gEvents = { on_scan_done, on_connect_done, on_link_l
 
 // ---- the interface ----
 int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
+#if SHENG_WIFI_ETHERNET
+// nw_mainline accepts 256 packets or 512 KiB; 256 * 2000 B <= 512 KiB.
+constexpr unsigned kTxLimit = 256, kTxBatch = 32;
+static_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");
+unsigned txInFlight;
+extern "C" unsigned sheng_wifi_tx_room(void) {
+  const unsigned used = __atomic_load_n(&txInFlight, __ATOMIC_ACQUIRE);
+  if (used >= kTxLimit) return 0;
+  return kTxLimit - used < kTxBatch ? kTxLimit - used : kTxBatch;
+}
+void returnTxCredit() {
+  const unsigned before = __atomic_fetch_sub(&txInFlight, 1u, __ATOMIC_ACQ_REL);
+  if (before == kTxLimit || before == kTxLimit - kTxBatch + 1) sheng_wifi_resume_output();
+}
+void mbuf_release(void *context) {
+  mbuf_freem(static_cast<mbuf_t>(context));
+  returnTxCredit();
+}
+errno_t if_output(ifnet_t, mbuf_t m) {
+  size_t length = mbuf_pkthdr_len(m);
+  if (length >= 14 && length <= 2000) {
+    if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
+    else note_packet(m, length, mbuf_read, true);
+    __atomic_fetch_add(&txInFlight, 1u, __ATOMIC_ACQ_REL);
+    const int result = nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release);
+    if (!result) { sheng_wifi_wake(); return 0; }
+    returnTxCredit();
+    if (gTxRefused++ < 8) log(6, "wifi-net: transmit refused (%d)", result);
+  }
+  mbuf_freem(m);
+  return length < 14 || length > 2000 ? EMSGSIZE : ENOBUFS;
+}
+#else
 void mbuf_release(void *context) { mbuf_freem(static_cast<mbuf_t>(context)); }
 errno_t if_output(ifnet_t, mbuf_t m) {
   size_t length = mbuf_pkthdr_len(m);
   if (length >= 14 && length <= 2000) {
-    // The frame's kind, read in place when its first buffer holds all of it (an acknowledgement does).
     if (mbuf_len(m) >= length) note_frame(static_cast<const uint8_t *>(mbuf_data(m)), length, true);
     else note_packet(m, length, mbuf_read, true);
-    // A refused frame is counted (the traffic line shows the count); the first ones are also written out.
     if (nw_wifi_tx_packet(m, length, mbuf_read, mbuf_release)) { if (gTxRefused++ < 8) log(6, "wifi-net: a frame was dropped (queue full)"); }
     else {ifnet_stat_increment_out(gIf, 1, static_cast<uint32_t>(length), 0); sheng_wifi_wake(); return 0;}
   }
   mbuf_freem(m);
   return 0;
 }
+#endif
 void if_event_stub(ifnet_t, const struct kev_msg *) {}
 #if SHENG_WIFI_ETHERNET
 int ethernet_output(mbuf_t m) { return if_output(gIf, m); }

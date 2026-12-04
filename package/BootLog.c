@@ -314,7 +314,7 @@ extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile uint32_t native_swipe_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_touch_extent[4] __attribute__((weak_import));
-extern volatile uint32_t native_adreno_method_stats[20][4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_vm_phase_us[2][8] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_vm_kind_us[5][3] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_maint_phase[8][2] __attribute__((weak_import));
@@ -1209,7 +1209,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   if (log_gpu_on && (&native_adreno_method_stats)) {
     char row[130];
     int n = snprintf(row, sizeof row, "[gpu methods] n:calls/fail/us");
-    for (unsigned m = 1; m < 20; ++m) {
+    for (unsigned m = 1; m < 22; ++m) {
       if (!native_adreno_method_stats[m][0]) continue;
       if (n > 100) {at = put(out, at, cap, row, sizeof row); n = snprintf(row, sizeof row, "[gpu methods+]");}
       n += snprintf(row + n, sizeof row - n, " %u:%u/%u/%u", m, native_adreno_method_stats[m][0], native_adreno_method_stats[m][1], native_adreno_method_stats[m][3]);
