@@ -27,6 +27,14 @@
 #define SHENG_THERMAL_LEVEL_H
 #include "ThermalProbe.h"
 
+#ifndef SHENG_THERMAL_RO_CONST
+#ifdef __APPLE__
+#define SHENG_THERMAL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_THERMAL_RO_CONST
+#endif
+#endif
+
 /* The service's selectors and sizes. */
 enum {
     THERMAL_LEVEL_SEL_COUNT = 0, THERMAL_LEVEL_SEL_KEYS = 1, THERMAL_LEVEL_SEL_VALUES = 2, THERMAL_LEVEL_SEL_WRITE = 3,
@@ -53,17 +61,17 @@ static const char *const thermal_level_name[5] = {"nominal", "moderate", "heavy"
  * An input's level is the number of its trip points crossed: the first gives moderate, the second heavy, the critical one trapping.
  * The two lower trips are where Linux starts and then tightens its own cooling on this chip, which is what moderate and heavy ask
  * of macOS; the critical trip is where Linux shuts down, and trapping is the strongest level that asks processes to shed load.
- * Sleeping is never reported: no trip point stands for it and the board does not sleep. A trip is crossed at its temperature and,
- * once crossed, stays crossed until the reading is below the temperature less the hysteresis (the thermal core's rule). The level
- * is the highest input level. An input without a reading counts as nominal and forgets what it had crossed, so an unreadable sensor
- * can neither raise the level nor hold it up. */
+ * Sleeping is never reported by thermal_level_step alone (see thermal_level_step_multi for sustained critical admission). A trip is
+ * crossed at its temperature and, once crossed, stays crossed until the reading is below the temperature less the hysteresis (the
+ * thermal core's rule). The level is the highest input level. An input without a reading counts as nominal and forgets what it had
+ * crossed, so an unreadable sensor can neither raise the level nor hold it up. */
 enum {THERMAL_LEVEL_INPUTS = 4, THERMAL_LEVEL_TRIPS = 3, THERMAL_LEVEL_STALE_ROUNDS = 3};
 struct thermal_level_trip {int32_t mc, hysteresis_mc;};
-static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] = {
+static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] SHENG_THERMAL_RO_CONST = {
     THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
 };
-static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
-static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
+static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
+static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
 static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned input)
 {
     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;
@@ -195,23 +203,176 @@ static inline unsigned thermal_level_put_key(char *row, unsigned n, unsigned siz
 static inline unsigned thermal_level_row(char *row, unsigned size, int state, const struct thermal_level_state *s,
                                          const struct thermal_level_use *u)
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal level] st=%d level=%u %s from", state, s->level,
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal level] st=%d level=%u %s from";
+    static const char fmt_stats[] SHENG_THERMAL_RO_CONST = " | n=%u high=%u chg=%u stale=%u | open %u/%u/%u | reads";
+    static const char fmt_counts[] SHENG_THERMAL_RO_CONST = " +%u | count %u list %u | write %u/%u/%u";
+    static const char fmt_other[] SHENG_THERMAL_RO_CONST = " | other %u/%u";
+    unsigned n = thermal_put(row, 0, size, fmt_head, state, s->level,
                              s->level < 5 ? thermal_level_name[s->level] : "?");
     for (unsigned i = 0; i < THERMAL_LEVEL_INPUTS; ++i) {
         n = thermal_put(row, n, size, " %s ", thermal_group_name[thermal_level_input_group[i]]);
         n = thermal_put_degrees(row, n, size, s->mc[i]);
     }
-    n = thermal_put(row, n, size, " | n=%u high=%u chg=%u stale=%u | open %u/%u/%u | reads", s->rounds, s->highest, s->changes, s->stale,
+    n = thermal_put(row, n, size, fmt_stats, s->rounds, s->highest, s->changes, s->stale,
                     u->opens, u->refused, u->closes);
     for (unsigned i = 0; i < THERMAL_LEVEL_CLIENTS; ++i)
         if (u->client[i].reads) n = thermal_put(row, n, size, " %d:%u", u->client[i].pid, u->client[i].reads);
-    n = thermal_put(row, n, size, " +%u | count %u list %u | write %u/%u/%u", u->other_reads, u->counts, u->lists, u->writes, u->write_keys,
+    n = thermal_put(row, n, size, fmt_counts, u->other_reads, u->counts, u->lists, u->writes, u->write_keys,
                     u->bad_writes);
     for (unsigned i = 0; i < THERMAL_LEVEL_WRITTEN; ++i)
         if (u->written[i]) {
             n = thermal_put(row, n, size, " ");
             n = thermal_level_put_key(row, n, size, u->written[i]);
         }
-    return thermal_put(row, n, size, " | other %u/%u", u->unsupported, u->last_unsupported);
+    return thermal_put(row, n, size, fmt_other, u->unsupported, u->last_unsupported);
+}
+
+/* Multi-source thermal fusion: extends CPU/GPU die readings with TSENS CPUSS/OTHER, battery pack
+ * temperature (native_battery_stats[4], 0.01 C), and charger BmThermalLevel (native_charger_stats[10]),
+ * plus sustained critical overtemp admission to THERMAL_LEVEL_SLEEPING (4) and IOPMrootDomain mapping. */
+enum {
+    THERMAL_LEVEL_EXT_CPUSS = 0,
+    THERMAL_LEVEL_EXT_OTHER = 1,
+    THERMAL_LEVEL_EXT_BATT = 2,
+    THERMAL_LEVEL_EXT_CHG = 3,
+    THERMAL_LEVEL_EXT_SOURCES = 4,
+    THERMAL_LEVEL_SOC_CRIT_MC = 108000,
+    THERMAL_LEVEL_SOC_CRIT_RESUME_MC = 105000,
+    THERMAL_LEVEL_BATT_CRIT_MC = 52000,
+    THERMAL_LEVEL_BATT_CRIT_RESUME_MC = 50000
+};
+#define THERMAL_LEVEL_CRIT_HOLD_NS UINT64_C(3000000000)
+
+static const struct thermal_level_trip thermal_level_cpuss_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {108000, 2000}};
+static const struct thermal_level_trip thermal_level_other_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 2000}, {92000, 2000}, {105000, 2000}};
+static const struct thermal_level_trip thermal_level_batt_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{42000, 1500}, {45000, 1500}, {48000, 1500}};
+static const struct thermal_level_trip thermal_level_chg_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{8, 2}, {12, 2}, {15, 2}};
+
+struct thermal_level_ext_input {
+    int32_t batt_mc;        /* battery pack temperature in millidegrees C, or THERMAL_NONE */
+    int32_t charger_level;  /* charger BmThermalLevel (>= 0), or THERMAL_NONE (< 0) */
+    uint64_t now_ns;        /* monotonic timestamp in nanoseconds */
+};
+
+struct thermal_level_ext_state {
+    uint8_t crossed[THERMAL_LEVEL_EXT_SOURCES];
+    int32_t reading[THERMAL_LEVEL_EXT_SOURCES];
+    uint8_t crit_active;
+    uint8_t sleeping;
+    uint64_t crit_since_ns;
+};
+
+static inline void thermal_level_ext_init(struct thermal_level_ext_state *ext)
+{
+    for (unsigned i = 0; i < THERMAL_LEVEL_EXT_SOURCES; ++i) {
+        ext->crossed[i] = 0;
+        ext->reading[i] = THERMAL_NONE;
+    }
+    ext->crit_active = 0;
+    ext->sleeping = 0;
+    ext->crit_since_ns = 0;
+}
+
+/* Convert native_battery_stats[0] (stage), [5] (flags; bit 0 = present), [4] (0.01 C) to millidegrees C. */
+static inline int32_t thermal_level_batt_mc_from_stats(int32_t stage, int32_t flags, int32_t temp_c100)
+{
+    if (stage < 3 || !(flags & 1) || temp_c100 == 0 || temp_c100 < -4000 || temp_c100 > 9000) return THERMAL_NONE;
+    return temp_c100 * 10;
+}
+
+/* Convert native_charger_stats[10] (BmThermalLevel, -1 when unread) to an input reading or THERMAL_NONE. */
+static inline int32_t thermal_level_charger_from_stats(int32_t chg_level)
+{
+    return chg_level >= 0 ? chg_level : THERMAL_NONE;
+}
+
+/* Map OSThermalPressureLevel (0..4) to IOPM.h kIOPMThermalLevel* values for kIOPMThermalLevelWarningKey.
+ * Nominal/Moderate/Heavy stay at kIOPMThermalLevelNormal (0) so quiet mTPL + CPU/GPU derating run without
+ * triggering ThermalTrap.app popups; only Trapping (3) and Sleeping (4) raise IOPM thermal warnings. */
+static inline uint32_t thermal_level_iopm_warning(unsigned level)
+{
+    switch (level) {
+    case THERMAL_LEVEL_NOMINAL:  return 0u;   /* kIOPMThermalLevelNormal */
+    case THERMAL_LEVEL_MODERATE: return 0u;   /* kIOPMThermalLevelNormal (quiet mTPL/derating only) */
+    case THERMAL_LEVEL_HEAVY:    return 0u;   /* kIOPMThermalLevelNormal (quiet mTPL/derating only) */
+    case THERMAL_LEVEL_TRAPPING: return 100u; /* kIOPMThermalLevelWarning */
+    case THERMAL_LEVEL_SLEEPING: return 110u; /* kIOPMThermalLevelTrap (alongside kIOPMOverTemp) */
+    default:                     return 0u;
+    }
+}
+
+/* Multi-source step: updates base CPU/GPU thermal_level_state plus CPUSS/OTHER/Battery/Charger fusion
+ * and sustained critical overtemp (SoC >= 108 C or Battery >= 52 C for >= 3 s -> THERMAL_LEVEL_SLEEPING). */
+static inline unsigned thermal_level_step_multi(
+    struct thermal_level_state *s,
+    struct thermal_level_ext_state *ext,
+    const int32_t groups[THERMAL_GROUPS],
+    int sampled,
+    uint32_t samples,
+    const struct thermal_level_ext_input *in)
+{
+    const uint8_t prev_level = s->level;
+    const uint32_t prev_changes = s->changes;
+    unsigned level = thermal_level_step(s, groups, sampled, samples);
+    const int soc_usable = sampled && s->same_samples < THERMAL_LEVEL_STALE_ROUNDS;
+
+    const int32_t cpuss_mc = soc_usable ? groups[THERMAL_GROUP_CPUSS] : THERMAL_NONE;
+    const int32_t other_mc = soc_usable ? groups[THERMAL_GROUP_OTHER] : THERMAL_NONE;
+    const int32_t batt_mc = in ? in->batt_mc : THERMAL_NONE;
+    const int32_t chg_lvl = (in && in->charger_level >= 0) ? in->charger_level : THERMAL_NONE;
+
+    ext->reading[THERMAL_LEVEL_EXT_CPUSS] = cpuss_mc;
+    ext->reading[THERMAL_LEVEL_EXT_OTHER] = other_mc;
+    ext->reading[THERMAL_LEVEL_EXT_BATT] = batt_mc;
+    ext->reading[THERMAL_LEVEL_EXT_CHG] = chg_lvl;
+
+    ext->crossed[THERMAL_LEVEL_EXT_CPUSS] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_CPUSS], cpuss_mc, thermal_level_cpuss_trips);
+    ext->crossed[THERMAL_LEVEL_EXT_OTHER] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_OTHER], other_mc, thermal_level_other_trips);
+    ext->crossed[THERMAL_LEVEL_EXT_BATT] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_BATT], batt_mc, thermal_level_batt_trips);
+    ext->crossed[THERMAL_LEVEL_EXT_CHG] = (uint8_t)thermal_level_input(ext->crossed[THERMAL_LEVEL_EXT_CHG], chg_lvl, thermal_level_chg_trips);
+
+    for (unsigned i = 0; i < THERMAL_LEVEL_EXT_SOURCES; ++i)
+        if (ext->crossed[i] > level) level = ext->crossed[i];
+
+    int32_t soc_max_mc = THERMAL_NONE;
+    if (soc_usable) {
+        const unsigned soc_groups[6] = {
+            THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2,
+            THERMAL_GROUP_CPUSS, THERMAL_GROUP_GPU, THERMAL_GROUP_OTHER
+        };
+        for (unsigned i = 0; i < 6; ++i) {
+            const int32_t mc = groups[soc_groups[i]];
+            if (mc != THERMAL_NONE && (soc_max_mc == THERMAL_NONE || mc > soc_max_mc)) soc_max_mc = mc;
+        }
+    }
+
+    const int soc_crit = soc_max_mc != THERMAL_NONE && soc_max_mc >= THERMAL_LEVEL_SOC_CRIT_MC;
+    const int batt_crit = batt_mc != THERMAL_NONE && batt_mc >= THERMAL_LEVEL_BATT_CRIT_MC;
+    const int soc_safe = soc_max_mc == THERMAL_NONE || soc_max_mc < THERMAL_LEVEL_SOC_CRIT_RESUME_MC;
+    const int batt_safe = batt_mc == THERMAL_NONE || batt_mc < THERMAL_LEVEL_BATT_CRIT_RESUME_MC;
+    const uint64_t now_ns = in ? in->now_ns : 0ull;
+
+    if (soc_crit || batt_crit) {
+        if (!ext->crit_active) {
+            ext->crit_active = 1u;
+            ext->crit_since_ns = now_ns;
+        } else if (now_ns >= ext->crit_since_ns && (now_ns - ext->crit_since_ns) >= THERMAL_LEVEL_CRIT_HOLD_NS) {
+            ext->sleeping = 1u;
+        }
+    } else if (!ext->sleeping) {
+        ext->crit_active = 0u;
+        ext->crit_since_ns = 0ull;
+    } else if (soc_safe && batt_safe) {
+        ext->sleeping = 0u;
+        ext->crit_active = 0u;
+        ext->crit_since_ns = 0ull;
+    }
+
+    if (ext->sleeping && level < THERMAL_LEVEL_SLEEPING) level = THERMAL_LEVEL_SLEEPING;
+
+    s->level = (uint8_t)level;
+    if (level > s->highest) s->highest = (uint8_t)level;
+    s->changes = prev_changes + (level != prev_level ? 1u : 0u);
+    return level;
 }
 #endif
