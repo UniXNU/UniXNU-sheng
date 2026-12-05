@@ -817,6 +817,11 @@ limits = ["Current-image device checks pending: cancellation/timeout completion,
 next_action = ["Complete the pending device checks and tune packet processing, scheduling and power from the measured results."]
 
 [[area.evidence]]
+kind = "source"
+reference = "drivers/Ath12kWifi"
+result = "The component gitlink follows the PR author-email correction (e5fdea6a417e to e1303189896b). Both component commits have the identical file tree; only commit identity/ancestry changed. No functional or hardware qualification change is claimed."
+
+[[area.evidence]]
 kind = "host"
 reference = "scripts/build-wifi-userspace.py"
 command = "python3 scripts/build-wifi-userspace.py OUT ios27"
