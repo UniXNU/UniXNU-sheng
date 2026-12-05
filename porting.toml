@@ -460,6 +460,11 @@ next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/
 
 [[area.evidence]]
 kind = "source"
+reference = "drivers/ShengHidInput"
+result = "The component gitlink follows the PR author-email correction (6f5024509b4a to 183fcc26714e). Both component commits have the identical file tree; only commit identity/ancestry changed. No functional or hardware qualification change is claimed."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/KeyboardProbe.cpp"
 result = "Implementation and configuration described in this section"
 
