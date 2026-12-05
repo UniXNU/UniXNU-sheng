@@ -332,4 +332,20 @@ static inline void qtee_build_devauth_offline_req(uint8_t out[QTEE_DEVAUTH_REQ_B
     memcpy(out + 12 + 40, challenge, 16);
 }
 
+/* Time listener (service 0x0b / 11) wire protocol. */
+#define QTEE_TIME_SERVICE_ID      0x0bu
+#define QTEE_TIME_BUF_ALLOC       0x5000u /* 5 pages, matching stock DrmLibTime sb_length */
+#define QTEE_TIME_CMD_GET_UTC_SEC 0x302u  /* 770: time_getutcsec */
+
+struct qtee_time_getutcsec_req {
+    uint32_t cmd_id;
+} __attribute__((packed));
+
+struct qtee_time_getutcsec_rsp {
+    uint32_t cmd_id;
+    uint32_t sec;
+    uint32_t nsec;
+    int32_t status;
+} __attribute__((packed));
+
 #endif /* QCOM_TEE_WIRE_H */

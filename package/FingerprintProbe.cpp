@@ -150,6 +150,9 @@ bool registerShm(DmaBuf &buf, int32_t &errOut) {
 constexpr uint32_t kFpRpmbMemId = QTEE_OBJ_NS_BIT | 0x11u;
 constexpr uint32_t kFpRpmbCboId = QTEE_OBJ_NS_BIT | 0x12u;
 constexpr uint32_t kFpRpmbMapId = QTEE_OBJ_NS_BIT | 0x13u;
+constexpr uint32_t kFpTimeMemId = QTEE_OBJ_NS_BIT | 0x14u;
+constexpr uint32_t kFpTimeCboId = QTEE_OBJ_NS_BIT | 0x15u;
+constexpr uint32_t kFpTimeMapId = QTEE_OBJ_NS_BIT | 0x16u;
 
 struct FpHw {
     Region rst, irq, rsc;
@@ -157,10 +160,11 @@ struct FpHw {
     QcomRscLayout layout;
     bool railFound;
     ShengFpState state;
-    DmaBuf qseeIn, qseeOut, qseeCmd, rpmbBuf;
+    DmaBuf qseeIn, qseeOut, qseeCmd, rpmbBuf, timeBuf;
     uint8_t *rpmbScratch;
     bool shmEnabled;
     bool rpmbRegistered;
+    bool timeRegistered;
     bool rpmbInited;
     uint32_t rpmbSectors;
     uint32_t rpmbRelWr;
@@ -297,10 +301,41 @@ int fpHandleRpmbDispatch() {
         res.cmd_id = req.cmd_id; res.status = -1; res.rsp_buff_offset = sizeof(res);
         memcpy(gFp.rpmbBuf.va, &res, sizeof res);
     } else {
+        IOLog("[fingerprint] RPMB callback unsupported cmd=0x%x\n", cmd);
         flushRange(gFp.rpmbBuf.va, QTEE_RPMB_BUF_ALLOC);
         return -1;
     }
+    int32_t operationStatus = 0;
+    const unsigned statusOffset = cmd == QTEE_RPMB_CMD_INIT ? 8u : 4u;
+    memcpy(&operationStatus, static_cast<const uint8_t *>(gFp.rpmbBuf.va) + statusOffset, sizeof operationStatus);
+    if (operationStatus != 0)
+        IOLog("[fingerprint] RPMB callback cmd=0x%x status=%d\n", cmd, operationStatus);
     flushRange(gFp.rpmbBuf.va, QTEE_RPMB_BUF_ALLOC);
+    return 0;
+}
+
+int fpHandleTimeDispatch() {
+    if (!gFp.timeBuf.va) return -1;
+    flushRange(gFp.timeBuf.va, QTEE_TIME_BUF_ALLOC);
+    uint32_t cmd = 0;
+    memcpy(&cmd, gFp.timeBuf.va, sizeof cmd);
+    qtee_time_getutcsec_rsp rsp{};
+    rsp.cmd_id = cmd;
+    if (cmd == QTEE_TIME_CMD_GET_UTC_SEC) {
+        clock_sec_t secs = 0;
+        clock_nsec_t nanosecs = 0;
+        clock_get_calendar_nanotime(&secs, &nanosecs);
+        if (secs < 0) secs = 0;
+        if (nanosecs < 0) nanosecs = 0;
+        rsp.sec = static_cast<uint32_t>(secs);
+        rsp.nsec = static_cast<uint32_t>(nanosecs);
+        rsp.status = 0;
+    } else {
+        IOLog("[fingerprint] Time callback unsupported cmd=0x%x\n", cmd);
+        rsp.status = -1;
+    }
+    memcpy(gFp.timeBuf.va, &rsp, sizeof rsp);
+    flushRange(gFp.timeBuf.va, QTEE_TIME_BUF_ALLOC);
     return 0;
 }
 
@@ -355,6 +390,13 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
                     cb->args[cNib].b.size = sizeof(info);
                     cb->args[cNib + cNob + cNio].o = kFpRpmbMapId;
                     res = QTEE_MSG_OK;
+                } else if (memObj == kFpTimeMemId && gFp.timeBuf.pa && off <= gFp.qseeOut.size &&
+                           sizeof(qtee_mapping_info) <= sz && sz <= gFp.qseeOut.size - off) {
+                    qtee_mapping_info info{gFp.timeBuf.pa, QTEE_TIME_BUF_ALLOC, QCOM_SCM_PERM_RW};
+                    memcpy(static_cast<uint8_t *>(gFp.qseeOut.va) + off, &info, sizeof info);
+                    cb->args[cNib].b.size = sizeof(info);
+                    cb->args[cNib + cNob + cNio].o = kFpTimeMapId;
+                    res = QTEE_MSG_OK;
                 }
             }
         } else if (cb->cxt == QTEE_OBJ_PRIMORDIAL && cbOp == QTEE_PRIM_OP_YIELD) {
@@ -366,9 +408,9 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
                 memcpy(&ms, static_cast<const uint8_t *>(gFp.qseeOut.va) + off, 4);
             if (ms > 1000u) ms = 1000u;
             IOSleep(ms); res = QTEE_MSG_OK;
-        } else if (cb->cxt == kFpRpmbCboId) {
+        } else if (cb->cxt == kFpRpmbCboId || cb->cxt == kFpTimeCboId) {
             if (cbOp == QTEE_CBO_OP_REQUEST) {
-                const int drc = fpHandleRpmbDispatch();
+                const int drc = (cb->cxt == kFpRpmbCboId) ? fpHandleRpmbDispatch() : fpHandleTimeDispatch();
                 for (unsigned i = 0; i < cNob; ++i) {
                     const uint32_t off = cb->args[cNib + i].b.offset, sz = cb->args[cNib + i].b.size;
                     if (off <= gFp.qseeOut.size && sz <= gFp.qseeOut.size - off && sz)
@@ -381,6 +423,9 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
                 res = QTEE_MSG_OK;
             }
         }
+        if (res != QTEE_MSG_OK)
+            IOLog("[fingerprint] QTEE callback rejected cxt=0x%x op=0x%x counts=0x%x result=%u\n",
+                  cb->cxt, cbOp, counts, res);
         cb->result = res;
         if (cbEnd < gFp.qseeOut.size)
             memset(static_cast<uint8_t *>(gFp.qseeOut.va) + cbEnd, 0, gFp.qseeOut.size - cbEnd);
@@ -587,6 +632,36 @@ void fpEnsureRpmbListenerLocked() {
     }
 }
 
+void fpEnsureTimeListenerLocked() {
+    if (gFp.timeRegistered || !gFp.clientEnv) return;
+    if (!gFp.timeBuf.va && !allocDma(gFp.timeBuf, QTEE_TIME_BUF_ALLOC)) return;
+    if (gFp.shmEnabled && !gFp.timeBuf.hasShm) {
+        int32_t shmErr = 0;
+        if (!registerShm(gFp.timeBuf, shmErr)) return;
+    }
+    if (!gFp.regCbo) {
+        const uint32_t uid = QTEE_UID_REG_LISTENER_CBO;
+        const qtee_buf_desc ib = {&uid, nullptr, sizeof uid};
+        uint32_t outObj = 0;
+        if (qseeInvoke(gFp.clientEnv, QTEE_CLIENT_ENV_OP_OPEN, &ib, 1, nullptr, 0, nullptr,
+                       nullptr, 0, &outObj, 1) != 0 || !outObj) {
+            IOLog("[fingerprint] open CRegisterListenerCBO failed\n");
+            return;
+        }
+        gFp.regCbo = outObj;
+    }
+    const uint32_t svc = QTEE_TIME_SERVICE_ID;
+    const qtee_buf_desc ib = {&svc, nullptr, sizeof svc};
+    const uint32_t io[2] = {kFpTimeCboId, kFpTimeMemId};
+    if (qseeInvoke(gFp.regCbo, QTEE_REG_CBO_OP_REGISTER, &ib, 1, nullptr, 0, nullptr,
+                   io, 2, nullptr, 0) == 0) {
+        gFp.timeRegistered = true;
+        IOLog("[fingerprint] QTEE Time listener (0x%x) registered\n", svc);
+    } else {
+        IOLog("[fingerprint] QTEE Time listener (0x%x) register rc qres=0x%x\n", svc, gFp.state.qsee_res);
+    }
+}
+
 errno_t loadKmTa() {
     if (!gFp.cmdLock || !gFp.appLoader || !&sheng_fw_open || !&sheng_fw_read || !&sheng_fw_close)
         return ENXIO;
@@ -626,14 +701,15 @@ errno_t loadKmTa() {
 
     IOLockLock(gFp.cmdLock);
     fpEnsureRpmbListenerLocked();
+    fpEnsureTimeListenerLocked();
     int loadRc = 0;
     if (!gFp.kmController) {
         loadRc = qseeInvoke(gFp.appLoader, QTEE_LOADER_OP_LOAD_BUF, ib, 2, ob, 1, &obLen,
                             nullptr, 0, &kmObj, 1);
         if (loadRc == 0 && kmObj) {
             gFp.kmController = kmObj;
-            IOLog("[fingerprint] keymaster64 TA loaded obj=0x%x fw=%u rpmb=%u\n",
-                  kmObj, static_cast<uint32_t>(fwSize), gFp.rpmbRegistered ? 1u : 0u);
+            IOLog("[fingerprint] keymaster64 TA loaded obj=0x%x fw=%u rpmb=%u time=%u\n",
+                  kmObj, static_cast<uint32_t>(fwSize), gFp.rpmbRegistered ? 1u : 0u, gFp.timeRegistered ? 1u : 0u);
         } else {
             IOLog("[fingerprint] keymaster64 TA load failed rc=%d qerr=%d qres=0x%x\n",
                   loadRc, gFp.state.qsee_err, gFp.state.qsee_res);
@@ -678,6 +754,14 @@ int sendKmCmdLocked(const uint8_t *req, uint32_t reqBytes, uint8_t *rsp, uint32_
     IOFreeData(rspIn, rspCap);
     if (rc != 0) return rc;
     rspOutBytes = cobSizes[1] <= rspCap ? cobSizes[1] : rspCap;
+    if (rspOutBytes >= sizeof(int32_t)) {
+        int32_t status = 0;
+        uint32_t command = 0;
+        memcpy(&status, rsp, sizeof status);
+        memcpy(&command, req, sizeof command);
+        if (status != 0)
+            IOLog("[fingerprint] KeyMint cmd=0x%x status=%d response_bytes=%u\n", command, status, rspOutBytes);
+    }
     return 0;
 }
 

@@ -2,8 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>GroupName</key>
+	<string>wheel</string>
 	<key>KeepAlive</key>
-	<true/>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
 	<key>Label</key>
 	<string>org.unixnu.sheng-fingerprint</string>
 	<key>ProcessType</key>
@@ -19,5 +24,7 @@
 	<string>/var/log/sheng-fingerprint.log</string>
 	<key>ThrottleInterval</key>
 	<integer>15</integer>
+	<key>UserName</key>
+	<string>root</string>
 </dict>
 </plist>

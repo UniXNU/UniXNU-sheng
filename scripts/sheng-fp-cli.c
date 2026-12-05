@@ -27,6 +27,7 @@
 #include <sys/sys_domain.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
 #include "ShengFingerprint.h"
 #include "fp/FingerprintDb.h"
 #include "fp/FingerprintPolicy.h"
@@ -38,6 +39,11 @@
 #define DEFAULT_GK_SECRET    "/var/db/sheng-fp/gk_secret.bin"
 #define DEFAULT_GK_HANDLE    "/var/db/sheng-fp/gk_handle.bin"
 #define DEFAULT_GID          1u
+static volatile sig_atomic_t fp_cancel_requested;
+static pid_t fp_parent_pid;
+static void fp_cancel_signal(int number) {(void)number;fp_cancel_requested=1;}
+static void fp_install_cancel_signals(void) {fp_parent_pid=getppid();signal(SIGTERM,fp_cancel_signal);signal(SIGINT,fp_cancel_signal);}
+static int fp_cancelled(void) {return fp_cancel_requested||(fp_parent_pid>1&&getppid()!=fp_parent_pid);}
 
 /* Verified fpcsheng.mbn bio/db_blob/hw_auth command IDs from PT_LOAD#1 disassembly */
 #define BIO_CMD_GET_INDICES     8u
@@ -215,9 +221,13 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
         fprintf(stderr, "wakeup_setup failed: ta_status=%d (0x%x)\n", st_rc, (uint32_t)st_rc);
         return -1;
     }
+    /* UI telemetry only. Never used as an authentication receipt. */
+    fprintf(stderr, "SHENG_FP_UI waiting\n");
+    fflush(stderr);
     int detected = 0;
     uint64_t started = monotonic_ms();
     while (monotonic_ms() - started < timeout_ms) {
+        if(fp_cancelled())return -2;
         ShengFpCtlStatus cur;
         if (fp_get_status(fd, &cur) == 0 && (cur.irq_level != 0 || cur.irq_edges != st0.irq_edges)) {
             if (!quiet) printf("  [IRQ %llu ms] ", (unsigned long long)(monotonic_ms() - started));
@@ -234,6 +244,8 @@ static int wait_finger_down_and_capture(int fd, unsigned timeout_ms, int quiet)
         if (!quiet) printf("capture_image rc=%d (0x%x)\n", st_rc, (uint32_t)st_rc);
         return 2; /* retryable capture error */
     }
+    fprintf(stderr, "SHENG_FP_UI processing\n");
+    fflush(stderr);
     return 0;
 }
 
@@ -243,6 +255,7 @@ static int wait_finger_up(int fd, unsigned max_ms)
     int32_t st_rc = -1;
     uint64_t started = monotonic_ms();
     while (monotonic_ms() - started < max_ms) {
+        if(fp_cancelled())return -1;
         if (ta_cmd(fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, buf, sizeof(buf), &st_rc) == 0) {
             /* Verified on live wmf12: check_finger_lost returns 1 when finger is lifted/lost, 0 while present */
             if (st_rc == 1) return 0;
@@ -685,6 +698,7 @@ static int cmd_enroll(int fd, const char *db_path)
     ShengFpEnrollIdle idle;
     sheng_fp_enroll_activity(&idle, monotonic_ms());
     while (!done) {
+        if(fp_cancelled()){fprintf(stderr,"Enrollment cancelled; encrypted templates retained\n");return 1;}
         if (sheng_fp_enroll_idle(&idle, monotonic_ms())) {
             fprintf(stderr, "Enrollment idle timeout: no finger activity for 30 seconds.\n");
             return 1;
@@ -742,10 +756,24 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
         fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
         return 1;
     }
-    printf("Touch the side fingerprint sensor to verify (timeout %u ms)...\n", timeout_ms);
+    printf("Preparing fingerprint verification (timeout %u ms)...\n", timeout_ms);
     fflush(stdout);
-    int cap = wait_finger_down_and_capture(fd, timeout_ms, 0);
+    uint64_t capture_deadline = monotonic_ms() + timeout_ms;
+    int cap;
+    do {
+        uint64_t now = monotonic_ms();
+        if (now >= capture_deadline) { cap = 1; break; }
+        cap = wait_finger_down_and_capture(fd, (unsigned)(capture_deadline - now), 0);
+        if (cap != 2) break;
+        /* Wakeup IRQs and rejected images are not fingerprint mismatches.
+         * Re-arm within the original deadline; never extend authentication. */
+        now = monotonic_ms();
+        if (now < capture_deadline)
+            (void)wait_finger_up(fd, (unsigned)((capture_deadline - now) < 250 ? capture_deadline - now : 250));
+        usleep(50000);
+    } while (monotonic_ms() < capture_deadline);
     if (cap != 0) {
+        fprintf(stderr, "SHENG_FP_UI %s\n", cap == 1 ? "timeout" : "error");
         printf("No finger captured (rc=%d).\n", cap);
         return 1;
     }
@@ -765,7 +793,8 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
         }
         return 0;
     }
-    printf("NO MATCH (ta_status=%d, matched=%u, fid=%u)\n", st, matched, fid);
+    fprintf(stderr, "SHENG_FP_UI %s\n", st == 0 ? "no-match" : "error");
+    printf("%s (ta_status=%d, matched=%u, fid=%u)\n", st == 0 ? "NO MATCH" : "IDENTIFY ERROR", st, matched, fid);
     dump_words(buf, sizeof(buf), 0x40);
     return 1;
 }
@@ -795,6 +824,7 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+    fp_install_cancel_signals();
     if (argc < 2) {
         usage(argv[0]);
         return 2;

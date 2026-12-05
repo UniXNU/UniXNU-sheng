@@ -82,9 +82,13 @@ fixed steps, the board.toml keys and the verification the run performs.
 Fingerprint is opt-in (`fingerprint=1`). The macOS runtime now selects the native
 App/root service/PAM bundle automatically. Merge UniXNU #347 before this device
 PR #168. Host build and user-reported CLI DB/enrollment results do not qualify
-initial system login. A screensaver Authorization Plug-in is implemented with a
-preserved password fallback; real unlock is not yet qualified. CryptoTokenKit
-and initial login mechanisms remain unimplemented.
+initial system login. The CryptoTokenKit adapter publishes separate authentication and key-management
+identities backed by per-operation fingerprint authorization. The retired screensaver
+Authorization Plug-in is removed. OpenHanko's MIT device-authentication lifecycle
+is adapted to the existing FPC/KeyMint backend; native lock-screen and initial
+login behavior still require device validation. The optional desktop monitor
+reports actual sensor preparation and terminal results. Native keybag registration
+and password-free keychain unlock remain unresolved. See scripts/fp/README.md.
 Stock signed fpcsheng.mbn and keymint.mbn must be supplied in
 `.cache/firmware/qcom/sm8550/sheng/`; the runtime checks their pinned sizes/hashes
 and packages them automatically. Missing or mismatched firmware stops packaging.

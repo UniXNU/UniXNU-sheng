@@ -1,41 +1,50 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Change only the screensaver right. Initial login mechanisms remain intact.
+// One-way migration from the retired Authorization Plug-in to native policy.
+// Smart-card identities are paired through sc_auth, never by replacing authdb.
 import Foundation
 import Darwin
-let fm=FileManager.default
-let right="system.login.screensaver"
-let fingerprint="org.unixnu.sheng-fingerprint.unlock"
-let fallback="org.unixnu.sheng-fingerprint.password-fallback"
-let backup=URL(fileURLWithPath:"/var/db/sheng-fp/screensaver-original.plist")
-func fail(_ text:String)->Never {FileHandle.standardError.write(Data((text+"\n").utf8));exit(1)}
-func security(_ args:[String],_ input:Data?=nil)throws->Data {
- let p=Process(),out=Pipe(),err=Pipe(),stdin=Pipe();p.executableURL=URL(fileURLWithPath:"/usr/bin/security");p.arguments=["authorizationdb"]+args;p.standardOutput=out;p.standardError=err
- if input != nil {p.standardInput=stdin};try p.run()
- if let data=input {stdin.fileHandleForWriting.write(data);try stdin.fileHandleForWriting.close()}
- let data=out.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit();guard p.terminationStatus==0 else {throw NSError(domain:"Authorization policy",code:Int(p.terminationStatus))};return data
+let fm = FileManager.default
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8)); exit(1)
 }
-func read(_ name:String)throws->[String:Any] {try PropertyListSerialization.propertyList(from:security(["read",name]),format:nil) as? [String:Any] ?? [:]}
-func write(_ name:String,_ value:[String:Any])throws {_ = try security(["write",name],PropertyListSerialization.data(fromPropertyList:value,format:.xml,options:0))}
-guard geteuid()==0,CommandLine.arguments.count==2 else {fail("Root and --enable/--disable required")}
+func security(_ arguments: [String], _ input: Data? = nil) throws -> Data {
+    let process = Process(), output = Pipe(), errors = Pipe(), source = Pipe()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    process.arguments = ["authorizationdb"] + arguments
+    process.standardOutput = output; process.standardError = errors
+    if input != nil { process.standardInput = source }
+    try process.run()
+    if let input = input { source.fileHandleForWriting.write(input); try source.fileHandleForWriting.close() }
+    let result = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw NSError(domain: "authdb migration", code: Int(process.terminationStatus)) }
+    return result
+}
+func restore(_ right: String, _ backup: String) throws {
+    let current = try PropertyListSerialization.propertyList(from: security(["read", right]), format: nil) as? [String: Any] ?? [:]
+    let entries = (current["mechanisms"] as? [String] ?? []) + (current["rule"] as? [String] ?? [])
+    guard entries.contains(where: { $0.hasPrefix("ShengFingerprint:") || $0.hasPrefix("org.unixnu.sheng-fingerprint.") }) else {
+        print("\(right): existing native/custom policy retained"); return
+    }
+    var metadata = stat()
+    guard lstat(backup, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
+          metadata.st_uid == 0, metadata.st_mode & 0o077 == 0, metadata.st_nlink == 1 else {
+        fail("Refusing unsafe or missing original policy backup: \(backup)")
+    }
+    let original = try Data(contentsOf: URL(fileURLWithPath: backup))
+    guard let saved = try PropertyListSerialization.propertyList(from: original, format: nil) as? [String: Any] else { fail("Invalid original policy") }
+    let savedEntries = (saved["mechanisms"] as? [String] ?? []) + (saved["rule"] as? [String] ?? [])
+    guard !savedEntries.contains(where: { $0.contains("ShengFingerprint") || $0.contains("org.unixnu.sheng-fingerprint") }) else { fail("Backup contains retired policy") }
+    _ = try security(["write", right], original)
+    let readback = try PropertyListSerialization.propertyList(from: security(["read", right]), format: nil) as? [String: Any] ?? [:]
+    for key in ["class", "mechanisms", "rule"] {
+        guard String(describing: readback[key]) == String(describing: saved[key]) else { fail("Native policy readback mismatch") }
+    }
+    print("\(right): restored original policy")
+}
+guard geteuid() == 0, CommandLine.arguments.count == 2,
+      ["--restore-native", "--disable", "--enable", "--enable-console", "--disable-console"].contains(CommandLine.arguments[1]) else { fail("Root and --restore-native required") }
 do {
- let current=try read(right),rules=current["rule"] as? [String] ?? []
- let ours=current["class"] as? String == "rule" && rules == [fingerprint,fallback] && current["k-of-n"] as? Int == 1
- if CommandLine.arguments[1]=="--disable" {
-  guard ours else {exit(0)}
-  let a=try fm.attributesOfItem(atPath:backup.path)
-  guard a[.type] as? FileAttributeType == .typeRegular,(a[.ownerAccountID] as? NSNumber)?.intValue == 0,((a[.posixPermissions] as? NSNumber)?.intValue ?? 0)&0o077 == 0 else {fail("Unsafe backup")}
-  let original=try PropertyListSerialization.propertyList(from:Data(contentsOf:backup),format:nil) as! [String:Any]
-  try write(right,original);exit(0)
- }
- guard CommandLine.arguments[1]=="--enable" else {fail("Unknown action")}
- if ours {exit(0)}
- // Preserve custom/managed policies: only migrate the observed stock rule.
- guard current["class"] as? String == "rule",rules == ["use-login-window-ui"] else {fail("Custom screensaver policy retained; no automatic change")}
- if fm.fileExists(atPath:backup.path) {fail("Existing backup with a different active policy; review before migration")}
- let original=try PropertyListSerialization.data(fromPropertyList:current,format:.xml,options:0)
- try original.write(to:backup,options:.withoutOverwriting);try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:backup.path)
- try write(fallback,current)
- try write(fingerprint,["class":"evaluate-mechanisms","mechanisms":["ShengFingerprint:unlock,privileged"],"shared":false,"tries":1])
- try write(right,["class":"rule","rule":[fingerprint,fallback],"k-of-n":1,"shared":false,"comment":"Sheng fingerprint or preserved original password policy"])
- print("Screensaver fingerprint policy configured; original password rule retained")
-} catch {fail(error.localizedDescription)}
+    try restore("system.login.console", "/var/db/sheng-fp/console-original.plist")
+    try restore("system.login.screensaver", "/var/db/sheng-fp/screensaver-original.plist")
+} catch { fail(error.localizedDescription) }
