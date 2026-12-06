@@ -888,12 +888,12 @@ static int ackThermalPolicyTest() {
         return snapshot();
     };
 
-    // 1. over_any=1 + unmapped GIC (lmh=2) at 80 C must NOT throttle d1/d2 or block X3 turbo at busy=780.
+    // 1. over_any=1 + unmapped GIC (lmh=2) at 79 C must NOT throttle d0/d1/d2 or block X3 turbo at busy=780.
     native_thermal_over[0] = 0x1;
     native_thermal_lmh[2][7] = 2;
     native_thermal_now[0] = 72000;
-    native_thermal_now[1] = 80000;
-    native_thermal_now[2] = 80000;
+    native_thermal_now[1] = 79000;
+    native_thermal_now[2] = 79000;
     std::string text = runN({950, 950, 950, 950, 950, 950, 950, 780}, 1);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
@@ -901,19 +901,20 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     gWindows[2][0x20 / 4] = 166;
 
-    // 2. E-cluster sheds FIRST when P hits 91 C (while d1/d2 stay at full speed, X3 still turbos <95 C!).
-    native_thermal_now[1] = 91000;
-    native_thermal_now[2] = 91000;
+    // 2. E-cluster sheds FIRST when P hits 86 C (55% -> 1094.4 MHz) & 91 C (50% -> 768 MHz on simplified LUT),
+    // while d1/d2 stay at full speed and X3 still turbos < 95 C!
+    native_thermal_now[1] = 86000;
+    native_thermal_now[2] = 86000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 800}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800); // 66% cap -> 1324.8 MHz
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400); // 55% cap -> 1094.4 MHz
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200); // 100% below 98 C
-    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 91 C < 95 C -> turbo active
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 86 C < 95 C -> turbo active
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds further to 1094.4 MHz.
+    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 45% clamped at gEFloorKHz (768 MHz).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     gWindows[2][0x20 / 4] = 154;
@@ -1015,6 +1016,7 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "version="), "frame_floor") == 1);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000); // E stays at gEFloorKHz, not lifted to 60% (1228+ MHz)
     CHECK(field(lineFor(text, "d1 "), "vote_khz") >= 1804800); // P lifted >= 60% of 2803.2 MHz
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800); // Prime X3 held at 100% non-turbo max during framing
 
     cleanup();
     return 0;

@@ -1918,7 +1918,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned floor = bootArg("gpu-dcvs-min", 3);
     if (floor < 1) floor = 1;
     if (floor > kGpuTop) floor = kGpuTop;
-    unsigned activeMin = bootArg("gpu-dcvs-active-min", 4);
+    unsigned activeMin = bootArg("gpu-dcvs-active-min", 3);
     if (activeMin < 1) activeMin = 1;
     if (activeMin > kGpuTop) activeMin = kGpuTop;
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;

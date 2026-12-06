@@ -323,6 +323,11 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "Added ThermalPolicy.h, ThermalProbe.{h,cpp}, ThermalLevel.{h,cpp}, and GpuPowerProbe.cpp to the board archive source_sha256 fingerprint; display pipelines unchanged."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/LegacyDisplayProbe.cpp"
 result = "Implementation and configuration described in this section"
 
@@ -462,6 +467,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "Thermal/GPU header and source hashes added to the shared board archive fingerprint; keyboard driver and HID behavior unchanged."
 
 [[area.evidence]]
 kind = "source"

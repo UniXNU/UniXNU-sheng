@@ -64,9 +64,10 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
         if (e_shed_enabled) {
             int32_t hot_mc = domain_mc;
             if (p_hot_mc != THERMAL_NONE && (hot_mc == THERMAL_NONE || p_hot_mc > hot_mc)) hot_mc = p_hot_mc;
-            if (hot_mc != THERMAL_NONE && hot_mc >= 95000) pct = 55u;
-            else if (hot_mc != THERMAL_NONE && hot_mc >= 90000) pct = 66u;
-            else if ((hot_mc != THERMAL_NONE && hot_mc >= 85000) || p_lmh_active) pct = 82u;
+            if (hot_mc != THERMAL_NONE && hot_mc >= 95000) pct = 45u;
+            else if (hot_mc != THERMAL_NONE && hot_mc >= 90000) pct = 50u;
+            else if ((hot_mc != THERMAL_NONE && hot_mc >= 85000) || p_lmh_active) pct = 55u;
+            else if (hot_mc != THERMAL_NONE && hot_mc >= 80000) pct = 65u;
         } else if (domain_mc != THERMAL_NONE && domain_mc >= 98000) {
             if (domain_mc >= 106000) pct = 65u;
             else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);

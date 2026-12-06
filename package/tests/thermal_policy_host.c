@@ -9,15 +9,16 @@
 static void test_cpu_thermal_caps(void)
 {
     /* SM8550 non-turbo max kHz: d0=2016000, d1=2803200, d2=2956800, e_floor=768000. */
-    assert(sheng_thermal_domain_cap_pct(0, 70000, 80000, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(0, 70000, 79999, 0, 0, 1, 0) == 100u);
     assert(sheng_thermal_domain_cap_pct(1, 97999, 97999, 0, 0, 1, 0) == 100u);
     assert(sheng_thermal_domain_cap_pct(2, 99999, 99999, 0, 0, 1, 0) == 100u);
 
-    /* E-cluster sheds first at P >= 85/90/95 C or when P LMh is active. */
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 80000, 0, 1, 1, 0) == 82u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 85000, 0, 0, 1, 0) == 82u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 90000, 0, 0, 1, 0) == 66u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 95000, 0, 0, 1, 0) == 55u);
+    /* E-cluster sheds first at P >= 80/85/90/95 C or when P LMh is active, freeing headroom for Gold/Prime. */
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 80000, 0, 0, 1, 0) == 65u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 75000, 0, 1, 1, 0) == 55u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 85000, 0, 0, 1, 0) == 55u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 90000, 0, 0, 1, 0) == 50u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 95000, 0, 0, 1, 0) == 45u);
 
     /* Monotonicity across 60..115 C for d1 and d2. */
     uint32_t prev1 = 100u, prev2 = 100u;
@@ -44,7 +45,7 @@ static void test_cpu_thermal_caps(void)
     assert(mem_active == 1);
     assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 0, 0, 1, mem_active) == 85u);
     assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 0, 0, 1, mem_active) == 85u);
-    assert(sheng_thermal_domain_cap_pct(0, 70000, 80000, 0, 0, 1, mem_active) == 66u);
+    assert(sheng_thermal_domain_cap_pct(0, 70000, 75000, 0, 0, 1, mem_active) == 66u);
     sheng_thermal_mem_update(&mem_active, 84999);
     assert(mem_active == 0);
 
