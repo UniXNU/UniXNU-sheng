@@ -13,12 +13,12 @@ static void test_cpu_thermal_caps(void)
     assert(sheng_thermal_domain_cap_pct(1, 97999, 97999, 0, 0, 1, 0) == 100u);
     assert(sheng_thermal_domain_cap_pct(2, 99999, 99999, 0, 0, 1, 0) == 100u);
 
-    /* E-cluster sheds first at P >= 80/85/90/95 C or when P LMh is active, freeing headroom for Gold/Prime. */
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 80000, 0, 0, 1, 0) == 65u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 75000, 0, 1, 1, 0) == 55u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 85000, 0, 0, 1, 0) == 55u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 90000, 0, 0, 1, 0) == 50u);
-    assert(sheng_thermal_domain_cap_pct(0, 65000, 95000, 0, 0, 1, 0) == 45u);
+    /* R5: E-cluster (d0) keeps 1228-1536 MHz headroom (100/76/68/61%) to absorb UT/BG work kept off VDD_APC1. */
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 84999, 0, 0, 1, 0) == 100u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 75000, 0, 1, 1, 0) == 76u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 85000, 0, 0, 1, 0) == 76u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 90000, 0, 0, 1, 0) == 68u);
+    assert(sheng_thermal_domain_cap_pct(0, 65000, 95000, 0, 0, 1, 0) == 61u);
 
     /* Monotonicity across 60..115 C for d1 and d2. */
     uint32_t prev1 = 100u, prev2 = 100u;
@@ -57,25 +57,10 @@ static void test_cpu_thermal_caps(void)
     assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 4, 0, 1, 0) == 50u);
     assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 4, 0, 1, 0) == 50u);
 
-    /* Round-4 Prime-protecting cooperative d1 shedding & d0 floor under d2 LMh:
-     * - Inactive when disabled, not framing, or Prime busy < 700.
-     * - Step 1 (d1 LMh or p_hot >= 85 C): d1 capped to 83% (~2326 MHz), d2 untouched.
-     * - Step 2 (d2 LMh): d1 capped to 75% (~2102 MHz, >= 1804.8 MHz floor), d0 shed to e_floor_khz (>= 768 MHz), d2 untouched.
-     * - PR #171 SLEEPING (50% = 1401.6 MHz) still wins via min() over cooperative d1 cap. */
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 1, 900, 1, 1, 0) == 2803200u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 0, 900, 1, 1, 1) == 2803200u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 1, 699, 1, 1, 1) == 2803200u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 84000, 1, 900, 0, 0, 1) == 2803200u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 85000, 1, 900, 0, 0, 1) == 2326656u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 75000, 1, 900, 1, 0, 1) == 2326656u);
-    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 75000, 1, 900, 0, 1, 1) == 2102400u);
-    assert(sheng_thermal_prime_shed_cap_khz(0, 2016000, 768000, 95000, 1, 900, 1, 0, 1) == 2016000u);
-    assert(sheng_thermal_prime_shed_cap_khz(0, 2016000, 768000, 95000, 1, 900, 0, 1, 1) == 768000u);
-    assert(sheng_thermal_prime_shed_cap_khz(2, 2956800, 768000, 95000, 1, 1000, 1, 1, 1) == 2956800u);
-    /* PR #171 SLEEPING beats cooperative d1 shed via min(). */
-    const uint32_t sleep_d1 = sheng_thermal_domain_cap_khz(1, 2803200, 768000, 80000, 80000, 4, 1, 1, 0);
-    const uint32_t shed_d1 = sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 80000, 1, 950, 1, 1, 1);
-    assert(sleep_d1 == 1401600u && sleep_d1 < shed_d1);
+    /* Verify d0 kHz headroom on 2016 MHz LUT: 76% -> 1532.16 MHz, 68% -> 1370.88 MHz, 61% -> 1229.76 MHz. */
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 85000, 0, 0, 1, 0) == 1532160u);
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 90000, 0, 0, 1, 0) == 1370880u);
+    assert(sheng_thermal_domain_cap_khz(0, 2016000, 768000, 65000, 95000, 0, 0, 1, 0) == 1229760u);
 }
 
 static void test_gpu_thermal_and_dcvs(void)

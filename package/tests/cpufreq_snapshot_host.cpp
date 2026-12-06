@@ -97,7 +97,6 @@ static int32_t gThermalMemMc = kThermalNone;
 static uint32_t gThermalPressureLevel = 0;
 static size_t gStaleJumpAtStep = ~size_t(0);
 static uint64_t gStaleJumpNs = 0;
-static int gD1ShedBootArg = -1;
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     if (!out || native_thermal_info[0] != 2) return false;
@@ -147,12 +146,6 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
         "cpufreq", "cpufreq-cap", "cpufreq-min", "cpufreq-boost-ms", "cpufreq-frame-ms", "cpufreq-frame-pct",
         "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c", "cpufreq-thermal-legacy", "cpufreq-e-shed"
     };
-    if (std::strcmp(name, "cpufreq-d1-shed") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
-        if (gD1ShedBootArg < 0) return 0;
-        const uint32_t v = static_cast<uint32_t>(gD1ShedBootArg);
-        std::memcpy(out, &v, sizeof v);
-        return 1;
-    }
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         if (std::strcmp(name, names[i]) == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
             const auto it = gBootArgs[i];
@@ -908,20 +901,20 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     gWindows[2][0x20 / 4] = 166;
 
-    // 2. E-cluster sheds FIRST when P hits 86 C (55% -> 1094.4 MHz) & 91 C (50% -> 768 MHz on simplified LUT),
-    // while d1/d2 stay at full speed and X3 still turbos < 95 C!
+    // 2. R5: E-cluster preserves 1228-1536 MHz headroom at P >= 85/90/95 C (76%/68%/61% -> 1324.8/1094.4 MHz on mock LUT)
+    // while d1 stays at full 2803.2 MHz below 98 C and X3 still turbos < 95 C!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 800}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400); // 55% cap -> 1094.4 MHz
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800); // 76% of 2016 = 1532.16 -> 1324.8 MHz on mock LUT
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200); // 100% below 98 C
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 86 C < 95 C -> turbo active
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 45% clamped at gEFloorKHz (768 MHz).
+    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 61% (1229.76 -> 1094.4 MHz on mock LUT).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     gWindows[2][0x20 / 4] = 154;
@@ -1029,39 +1022,37 @@ static int ackThermalPolicyTest() {
     return 0;
 }
 
-static int primeD1ShedTest() {
-    auto setup = [&](unsigned d1ShedArg) {
-        cleanup();
-        initWindows();
-        const unsigned d0L[] = {16, 40, 57, 69, 86, 105};    // 307.2, 768, 1094.4, 1324.8, 1651.2, 2016.0 MHz
-        const unsigned d1L[] = {26, 73, 94, 107, 121, 146};  // 499.2, 1401.6, 1804.8, 2054.4, 2323.2, 2803.2 MHz
-        const unsigned d2L[] = {31, 77, 100, 114, 131, 154}; // 595.2, 1478.4, 1920.0, 2188.8, 2515.2, 2956.8 MHz
-        for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
-        gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
-        gWindows[0][0x20 / 4] = 105;
+static int eHeadroomPolicyTest() {
+    cleanup();
+    initWindows();
+    // Realistic SM8550 A510 LUT steps including 768, 1228.8, 1363.2, 1536.0, 2016.0 MHz.
+    const unsigned d0L[] = {16, 40, 64, 71, 80, 105};    // 307.2, 768, 1228.8, 1363.2, 1536.0, 2016.0 MHz
+    const unsigned d1L[] = {26, 73, 94, 107, 121, 146};  // 499.2, 1401.6, 1804.8, 2054.4, 2323.2, 2803.2 MHz
+    const unsigned d2L[] = {31, 77, 100, 114, 131, 154}; // 595.2, 1478.4, 1920.0, 2188.8, 2515.2, 2956.8 MHz
+    for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+    gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+    gWindows[0][0x20 / 4] = 105;
 
-        for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
-        gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
-        gWindows[1][0x20 / 4] = 146;
+    for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+    gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
+    gWindows[1][0x20 / 4] = 146;
 
-        for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
-        gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);         // 3187.2 MHz turbo
-        gWindows[2][0x100 / 4 + 7] = lutRow(166);
-        gWindows[2][0x20 / 4] = 154;
+    for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+    gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);
+    gWindows[2][0x100 / 4 + 7] = lutRow(166);
+    gWindows[2][0x20 / 4] = 154;
 
-        configure(4, 0, 0, 1, 0, 0, 0, 0);
-        gD1ShedBootArg = static_cast<int>(d1ShedArg);
-        std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
-        std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
-        std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
-        native_thermal_info[0] = 2;
-        native_thermal_info[1] = 1;
-        for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 75000;
-        gThermalPressureLevel = 0;
-        gThermalMemMc = kThermalNone;
-        gAdrenoSubmitExtra = 0;
-        sheng_cpufreq_probe();
-    };
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 75000;
+    gThermalPressureLevel = 0;
+    gThermalMemMc = kThermalNone;
+    gAdrenoSubmitExtra = 0;
+    sheng_cpufreq_probe();
 
     auto runN = [&](std::array<uint32_t, 8> busy, unsigned n = 1) {
         gBusySchedule.assign(n, busy);
@@ -1071,51 +1062,35 @@ static int primeD1ShedTest() {
         return snapshot();
     };
 
-    // 1. Default cpufreq-d1-shed=1: framing + Prime loaded + warm (86 C) -> Step 1 caps d1 to 2323.2 MHz.
-    //    Crucially, d2 voting 3187.2 MHz while HW state is 2956.8 MHz (100% of nonTurboMax) must NOT trip d2 LMh!
-    setup(1);
+    // 1. At p_hot=86 C -> d0 caps at 76% (1532.16 -> 1363.2 MHz on 1363.2/1536 LUT), d1 stays full 2803.2 MHz!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
-    gWindows[1][0x20 / 4] = 141; // 2707.2 MHz (96.6% of 2803.2 -> healthy, not d1 LMh)
-    gWindows[2][0x20 / 4] = 154; // 2956.8 MHz (100% of nonTurboMax -> healthy, not d2 LMh)
     gIncrementSubmitOnSleep = true;
-    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 15);
+    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
     gIncrementSubmitOnSleep = false;
-    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400); // E-shed 55% at 86 C, NOT d2-LMh floor
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1363200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 2. d2 HW LMh (state=2592 MHz < 97% of 2956.8 MHz) -> Step 2 IMMEDIATELY drops d1 to 2054.4 MHz and d0 to 768 MHz,
-    //    while d2 stays pinned at 2956.8 MHz (boost skipped by LMh guard, never software-capped below nonTurboMax).
-    gWindows[2][0x20 / 4] = 135; // 2592.0 MHz (< 97% of 2956.8)
-    gIncrementSubmitOnSleep = true;
-    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 3);
-    gIncrementSubmitOnSleep = false;
-    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2054400);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
-    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
-
-    // 3. Default boostResumeC=92 C: 95 C latches boost off, cooling to 91 C resumes turbo cleanly.
-    gWindows[2][0x20 / 4] = 154;
+    // 2. At p_hot=95 C -> d0 caps at 61% (1229.76 -> 1228.8 MHz), d1 STILL stays full 2803.2 MHz (below 98 C),
+    //    d2 drops boost cleanly to 2956.8 MHz.
     native_thermal_now[2] = 95000;
-    text = runN({100, 100, 100, 950, 950, 950, 950, 950}, 1);
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+
+    // 3. Default boostResumeC=92 C: cooling to 91 C resumes X3 turbo cleanly.
     native_thermal_now[2] = 91000;
     text = runN({100, 100, 100, 950, 950, 950, 950, 950}, 1);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
 
-    // 4. Rollback boot-arg cpufreq-d1-shed=0 disables cooperative d1 shedding completely.
-    setup(0);
-    native_thermal_now[1] = 86000;
-    native_thermal_now[2] = 86000;
-    gWindows[2][0x20 / 4] = 135; // even under d2 LMh
-    gIncrementSubmitOnSleep = true;
-    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 15);
-    gIncrementSubmitOnSleep = false;
-    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
-    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    // 4. PR #171 TRAPPING (3) still clamps d0 immediately to gEFloorKHz (768 MHz).
+    gThermalPressureLevel = 3;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
 
-    gD1ShedBootArg = -1;
     cleanup();
     return 0;
 }
@@ -1136,7 +1111,7 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
     else if (scenario == "ack-thermal-policy") result = ackThermalPolicyTest();
-    else if (scenario == "prime-d1-shed") result = primeD1ShedTest();
+    else if (scenario == "e-headroom-policy") result = eHeadroomPolicyTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;
