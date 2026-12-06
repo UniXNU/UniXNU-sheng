@@ -1103,10 +1103,16 @@ static int eHeadroomPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
 
-    // 3. Default boostResumeC=92 C: cooling to 91 C during active framing with <= 1 hot Gold core
-    //    resumes X3 turbo cleanly (whereas >= 2 hot Gold cores stays at 2956.8 MHz to prevent phantom VDD_APC1 rail lift).
-    native_thermal_now[2] = 91000;
+    // 3a. Thermal hysteresis MUST have latched at 95 C even while 4 Gold cores were active:
+    //     at 93 C (> 92 C resume threshold) with 1 Gold core, turbo MUST remain latched off!
+    native_thermal_now[2] = 93000;
     gIncrementSubmitOnSleep = true;
+    text = runN({100, 100, 100, 950, 100, 100, 100, 950}, 3);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+
+    // 3b. Default boostResumeC=92 C: cooling to 91 C during active framing with <= 1 hot Gold core
+    //     resumes X3 turbo cleanly (whereas >= 2 hot Gold cores stays at 2956.8 MHz to prevent phantom VDD_APC1 rail lift).
+    native_thermal_now[2] = 91000;
     text = runN({100, 100, 100, 950, 950, 950, 950, 950}, 3);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     text = runN({100, 100, 100, 950, 100, 100, 100, 950}, 3);

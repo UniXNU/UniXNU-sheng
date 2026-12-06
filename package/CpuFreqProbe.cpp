@@ -870,9 +870,10 @@ void governorThread(void *, wait_result_t) {
             // (2592 -> 2707 MHz) and trips HW LMh clipping d2 down to 2227-2477 MHz. Reserve 3187.2 MHz
             // for true <= 1 Gold core bursts (rollback via cpufreq-d1-lmh-cap=0).
             const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && framing && d1HotCores >= 2u);
-            const bool boostAllowed = gBoostEnabled && l.hasBoost && !d2MultiGoldRailBlock &&
+            const bool boostAllowed = gBoostEnabled && l.hasBoost &&
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
-                              &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave);
+                              &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave) &&
+                !d2MultiGoldRailBlock;
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
