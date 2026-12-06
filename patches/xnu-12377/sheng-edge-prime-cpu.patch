@@ -311,7 +311,7 @@ index 815dfc5..c9edafd 100644
 +	}
 +	const uint64_t rec_mask = os_atomic_load(&p_pset->recommended_bitmask, relaxed);
 +	const int rec_cpus = bit_count(rec_mask);
-+	if (rec_cpus <= 0 || rec_cpus > 3) {
++	if (rec_cpus <= 0 || rec_cpus > 3 || (rec_mask & ((1ULL << 5) | (1ULL << 6))) != 0) {
 +		return false;
 +	}
 +	if (sheng_sched_thread_prime_role_ext(thread) != 0u) {

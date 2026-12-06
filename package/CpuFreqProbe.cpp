@@ -821,9 +821,10 @@ void governorThread(void *, wait_result_t) {
         const uint32_t d1EffD2Busy = (framing && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
         unsigned d1HotCores = 0;
         for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
+        const bool armInitDone = (&armcpu_cpu_init_completed != nullptr &&
+            __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
         const bool schedReady = ready[0] && ready[1] && ready[2] && kCpus == 8 &&
-            &sched_perfcontrol_update_recommended_cores &&
-            (!&armcpu_cpu_init_completed || __atomic_load_n(&armcpu_cpu_init_completed, __ATOMIC_ACQUIRE) != 0);
+            &sched_perfcontrol_update_recommended_cores && armInitDone;
         const uint32_t wantRecMask = sheng_gold_shed_update(
             &goldShedSt, (gGoldShedEnabled && !gThermalLegacy) ? 1 : 0, schedReady ? 1 : 0,
             framing ? 1 : 0, (uint32_t)busy[2], d2Clipped ? 1 : 0, d1HotCores,
@@ -951,7 +952,7 @@ void governorThread(void *, wait_result_t) {
         snapshotL3();
         snapshotMemBcm();
         IOLockUnlock(gLock);
-        if (wantRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores) {
+        if (wantRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {
             sched_perfcontrol_update_recommended_cores(wantRecMask);
             curRecMask = wantRecMask;
             __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);
