@@ -1102,6 +1102,37 @@ static int eHeadroomPolicyTest() {
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
 
+    // 5. LUT lacking exact 2188.8 MHz step (2054.4 -> 2323.2 -> 2803.2 MHz): d1 LMh cap must stop
+    //    at 2323.2 MHz and never round down below the 2188.8 MHz floor to 2054.4 MHz.
+    cleanup();
+    initWindows();
+    for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+    gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+    gWindows[0][0x20 / 4] = 105;
+    const unsigned d1GapL[] = {26, 73, 107, 121, 128, 146}; // 499.2, 1401.6, 2054.4, 2323.2, 2457.6, 2803.2 MHz
+    for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1GapL[i]);
+    gWindows[1][0x100 / 4 + 6] = lutRow(d1GapL[5]);
+    gWindows[1][0x20 / 4] = 146;
+    for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+    gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);
+    gWindows[2][0x100 / 4 + 7] = lutRow(166);
+    gWindows[2][0x20 / 4] = 131; // d2 HW-clipped at 2515.2 MHz -> d1Cap = 2188800
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 75000;
+    gThermalPressureLevel = 0;
+    gThermalMemMc = kThermalNone;
+    gAdrenoSubmitExtra = 0;
+    sheng_cpufreq_probe();
+    gIncrementSubmitOnSleep = true;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 2);
+    gIncrementSubmitOnSleep = false;
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
+
     cleanup();
     return 0;
 }

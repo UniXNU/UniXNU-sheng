@@ -897,9 +897,10 @@ void governorThread(void *, wait_result_t) {
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
                     (uint32_t)busy[2], d2Clipped ? 1 : 0, d1HotCores, pHotMc);
                 if (d1Cap < l.khz[nonTurboMax]) {
+                    const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > d1Cap) --want;
-                    thermalUrgent = true;
+                    while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= 2188800u) --want;
+                    if (want < prevWant) thermalUrgent = true;
                 }
             }
             if (want > cur[d]) {
