@@ -106,10 +106,27 @@ static void test_gpu_thermal_and_dcvs(void)
     assert(d_sleep.want == 1u);
 }
 
+static void test_snapshot_freshness(void)
+{
+    /* Exact / age <= max_age: fresh. */
+    assert(sheng_thermal_snapshot_fresh(1, 5000000000ull, 5000000000ull, 2000000000ull) == 1);
+    assert(sheng_thermal_snapshot_fresh(1, 5000000000ull, 7000000000ull, 2000000000ull) == 1);
+    /* Stale (> max_age): rejected. */
+    assert(sheng_thermal_snapshot_fresh(1, 5000000000ull, 7000000001ull, 2000000000ull) == 0);
+    /* Small forward timestamp skew (sampler published concurrently after reader read clock): fresh <= 100 ms, rejected > 100 ms. */
+    assert(sheng_thermal_snapshot_fresh(1, 5050000000ull, 5000000000ull, 2000000000ull) == 1);
+    assert(sheng_thermal_snapshot_fresh(1, 5100000000ull, 5000000000ull, 2000000000ull) == 1);
+    assert(sheng_thermal_snapshot_fresh(1, 5100000001ull, 5000000000ull, 2000000000ull) == 0);
+    /* Missing sample_count or sample_ns: rejected. */
+    assert(sheng_thermal_snapshot_fresh(0, 5000000000ull, 5000000000ull, 2000000000ull) == 0);
+    assert(sheng_thermal_snapshot_fresh(1, 0ull, 5000000000ull, 2000000000ull) == 0);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
     test_gpu_thermal_and_dcvs();
+    test_snapshot_freshness();
     printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

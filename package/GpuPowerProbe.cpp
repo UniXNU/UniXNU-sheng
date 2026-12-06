@@ -1924,6 +1924,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool displayTop = bootArg("gpu-dcvs-display-top", 0) != 0;
     const bool thermalCapEn = bootArg("gpu-dcvs-thermal", 1) != 0;
     sheng_gpu_thermal_state gpuThermal = {};
+    unsigned lastThermalCap = kGpuTop;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);
     uint32_t sel = 0;
     io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f841), &sel);
@@ -2001,17 +2002,18 @@ void gpuDcvsThread(void *, wait_result_t) {
             if (t >= touchEnd) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
             touchEnd = t + boostAbs;
         }
-        unsigned thermalCap = kGpuTop;
         if (&sheng_thermal_boost_snapshot) {
             ShengThermalBoostSnapshot tsnap = {};
-            uint64_t nowNs = 0;
-            absolutetime_to_nanoseconds(t, &nowNs);
-            if (sheng_thermal_boost_snapshot(&tsnap) && tsnap.sample_count && tsnap.sample_ns &&
-                nowNs >= tsnap.sample_ns && (nowNs - tsnap.sample_ns) <= 2000000000ull) {
-                thermalCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, tsnap.pressure_level,
-                                                         kGpuTop, thermalCapEn ? 1 : 0);
+            if (sheng_thermal_boost_snapshot(&tsnap)) {
+                uint64_t thermNowNs = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time(), &thermNowNs);
+                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull)) {
+                    lastThermalCap = sheng_gpu_thermal_cap_level(&gpuThermal, tsnap.gpu_mc, tsnap.pressure_level,
+                                                                 kGpuTop, thermalCapEn ? 1 : 0);
+                }
             }
         }
+        const unsigned thermalCap = lastThermalCap;
         if (active && idle) {
             idle = false; wakeEnd = t + wakeAbs; native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
         }

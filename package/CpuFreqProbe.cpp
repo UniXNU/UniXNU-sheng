@@ -585,7 +585,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
     // Reject stale thermal snapshots when sampling stops or falls behind.
     const uint64_t periodNs = (uint64_t)snap.period_ms * 1000000ull;
     const uint64_t maxAgeNs = periodNs * 3ull > 1000000000ull ? periodNs * 3ull : 1000000000ull;
-    if (!snap.sample_count || !snap.sample_ns || nowNs < snap.sample_ns || (nowNs - snap.sample_ns) > maxAgeNs) {
+    if (!sheng_thermal_snapshot_fresh(snap.sample_count, snap.sample_ns, nowNs, maxAgeNs)) {
         gBoostThermalLatched[d] = true;
         return false;
     }
@@ -611,7 +611,7 @@ bool boostAdmitted(unsigned d, uint64_t nowNs, uint32_t stateKHz, uint32_t voted
             return false;
         }
     } else {
-        if (snap.mem_mc != kThermalNone && snap.mem_mc >= 90000) return false;
+        if (gMemThermalActive || (snap.mem_mc != kThermalNone && snap.mem_mc >= 90000)) return false;
         // Clear pending HW LMh IRQ and skip boost this window without sticky thermal latch; ignore unmapped GIC (2).
         if (snap.lmh_pending[d] == 1u) {
             if (gDomain[d].va) wr32(gDomain[d].va, kRegIntrClr, kIntrClrLmh);
@@ -721,6 +721,8 @@ void governorThread(void *, wait_result_t) {
     uint32_t memTier = 0;
     uint64_t memDownNs = 0;
     bool fastPoll = false;
+    ShengThermalBoostSnapshot lastValidTsnap = {};
+    bool haveLastValidTsnap = false;
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
@@ -769,15 +771,23 @@ void governorThread(void *, wait_result_t) {
         snapshotBegin(t, ns, cpuBusy, rec.flags);
         ShengThermalBoostSnapshot tsnap = {};
         const bool tsnapHave = (&sheng_thermal_boost_snapshot) && sheng_thermal_boost_snapshot(&tsnap);
-        const bool tsnapFresh = tsnapHave && tsnap.sample_count && tsnap.sample_ns &&
-            gSnapshot.sampleNs >= tsnap.sample_ns && (gSnapshot.sampleNs - tsnap.sample_ns) <= 2000000000ull;
-        int32_t pHotMc = kThermalNone;
+        uint64_t thermNowNs = gSnapshot.sampleNs;
+        if (tsnapHave) {
+            uint64_t afterNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &afterNs);
+            if (afterNs > thermNowNs) thermNowNs = afterNs;
+        }
+        const bool tsnapFresh = tsnapHave && sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, thermNowNs, 2000000000ull);
         if (tsnapFresh) {
-            if (tsnap.cpu_mc[1] != kThermalNone) pHotMc = tsnap.cpu_mc[1];
-            if (tsnap.cpu_mc[2] != kThermalNone && (pHotMc == kThermalNone || tsnap.cpu_mc[2] > pHotMc)) pHotMc = tsnap.cpu_mc[2];
+            lastValidTsnap = tsnap;
+            haveLastValidTsnap = true;
             sheng_thermal_mem_update(&gMemThermalActive, tsnap.mem_mc);
-        } else {
-            sheng_thermal_mem_update(&gMemThermalActive, kThermalNone);
+        }
+        const ShengThermalBoostSnapshot *capSnap = tsnapFresh ? &tsnap : (haveLastValidTsnap ? &lastValidTsnap : nullptr);
+        int32_t pHotMc = kThermalNone;
+        if (capSnap) {
+            if (capSnap->cpu_mc[1] != kThermalNone) pHotMc = capSnap->cpu_mc[1];
+            if (capSnap->cpu_mc[2] != kThermalNone && (pHotMc == kThermalNone || capSnap->cpu_mc[2] > pHotMc)) pHotMc = capSnap->cpu_mc[2];
         }
         bool pLmhActive = false;
         for (unsigned pd = 1; pd < 3; ++pd) {
@@ -836,16 +846,16 @@ void governorThread(void *, wait_result_t) {
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
             const bool boostAllowed = gBoostEnabled && l.hasBoost &&
-                boostAdmitted(d, gSnapshot.sampleNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
+                boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave);
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
             if (boostAllowed && busy[d] >= boostBusyMin)
                 want = l.count;
             // Monotonic active thermal ceiling applied AFTER boostAllowed (verified via fresh snapshot).
             bool thermalUrgent = false;
-            if (tsnapFresh) {
+            if (capSnap) {
                 if (gThermalLegacy) {
-                    const uint32_t pct = thermalCapPercent(tsnap.cpu_mc[d], tsnap.over_any != 0);
+                    const uint32_t pct = thermalCapPercent(capSnap->cpu_mc[d], capSnap->over_any != 0);
                     if (pct < 100u) {
                         const uint64_t capKHz = (uint64_t)l.khz[nonTurboMax] * pct / 100ull;
                         if (want > nonTurboMax) want = nonTurboMax;
@@ -853,15 +863,15 @@ void governorThread(void *, wait_result_t) {
                     }
                 } else {
                     const uint32_t capKHz = sheng_thermal_domain_cap_khz(
-                        d, l.khz[nonTurboMax], gEFloorKHz, tsnap.cpu_mc[d], pHotMc,
-                        tsnap.pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
+                        d, l.khz[nonTurboMax], gEFloorKHz, capSnap->cpu_mc[d], pHotMc,
+                        capSnap->pressure_level, pLmhActive ? 1 : 0, gEShedEnabled ? 1 : 0, gMemThermalActive);
                     if (capKHz < l.khz[nonTurboMax]) {
                         if (want > nonTurboMax) want = nonTurboMax;
                         while (want > 0 && l.khz[want] > capKHz) --want;
                         if (d == 0 && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {
                             while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
                         }
-                        if (tsnap.pressure_level >= 3u) thermalUrgent = true;
+                        if (capSnap->pressure_level >= 3u) thermalUrgent = true;
                     }
                 }
             }

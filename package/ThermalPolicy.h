@@ -14,6 +14,19 @@
 #endif
 #endif
 
+/* Check thermal snapshot freshness, tolerating <= 100 ms forward clock skew if samplerThread published
+ * concurrently after a reader sampled its own timestamp. */
+static inline int sheng_thermal_snapshot_fresh(
+    uint32_t sample_count,
+    uint64_t sample_ns,
+    uint64_t now_ns,
+    uint64_t max_age_ns)
+{
+    if (!sample_count || !sample_ns) return 0;
+    if (now_ns >= sample_ns) return (now_ns - sample_ns) <= max_age_ns;
+    return (sample_ns - now_ns) <= 100000000ull;
+}
+
 /* Update DDR/mem-thermal hysteresis state (ACK kalama-thermal.dtsi ddr0-config: trip 90 C, clear < 85 C). */
 static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
 {

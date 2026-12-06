@@ -95,6 +95,8 @@ static bool gThermalFreezeSampleNs = false;
 static int32_t gThermalGpuMc = kThermalNone;
 static int32_t gThermalMemMc = kThermalNone;
 static uint32_t gThermalPressureLevel = 0;
+static size_t gStaleJumpAtStep = ~size_t(0);
+static uint64_t gStaleJumpNs = 0;
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     if (!out || native_thermal_info[0] != 2) return false;
@@ -189,7 +191,14 @@ extern "C" void IOSleep(unsigned ms) {
         if (step >= gBusySchedule.size()) throw StopSampler{};
         busy = gBusySchedule[step];
     }
-    const uint64_t dtNs = static_cast<uint64_t>(ms) * 1000000;
+    uint64_t dtNs = static_cast<uint64_t>(ms) * 1000000;
+    if (step == gStaleJumpAtStep) {
+        uint64_t beforeNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &beforeNs);
+        gThermalSampleNsOverride = beforeNs;
+        gThermalFreezeSampleNs = true;
+        dtNs += gStaleJumpNs;
+    }
     gAbsTime.fetch_add(rawForNs(dtNs), std::memory_order_relaxed);
     if (gIncrementSubmitOnSleep) ++gAdrenoSubmitExtra;
     for (unsigned c = 0; c < 8; ++c)
@@ -931,6 +940,7 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") <= 2515200);
     gThermalMemMc = 87000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0); // gMemThermalActive hysteresis still blocks boost at 87 C
     CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2380800);
     gThermalMemMc = 84000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
@@ -946,6 +956,54 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1401600);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1478400);
+
+    // 6b. Forward-skewed snapshot (+5 ms ahead of reader timestamp) still enforces SLEEPING clamp cleanly,
+    // and a fresh -> stale (>2 s) transition inside a single governorThread() run retains the last valid clamp
+    // (both SLEEPING pressure_level=4 and DDR gMemThermalActive) instead of failing open to 100%.
+    {
+        uint64_t baseNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &baseNs);
+        gThermalSampleNsOverride = baseNs + 21000000ull; // +5 ms ahead of 16 ms step
+        gThermalFreezeSampleNs = true;
+        text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+        CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+        CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1401600);
+        CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1478400);
+        CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+        gThermalFreezeSampleNs = false;
+
+        // Multi-step single-governor run: step 0 fresh SLEEPING (4), step 1 jumps +3 s with frozen timestamp (stale).
+        // Even with 95% busy on all cores, retained lastValidTsnap MUST hold SLEEPING 50% clamp & block boost.
+        gStaleJumpAtStep = 1;
+        gStaleJumpNs = 3000000000ull;
+        text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 2);
+        gStaleJumpAtStep = ~size_t(0);
+        gStaleJumpNs = 0;
+        gThermalFreezeSampleNs = false;
+        CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+        CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1401600);
+        CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1478400);
+        CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+
+        // Multi-step single-governor run: step 0 fresh DDR mem_mc=91 C (trips gMemThermalActive), step 1 jumps +3 s (stale).
+        // Retained gMemThermalActive MUST keep 85% cap & block boost (never clears to 0 on stale snapshot).
+        gThermalPressureLevel = 0;
+        gThermalMemMc = 91000;
+        gStaleJumpAtStep = 1;
+        gStaleJumpNs = 3000000000ull;
+        text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 2);
+        gStaleJumpAtStep = ~size_t(0);
+        gStaleJumpNs = 0;
+        gThermalFreezeSampleNs = false;
+        CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2380800);
+        CHECK(field(lineFor(text, "d2 "), "vote_khz") <= 2515200);
+        CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+        // Fresh cool DDR (< 85 C) clears gMemThermalActive cleanly.
+        gThermalMemMc = 80000;
+        text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+        CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+        gThermalMemMc = kThermalNone;
+    }
 
     // 7. Framing via native_adreno_submit_count() (Method 21 path) raises d1/d2 but exempts d0.
     gThermalPressureLevel = 0;
