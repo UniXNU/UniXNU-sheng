@@ -48,7 +48,7 @@ index 30cf966..9618850 100644
  		/* Only update the pset load average when the pset lock is held */
  		SCHED(update_pset_load_average)(processor->processor_set, 0);
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 815dfc5..016ea0d 100644
+index 815dfc5..a1dd133 100644
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
 @@ -2012,6 +2012,15 @@ sched_clutch_bucket_group_cpu_usage_update(
@@ -109,7 +109,7 @@ index 815dfc5..016ea0d 100644
  	}
  
  	return thread;
-@@ -3576,8 +3604,43 @@ sched_clutch_processor_highest_thread(
+@@ -3576,8 +3604,60 @@ sched_clutch_processor_highest_thread(
  
  	bool prev_thread_is_not_processor_bound = has_prev_thread && (prev_thread->bound_processor == NULL);
  	bool prev_thread_is_processor_bound = has_prev_thread && (prev_thread->bound_processor != NULL);
@@ -120,12 +120,29 @@ index 815dfc5..016ea0d 100644
 +	    processor->cpu_id == sheng_edge_prime_cpu &&
 +	    processor->processor_set->pset_type == PSET_AMP_P) {
 +		processor_set_t pset = processor->processor_set;
-+		const uint64_t rec_gold = pset->recommended_bitmask & ~(1ULL << sheng_edge_prime_cpu);
-+		const bool gold_will_run_clutch = (clutch_pri < BASEPRI_RTQUEUES) &&
-+		    (((pset->cpu_state_map[PROCESSOR_IDLE] |
-+		       pset->cpu_state_map[PROCESSOR_DISPATCHING] |
-+		       pset->pending_AST_URGENT_cpu_mask |
-+		       os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed)) & rec_gold) != 0);
++		bool gold_will_run_clutch = false;
++		if (clutch_pri < BASEPRI_RTQUEUES && rt_runq_count(pset) == 0) {
++			const uint64_t rec_gold = pset->recommended_bitmask & ~(1ULL << sheng_edge_prime_cpu);
++			const uint64_t disp_gold = pset->cpu_state_map[PROCESSOR_DISPATCHING] & rec_gold;
++			const uint64_t ast_gold = pset->cpu_state_map[PROCESSOR_RUNNING] & rec_gold &
++			    (pset->pending_AST_URGENT_cpu_mask | os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed));
++			for (int gcpu = lsb_first(disp_gold); gcpu >= 0; gcpu = lsb_next(disp_gold, gcpu)) {
++				processor_t gproc = processor_array[gcpu];
++				if (gproc != PROCESSOR_NULL && sched_clutch_bound_runq(gproc)->count == 0 &&
++				    gproc->current_pri <= clutch_pri) {
++					gold_will_run_clutch = true;
++					break;
++				}
++			}
++			for (int gcpu = lsb_first(ast_gold); !gold_will_run_clutch && gcpu >= 0; gcpu = lsb_next(ast_gold, gcpu)) {
++				processor_t gproc = processor_array[gcpu];
++				if (gproc != PROCESSOR_NULL && sched_clutch_bound_runq(gproc)->count == 0 &&
++				    gproc->current_pri < clutch_pri) {
++					gold_will_run_clutch = true;
++					break;
++				}
++			}
++		}
 +		const int protect_pri = gold_will_run_clutch ? (BASEPRI_RTQUEUES - 1) : BASEPRI_FOREGROUND;
 +		if (bound_runq->count > 0) {
 +			thread_t bound_top = run_queue_peek(bound_runq);
@@ -154,7 +171,7 @@ index 815dfc5..016ea0d 100644
  		if (root_clutch->scr_thr_count == 0) {
  			goto found_thread;
  		}
-@@ -3587,8 +3650,14 @@ sched_clutch_processor_highest_thread(
+@@ -3587,8 +3667,14 @@ sched_clutch_processor_highest_thread(
  		    (prev_thread_is_processor_bound && sched_clutch_pri_greater_than_tiebreak(prev_thread->sched_pri, bound_runq->highq, processor->first_timeslice))) {
  			goto found_thread;
  		}
@@ -171,7 +188,7 @@ index 815dfc5..016ea0d 100644
  		assert(mode == SCHED_CLUTCH_TRAVERSE_REMOVE_HIERARCHY_ONLY || next_thread != prev_thread);
  	}
  found_thread:
-@@ -3616,6 +3685,21 @@ sched_clutch_processor_enqueue(
+@@ -3616,6 +3702,21 @@ sched_clutch_processor_enqueue(
  	boolean_t       result;
  
  	thread_set_runq_locked(thread, processor);
@@ -193,7 +210,7 @@ index 815dfc5..016ea0d 100644
  	if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
  		sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  		result = sched_clutch_thread_insert(pset_clutch_root, thread, options);
-@@ -3692,12 +3776,43 @@ sched_clutch_processor_bound_count(processor_t processor)
+@@ -3692,12 +3793,43 @@ sched_clutch_processor_bound_count(processor_t processor)
  
  #if !SCHED_TEST_HARNESS
  
@@ -237,7 +254,7 @@ index 815dfc5..016ea0d 100644
  	/* We only need to migrate threads if this is the last active processor in the pset */
  	if (pset->online_processor_count == 0) {
  		while (sched_clutch_root_count(pset_clutch_root) > 0) {
-@@ -3726,6 +3841,13 @@ sched_clutch_processor_queue_remove(
+@@ -3726,6 +3858,13 @@ sched_clutch_processor_queue_remove(
  		 * Thread is on a run queue and we have a lock on
  		 * that run queue.
  		 */
@@ -251,7 +268,7 @@ index 815dfc5..016ea0d 100644
  		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
  			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  			sched_clutch_thread_remove_internal(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
-@@ -4522,6 +4644,9 @@ sched_edge_processor_queue_shutdown(processor_t processor, struct pulled_thread_
+@@ -4522,6 +4661,9 @@ sched_edge_processor_queue_shutdown(processor_t processor, struct pulled_thread_
  	processor_set_t pset = processor->processor_set;
  	sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  
@@ -261,7 +278,7 @@ index 815dfc5..016ea0d 100644
  	/* We only need to migrate threads if this is the last active or last recommended processor in the pset */
  	if (pset->online_processor_count == 0 || !pset_is_recommended(pset)) {
  		atomic_bitmap_clear(sched_edge_available_pset_bitmask, pset->pset_id, memory_order_relaxed);
-@@ -4846,6 +4971,19 @@ sched_edge_pset_peek_steal_possible(
+@@ -4846,6 +4988,19 @@ sched_edge_pset_peek_steal_possible(
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		int highest_populated_bucket = lsb_first(populated_queues);
  		if (highest_populated_bucket != -1) {
@@ -281,7 +298,7 @@ index 815dfc5..016ea0d 100644
  			sched_clutch_edge silo_edge =
  			    sched_edge_config_get(silo_id, idle_pset->pset_id, highest_populated_bucket);
  			if (silo_edge.sce_steal_allowed || (silo_id == idle_pset->pset_id)) {
-@@ -4917,6 +5055,19 @@ sched_edge_pset_steal_thread(
+@@ -4917,6 +5072,19 @@ sched_edge_pset_steal_thread(
  		    sched_edge_steal_silo_from_pset_id(silo_id, &steal_from_pset->pset_clutch_root);
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
@@ -301,7 +318,7 @@ index 815dfc5..016ea0d 100644
  			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
  			if ((silo_edge.sce_steal_allowed == false) && (silo_id != idle_pset->pset_id)) {
  				/*
-@@ -5701,6 +5852,37 @@ sched_edge_run_count_incr(thread_t thread)
+@@ -5701,6 +5869,37 @@ sched_edge_run_count_incr(thread_t thread)
   * better place where it would prefer to run.
   * Called on current_processor(), for the current thread, with the pset lock held.
   */
@@ -339,7 +356,7 @@ index 815dfc5..016ea0d 100644
  static bool
  sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
  {
-@@ -5712,6 +5894,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5712,6 +5911,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  		return false;
  	}
  
@@ -377,7 +394,7 @@ index 815dfc5..016ea0d 100644
  	/*
  	 * On quantum expiry, check the migration bitmask if this thread should be migrated off this core.
  	 * A migration is only recommended if there's also an idle core available that needn't be avoided.
-@@ -5740,7 +5953,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5740,7 +5970,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread) == false &&
  	    preferred_pset->pset_id != processor->processor_set->pset_id &&
  	    edge.sce_migration_allowed == false &&
@@ -391,7 +408,7 @@ index 815dfc5..016ea0d 100644
  		/*
  		 * Thread isn't allowed to be here, according to the edge migration graph.
  		 * Perhaps the thread's priority or boundness or its thread group's preferred
-@@ -5889,9 +6107,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
+@@ -5889,9 +6124,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
   * Called with idle_pset's lock held but drops it before returning.
   */
  static bool
@@ -452,7 +469,7 @@ index 815dfc5..016ea0d 100644
  	pset_unlock(idle_pset);
  
  	/*
-@@ -6259,6 +6527,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6259,6 +6544,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  	/* Look at edge weights to decide the most ideal migration candidate for this thread */
  	selected_pset = sched_edge_migrate_edges_evaluate(preferred_pset, preferred_pset_load, thread);
  
@@ -488,7 +505,7 @@ index 815dfc5..016ea0d 100644
  	if (selected_pset == NULL) {
  		/* The selected_pset has not finished initializing at boot */
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index b2aae03..4419034 100644
+index b2aae03..38c42f2 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
 @@ -166,6 +166,331 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
@@ -957,7 +974,7 @@ index b2aae03..4419034 100644
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
-@@ -5267,13 +5659,36 @@ choose_processor(
+@@ -5267,13 +5659,55 @@ choose_processor(
  			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
  		}
  
@@ -971,7 +988,26 @@ index b2aae03..4419034 100644
 +			}
 +		}
 +		if (prime_reserved && (active_map & ~prime_bit) != 0) {
-+			active_map &= ~prime_bit;
++			bool drop_prime = true;
++			if ((active_map & prime_bit) != 0) {
++				processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
++				if (prime_proc != PROCESSOR_NULL && prime_proc->current_pri < BASEPRI_RTQUEUES &&
++				    prime_proc->current_pri < thread->sched_pri) {
++					drop_prime = false;
++					uint64_t gold_active = active_map & ~prime_bit;
++					for (int gcpu = lsb_first(gold_active); gcpu >= 0; gcpu = lsb_next(gold_active, gcpu)) {
++						processor_t gproc = processor_array[gcpu];
++						if (gproc != PROCESSOR_NULL && gproc->current_pri < BASEPRI_RTQUEUES &&
++						    gproc->current_pri < thread->sched_pri) {
++							drop_prime = true;
++							break;
++						}
++					}
++				}
++			}
++			if (drop_prime) {
++				active_map &= ~prime_bit;
++			}
 +		}
 +#endif
 +
