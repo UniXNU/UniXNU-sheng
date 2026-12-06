@@ -194,7 +194,7 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index b2aae03..47b4472 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -166,6 +166,292 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+@@ -166,6 +166,290 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
@@ -425,7 +425,7 @@ index b2aae03..47b4472 100644
 +	uint32_t thread_prime_role,
 +	sched_options_t *options)
 +{
-+	if (pset->pset_type != PSET_AMP_P || sheng_edge_prime_cpu < 0 || sheng_edge_prime_cpu >= 64 ||
++	if (options == NULL || pset->pset_type != PSET_AMP_P || sheng_edge_prime_cpu < 0 || sheng_edge_prime_cpu >= 64 ||
 +	    thread->sched_pri >= BASEPRI_RTQUEUES || thread_prime_role < 2u) {
 +		return PROCESSOR_NULL;
 +	}
@@ -447,9 +447,7 @@ index b2aae03..47b4472 100644
 +	const bool strictly_higher = (prime_proc->current_pri < thread->sched_pri);
 +	const bool role_takeover = (prime_proc->current_pri == thread->sched_pri && running_role < thread_prime_role);
 +	if (strictly_higher || role_takeover) {
-+		if (role_takeover && options != NULL) {
-+			*options |= SCHED_STIR_POT;
-+		}
++		*options |= SCHED_STIR_POT;
 +		pset->last_chosen = sheng_edge_prime_cpu;
 +		return prime_proc;
 +	}
@@ -487,7 +485,7 @@ index b2aae03..47b4472 100644
  
  #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
  int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
-@@ -5102,7 +5388,7 @@ choose_processor(
+@@ -5102,7 +5386,7 @@ choose_processor(
  	processor_set_t         starting_pset,
  	processor_t             processor,
  	thread_t                thread,
@@ -496,7 +494,7 @@ index b2aae03..47b4472 100644
  {
  	processor_set_t pset = starting_pset;
  	processor_set_t nset;
-@@ -5144,6 +5430,29 @@ choose_processor(
+@@ -5144,6 +5428,29 @@ choose_processor(
  					 * that needn't be avoided, don't continue running on the same core.
  					 */
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
@@ -526,7 +524,7 @@ index b2aae03..47b4472 100644
  						return processor;
  					}
  				}
-@@ -5216,13 +5525,25 @@ choose_processor(
+@@ -5216,13 +5523,25 @@ choose_processor(
  		/* there shouldn't be a pending AST if the processor is idle */
  		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
  
@@ -556,7 +554,7 @@ index b2aae03..47b4472 100644
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			pset->cpu_preferred_last_chosen = cpuid;
-@@ -5234,10 +5555,7 @@ choose_processor(
+@@ -5234,10 +5553,7 @@ choose_processor(
  		 */
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
@@ -568,7 +566,7 @@ index b2aae03..47b4472 100644
  			if (cpuid >= 0) {
  				processor = processor_array[cpuid];
  				pset->cpu_preferred_last_chosen = cpuid;
-@@ -5248,7 +5566,7 @@ choose_processor(
+@@ -5248,7 +5564,7 @@ choose_processor(
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
@@ -577,7 +575,7 @@ index b2aae03..47b4472 100644
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
-@@ -5267,13 +5585,30 @@ choose_processor(
+@@ -5267,13 +5583,30 @@ choose_processor(
  			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
  		}
  
