@@ -114,6 +114,54 @@ static inline uint32_t sheng_thermal_domain_cap_khz(
     return (uint32_t)cap;
 }
 
+/* Prime-protecting cooperative shedding for active frame workloads:
+ * When framing with Prime X3 (d2) heavily loaded (busy >= 700/1000) and package thermal/HW-LMh
+ * pressure rises, step 4x Gold (d1) off its 2.80 GHz peak voltage corner BEFORE shared-package HW
+ * LMh pulls Prime down from 2956.8 MHz:
+ * - Step 1 (d1_lmh_held or p_hot_mc >= 85 C): cap d1 to 83% (~2323 MHz, floor >= 1804.8 MHz).
+ * - Step 2 (d2_lmh_held): cap d1 to 75% (~2092 MHz, floor >= 1804.8 MHz) and shed d0 down to
+ *   e_floor_khz (>= 768 MHz spinlock-safe floor).
+ * Prime (d2) is never capped here; PR #171 board safety & ACK per-domain curves always win via min(). */
+static inline uint32_t sheng_thermal_prime_shed_cap_khz(
+    unsigned domain,
+    uint32_t non_turbo_max_khz,
+    uint32_t e_floor_khz,
+    int32_t p_hot_mc,
+    int framing,
+    uint64_t d2_busy_pm,
+    int d1_lmh_held,
+    int d2_lmh_held,
+    int d1_shed_enabled)
+{
+    if (!d1_shed_enabled || !framing || d2_busy_pm < 700ull) {
+        return non_turbo_max_khz;
+    }
+    if (domain == 0u) {
+        if (d2_lmh_held && e_floor_khz && non_turbo_max_khz >= 1500000u) {
+            return e_floor_khz < non_turbo_max_khz ? e_floor_khz : non_turbo_max_khz;
+        }
+        return non_turbo_max_khz;
+    }
+    if (domain == 1u) {
+        uint32_t pct = 100u;
+        if (d2_lmh_held) {
+            pct = 75u;
+        } else if (d1_lmh_held || (p_hot_mc != THERMAL_NONE && p_hot_mc >= 85000)) {
+            pct = 83u;
+        } else {
+            return non_turbo_max_khz;
+        }
+        uint64_t cap = ((uint64_t)non_turbo_max_khz * (uint64_t)pct) / 100ull;
+        const uint32_t d1_floor_khz = 1804800u;
+        if (non_turbo_max_khz >= d1_floor_khz && cap < d1_floor_khz) {
+            cap = d1_floor_khz;
+        }
+        if (cap > non_turbo_max_khz) cap = non_turbo_max_khz;
+        return (uint32_t)cap;
+    }
+    return non_turbo_max_khz;
+}
+
 /* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */
 struct sheng_gpu_thermal_state {
     uint8_t tier;

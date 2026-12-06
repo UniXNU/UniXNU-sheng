@@ -56,6 +56,26 @@ static void test_cpu_thermal_caps(void)
     assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 3, 0, 1, 0) == 65u);
     assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 4, 0, 1, 0) == 50u);
     assert(sheng_thermal_domain_cap_pct(2, 80000, 80000, 4, 0, 1, 0) == 50u);
+
+    /* Round-4 Prime-protecting cooperative d1 shedding & d0 floor under d2 LMh:
+     * - Inactive when disabled, not framing, or Prime busy < 700.
+     * - Step 1 (d1 LMh or p_hot >= 85 C): d1 capped to 83% (~2326 MHz), d2 untouched.
+     * - Step 2 (d2 LMh): d1 capped to 75% (~2102 MHz, >= 1804.8 MHz floor), d0 shed to e_floor_khz (>= 768 MHz), d2 untouched.
+     * - PR #171 SLEEPING (50% = 1401.6 MHz) still wins via min() over cooperative d1 cap. */
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 1, 900, 1, 1, 0) == 2803200u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 0, 900, 1, 1, 1) == 2803200u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 95000, 1, 699, 1, 1, 1) == 2803200u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 84000, 1, 900, 0, 0, 1) == 2803200u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 85000, 1, 900, 0, 0, 1) == 2326656u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 75000, 1, 900, 1, 0, 1) == 2326656u);
+    assert(sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 75000, 1, 900, 0, 1, 1) == 2102400u);
+    assert(sheng_thermal_prime_shed_cap_khz(0, 2016000, 768000, 95000, 1, 900, 1, 0, 1) == 2016000u);
+    assert(sheng_thermal_prime_shed_cap_khz(0, 2016000, 768000, 95000, 1, 900, 0, 1, 1) == 768000u);
+    assert(sheng_thermal_prime_shed_cap_khz(2, 2956800, 768000, 95000, 1, 1000, 1, 1, 1) == 2956800u);
+    /* PR #171 SLEEPING beats cooperative d1 shed via min(). */
+    const uint32_t sleep_d1 = sheng_thermal_domain_cap_khz(1, 2803200, 768000, 80000, 80000, 4, 1, 1, 0);
+    const uint32_t shed_d1 = sheng_thermal_prime_shed_cap_khz(1, 2803200, 768000, 80000, 1, 950, 1, 1, 1);
+    assert(sleep_d1 == 1401600u && sleep_d1 < shed_d1);
 }
 
 static void test_gpu_thermal_and_dcvs(void)

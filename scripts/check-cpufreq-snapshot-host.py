@@ -151,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
          '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
 
     scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',
-                 'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion', 'ack-thermal-policy')
+                 'lut-full-preserved', 'boost-default-off', 'boost-thermal-gate', 'mem-bcm-completion', 'ack-thermal-policy', 'prime-d1-shed')
     for scenario in scenarios:
         run([str(exe), scenario])
 
