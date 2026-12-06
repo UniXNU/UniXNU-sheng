@@ -154,12 +154,58 @@ static void test_d1_lmh_cap(void)
     assert(sheng_d1_lmh_cap_khz(d1_max, 0u, 1, 1, 950u, 0, 2u, 82000) == 2323200u);
 }
 
+static void test_gold_shed_policy(void)
+{
+    struct sheng_gold_shed_state st = {0, 0};
+
+    /* Disabled or not ready: never parks A710 cores. */
+    assert(sheng_gold_shed_update(&st, 0, 1, 1, 950u, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u);
+    assert(sheng_gold_shed_update(&st, 1, 0, 1, 950u, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u);
+
+    /* Framing + low d2 busy (< 500) or <= 2 hot Gold cores unclipped: stays 0xFF. */
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 499u, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 950u, 0, 2u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u);
+
+    /* Framing + d2 busy >= 500 + (>= 3 hot Gold cores): parks A710 (cpu5-6 -> 0x9Fu). */
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 900u, 0, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710);
+    assert(st.active == 1u && st.hold_ns == 1000000000ull);
+
+    /* Anti-oscillation: after cpu5-6 park to 0, d1_hot_cores drops to 1-2 and d2 unclips;
+     * must STAY latched at 0x9Fu while framing && d2_busy >= 400. */
+    for (int i = 0; i < 200; ++i) {
+        assert(sheng_gold_shed_update(&st, 1, 1, 1, 400u, 0, 1u, 0u, 8000000ull) == SHENG_CPU_MASK_SHED_A710);
+        assert(st.active == 1u && st.hold_ns == 1000000000ull);
+    }
+
+    /* Exit grace: !framing decays 1.0 s hold smoothly; resuming framing before 0 refreshes hold. */
+    assert(sheng_gold_shed_update(&st, 1, 1, 0, 100u, 0, 0u, 0u, 600000000ull) == SHENG_CPU_MASK_SHED_A710);
+    assert(st.active == 1u && st.hold_ns == 400000000ull);
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 500u, 0, 1u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710);
+    assert(st.active == 1u && st.hold_ns == 1000000000ull);
+
+    /* Full 1.0 s decay restores 0xFFu. */
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 399u, 0, 0u, 0u, 999999999ull) == SHENG_CPU_MASK_SHED_A710);
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 399u, 0, 0u, 0u, 1ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u && st.hold_ns == 0ull);
+
+    /* Enter via d2_clipped even with only 1 hot Gold core, then PR #171 TRAPPING (pressure >= 3)
+     * restores 0xFFu IMMEDIATELY. */
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 750u, 1, 1u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710);
+    assert(st.active == 1u);
+    assert(sheng_gold_shed_update(&st, 1, 1, 1, 950u, 1, 4u, 3u, 8000000ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u && st.hold_ns == 0ull);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
     test_d1_lmh_cap();
+    test_gold_shed_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
-    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, DDR hyst, GPU DCVS & thermal ceiling)\n");
+    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

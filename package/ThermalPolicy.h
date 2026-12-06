@@ -154,6 +154,59 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     return non_turbo_max_khz;
 }
 
+/* R8: ACK core_ctl / hw-pressure style Gold WFI core-parking policy for SM8550 VDD_APC1.
+ * On SM8550, d1 (cpu3-4 A715 + cpu5-6 A710) and d2 (cpu7 Cortex-X3) share VDD_APC1.
+ * Parking the two slower A710 cores (cpu5-6 -> recommended mask 0x9Fu, normal 0xFFu) via XNU's
+ * native sched_perfcontrol_update_recommended_cores() drops VDD_APC1 active load from 5 -> 3 cores
+ * (~40% less rail current), eliminating HW LMh clipping on Prime X3 (d2) without offlining CPUs. */
+#define SHENG_CPU_MASK_ALL       0xFFu
+#define SHENG_CPU_MASK_SHED_A710 0x9Fu
+
+struct sheng_gold_shed_state {
+    uint8_t active;
+    uint64_t hold_ns;
+};
+
+static inline uint32_t sheng_gold_shed_update(
+    struct sheng_gold_shed_state *st,
+    int enabled,
+    int ready,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    unsigned d1_hot_cores,
+    uint32_t pressure_level,
+    uint64_t dt_ns)
+{
+    if (!st) return SHENG_CPU_MASK_ALL;
+    if (!enabled || !ready || pressure_level >= 3u) {
+        st->active = 0u;
+        st->hold_ns = 0ull;
+        return SHENG_CPU_MASK_ALL;
+    }
+    if (!st->active) {
+        if (framing && d2_busy_pm >= 500u && (d2_clipped || d1_hot_cores >= 3u)) {
+            st->active = 1u;
+            st->hold_ns = 1000000000ull;
+            return SHENG_CPU_MASK_SHED_A710;
+        }
+        return SHENG_CPU_MASK_ALL;
+    }
+    /* Stay latched while active framing keeps Prime X3 busy even after cpu5-6 drop to 0 pm
+     * (d1_hot_cores drops 4 -> <= 2); release after 1.0 s grace once framing or X3 load stops. */
+    if (framing && d2_busy_pm >= 400u) {
+        st->hold_ns = 1000000000ull;
+        return SHENG_CPU_MASK_SHED_A710;
+    }
+    if (st->hold_ns > dt_ns) {
+        st->hold_ns -= dt_ns;
+        return SHENG_CPU_MASK_SHED_A710;
+    }
+    st->active = 0u;
+    st->hold_ns = 0ull;
+    return SHENG_CPU_MASK_ALL;
+}
+
 /* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */
 struct sheng_gpu_thermal_state {
     uint8_t tier;
