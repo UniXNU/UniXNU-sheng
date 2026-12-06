@@ -181,6 +181,7 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
 
 struct sheng_gold_shed_state {
     uint8_t active;
+    uint8_t stage2_clip_armed;
     uint64_t hold_ns;
     uint64_t stage2_clip_ns;
     uint64_t stage2_hold_ns;
@@ -202,6 +203,7 @@ static inline uint32_t sheng_gold_shed_update(
     if (!st) return SHENG_CPU_MASK_ALL;
     if (shed_mode == 0u || !ready || pressure_level >= 3u) {
         st->active = 0u;
+        st->stage2_clip_armed = 0u;
         st->hold_ns = 0ull;
         st->stage2_clip_ns = 0ull;
         st->stage2_hold_ns = 0ull;
@@ -211,6 +213,7 @@ static inline uint32_t sheng_gold_shed_update(
     if (!st->active) {
         if (framing && d2_busy_pm >= 500u && (d2_clipped || d1_hot_cores >= 3u)) {
             st->active = init_level;
+            st->stage2_clip_armed = 0u;
             st->hold_ns = 1000000000ull;
             st->stage2_clip_ns = 0ull;
             st->stage2_hold_ns = (init_level == 2u) ? 1500000000ull : 0ull;
@@ -223,27 +226,35 @@ static inline uint32_t sheng_gold_shed_update(
         st->hold_ns = 1000000000ull;
         if (shed_mode == 2u) {
             st->active = 2u;
+            st->stage2_clip_armed = 0u;
             st->stage2_clip_ns = 0ull;
             st->stage2_hold_ns = 1500000000ull;
             return SHENG_CPU_MASK_SHED_A710_2;
         }
         if (shed_mode >= 3u) {
             st->active = 1u;
+            st->stage2_clip_armed = 0u;
             st->stage2_clip_ns = 0ull;
             st->stage2_hold_ns = 0ull;
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Mode 1 (adaptive 1 -> 2 -> 1): */
+        /* Mode 1 (adaptive 1 -> 2 -> 1): arm on first severe sample so a single late wake cannot
+         * instantaneously escalate, then require >= 400 ms consecutive severe clipping (overflow-safe). */
         if (st->active == 1u) {
             if (d2_severe_clip) {
-                st->stage2_clip_ns += dt_ns;
-                if (st->stage2_clip_ns >= 400000000ull) {
+                if (!st->stage2_clip_armed) {
+                    st->stage2_clip_armed = 1u;
+                } else if (dt_ns >= 400000000ull - st->stage2_clip_ns) {
                     st->active = 2u;
+                    st->stage2_clip_armed = 0u;
                     st->stage2_clip_ns = 0ull;
                     st->stage2_hold_ns = 1500000000ull;
                     return SHENG_CPU_MASK_SHED_A710_2;
+                } else {
+                    st->stage2_clip_ns += dt_ns;
                 }
             } else {
+                st->stage2_clip_armed = 0u;
                 st->stage2_clip_ns = st->stage2_clip_ns > dt_ns ? st->stage2_clip_ns - dt_ns : 0ull;
             }
             return SHENG_CPU_MASK_SHED_A710_1;
@@ -259,11 +270,13 @@ static inline uint32_t sheng_gold_shed_update(
             return SHENG_CPU_MASK_SHED_A710_2;
         }
         st->active = 1u;
+        st->stage2_clip_armed = 0u;
         st->stage2_clip_ns = 0ull;
         st->stage2_hold_ns = 0ull;
         return SHENG_CPU_MASK_SHED_A710_1;
     }
     /* Framing or X3 load dropped: decay 1.0 s exit grace before restoring 0xFFu. */
+    st->stage2_clip_armed = 0u;
     st->stage2_clip_ns = 0ull;
     if (st->hold_ns > dt_ns) {
         st->hold_ns -= dt_ns;

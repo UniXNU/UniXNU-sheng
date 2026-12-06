@@ -168,7 +168,7 @@ static void test_d1_lmh_cap(void)
 
 static void test_gold_shed_policy(void)
 {
-    struct sheng_gold_shed_state st = {0, 0, 0, 0};
+    struct sheng_gold_shed_state st = {0, 0, 0, 0, 0};
 
     /* Disabled or not ready: never parks A710 cores. */
     assert(sheng_gold_shed_update(&st, 0u, 1, 1, 950u, 900u, 1, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
@@ -191,11 +191,14 @@ static void test_gold_shed_policy(void)
         assert(st.active == 1u);
     }
 
-    /* Dynamic severe clipping (< 92% d2) for 399 ms stays Stage-1; crossing 400 ms escalates to Stage-2 (0x9Fu)! */
+    /* Single severe sample after a long late wake (500 ms) ONLY arms; does NOT escalate on 1 sample! */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, 500000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.active == 1u && st.stage2_clip_armed == 1u && st.stage2_clip_ns == 0ull);
+    /* Consecutive severe clipping for 399 ms stays Stage-1; crossing 400 ms escalates to Stage-2 (0x9Fu)! */
     assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, 399000000ull) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u);
     assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, 1000000ull) == SHENG_CPU_MASK_SHED_A710_2);
-    assert(st.active == 2u && st.stage2_hold_ns == 1500000000ull);
+    assert(st.active == 2u && st.stage2_clip_armed == 0u && st.stage2_hold_ns == 1500000000ull);
 
     /* Anti-oscillation in Stage-2: once d2 unclips at 2956 MHz while heavy Gold+E dynamic load persists
      * (d1_hot_cores >= 2 && d0_busy >= 500), stays solidly at 0x9Fu with ZERO sawtooth! */
@@ -226,7 +229,14 @@ static void test_gold_shed_policy(void)
     assert(sheng_gold_shed_update(&st, 2u, 1, 1, 750u, 0u, 1, 0, 1u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_2);
     assert(st.active == 2u);
     assert(sheng_gold_shed_update(&st, 2u, 1, 1, 950u, 900u, 1, 1, 4u, 3u, 8000000ull) == SHENG_CPU_MASK_ALL);
-    assert(st.active == 0u && st.hold_ns == 0ull && st.stage2_clip_ns == 0ull && st.stage2_hold_ns == 0ull);
+    assert(st.active == 0u && st.stage2_clip_armed == 0u && st.hold_ns == 0ull && st.stage2_clip_ns == 0ull && st.stage2_hold_ns == 0ull);
+
+    /* Overflow-safety: armed consecutive severe sample with UINT64_MAX dt_ns escalates cleanly without wraparound. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.stage2_clip_armed == 1u);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 900u, 1, 1, 3u, 0u, UINT64_MAX) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.stage2_clip_armed == 0u);
 }
 
 int main(void)
