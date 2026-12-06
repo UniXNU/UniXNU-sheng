@@ -53,6 +53,8 @@ volatile uint32_t native_thermal_lmh[3][8];
 volatile int32_t native_thermal_limit[3][8];
 // Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
 uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
@@ -192,13 +194,23 @@ void publishBoostSnapshot(uint32_t sampleCount) {
         gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
     }
+    gBoostSnap.gpu_mc = native_thermal_now[THERMAL_GROUP_GPU];
+    gBoostSnap.mem_mc = native_thermal_mc[1][9];
+    gBoostSnap.pressure_level = &sheng_thermal_pressure_level
+        ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
     IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
+    unsigned tickAccumMs = 500u;
     for (;;) {
         IOSleep(gPeriodMs);
         sheng_thermal_sample();
+        tickAccumMs += gPeriodMs;
+        if (tickAccumMs >= 500u) {
+            tickAccumMs = 0u;
+            if (sheng_thermal_level_tick) sheng_thermal_level_tick();
+        }
     }
 }
 

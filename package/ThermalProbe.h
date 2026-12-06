@@ -231,6 +231,9 @@ typedef struct {
     uint32_t over_any;      /* non-zero if any TSENS controller reported upper/critical over-temp */
     int32_t  cpu_mc[3];     /* hottest millidegrees for d0, d1, d2 (THERMAL_NONE when unavailable) */
     uint32_t lmh_pending[3];/* 0 clear, 1 pending, 2 GIC distributor unmapped/unknown */
+    int32_t  gpu_mc;        /* hottest GPU TSENS reading in millidegrees (THERMAL_NONE when unavailable) */
+    int32_t  mem_mc;        /* TSENS1 sensor 9 (mem-thermal) in millidegrees (THERMAL_NONE when unavailable) */
+    uint32_t pressure_level;/* fused multi-source OSThermalPressureLevel (0..4) from ThermalLevel */
 } ShengThermalBoostSnapshot;
 
 #endif

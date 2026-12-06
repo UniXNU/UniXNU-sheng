@@ -27,7 +27,7 @@ static constexpr uint64_t kTimebaseNumer = 3, kTimebaseDenom = 2;
 static uint64_t rawForNs(uint64_t ns) { return ns * kTimebaseDenom / kTimebaseNumer; }
 static uint64_t nsForRaw(uint64_t raw) { return raw * kTimebaseNumer / kTimebaseDenom; }
 static std::array<std::atomic<uint64_t>, 8> gIdle{};
-static std::array<uint32_t, 9> gBootArgs{};
+static std::array<uint32_t, 11> gBootArgs{};
 static std::mutex gSleepMutex;
 static std::condition_variable gSleepCv;
 static std::vector<std::array<uint32_t, 8>> gBusySchedule;
@@ -73,6 +73,11 @@ extern "C" int host_sysctl_lut_test(void);
 
 extern "C" {
 volatile uint32_t native_adreno_method_stats[20][4];
+static uint32_t gAdrenoSubmitExtra = 0;
+static bool gIncrementSubmitOnSleep = false;
+uint32_t native_adreno_submit_count(void) {
+    return native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + gAdrenoSubmitExtra;
+}
 volatile uint32_t native_hid_input_events[8];
 volatile int32_t native_keyboard_hid_stats[6];
 volatile uint32_t native_thermal_info[9];
@@ -87,6 +92,9 @@ void sm8550_apps_smmu_unlock(void) { hostSharedHeld = false; }
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
 static bool gThermalFreezeSampleNs = false;
+static int32_t gThermalGpuMc = kThermalNone;
+static int32_t gThermalMemMc = kThermalNone;
+static uint32_t gThermalPressureLevel = 0;
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     if (!out || native_thermal_info[0] != 2) return false;
@@ -100,6 +108,9 @@ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
         out->cpu_mc[d] = native_thermal_now[d];
         out->lmh_pending[d] = native_thermal_lmh[d][7];
     }
+    out->gpu_mc = gThermalGpuMc;
+    out->mem_mc = gThermalMemMc;
+    out->pressure_level = gThermalPressureLevel;
     return true;
 }
 
@@ -131,7 +142,7 @@ IOMemoryMap *IODeviceMemory::map(unsigned options) {
 extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     static const char *const names[] = {
         "cpufreq", "cpufreq-cap", "cpufreq-min", "cpufreq-boost-ms", "cpufreq-frame-ms", "cpufreq-frame-pct",
-        "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c"
+        "cpufreq-boost", "cpufreq-boost-max-c", "cpufreq-boost-resume-c", "cpufreq-thermal-legacy", "cpufreq-e-shed"
     };
     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
         if (std::strcmp(name, names[i]) == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
@@ -180,6 +191,7 @@ extern "C" void IOSleep(unsigned ms) {
     }
     const uint64_t dtNs = static_cast<uint64_t>(ms) * 1000000;
     gAbsTime.fetch_add(rawForNs(dtNs), std::memory_order_relaxed);
+    if (gIncrementSubmitOnSleep) ++gAdrenoSubmitExtra;
     for (unsigned c = 0; c < 8; ++c)
         gIdle[c].fetch_add(rawForNs(dtNs) * (1000 - busy[c]) / 1000, std::memory_order_relaxed);
 }
@@ -206,8 +218,13 @@ static void initWindows() {
     }
 }
 static void configure(unsigned mode, unsigned cap = 0, unsigned floor = 0,
-                      unsigned boost = 0, unsigned boostMaxC = 0, unsigned boostResumeC = 0) {
-    gBootArgs = {mode, cap, floor, 1000, 300, 60, boost, boostMaxC, boostResumeC};
+                      unsigned boost = 0, unsigned boostMaxC = 0, unsigned boostResumeC = 0,
+                      unsigned thermalLegacy = 0, unsigned eShed = 0) {
+    gBootArgs = {mode, cap, floor, 1000, 300, 60, boost, boostMaxC, boostResumeC, thermalLegacy, eShed};
+    gThermalGpuMc = kThermalNone;
+    gThermalMemMc = kThermalNone;
+    gThermalPressureLevel = 0;
+    gAdrenoSubmitExtra = 0;
 }
 static std::string snapshot() {
     char text[SHENG_CPUFREQ_SNAPSHOT_TEXT];
@@ -608,7 +625,7 @@ static int boostDefaultOffTest() {
 static int boostThermalGateTest() {
     initWindows();
     gWindows[2][0x20 / 4] = 40; // 768 MHz running state (unthrottled)
-    configure(4, 0, 0, 1, 85, 78);
+    configure(4, 0, 0, 1, 85, 78, 1);
     std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
     std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
     std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
@@ -825,6 +842,126 @@ static int memBcmCompletionTest() {
     return 0;
 }
 
+
+static int ackThermalPolicyTest() {
+    initWindows();
+    // Build realistic SM8550-like LUTs: d0 up to 2016 MHz, d1 up to 2803.2 MHz, d2 up to 2956.8 MHz + 3187.2 MHz turbo.
+    const unsigned d0L[] = {16, 40, 57, 69, 86, 105};       // 307.2, 768, 1094.4, 1324.8, 1651.2, 2016.0 MHz
+    const unsigned d1L[] = {26, 73, 94, 107, 124, 146};     // 499.2, 1401.6, 1804.8, 2054.4, 2380.8, 2803.2 MHz
+    const unsigned d2L[] = {31, 77, 100, 114, 131, 154};    // 595.2, 1478.4, 1920.0, 2188.8, 2515.2, 2956.8 MHz
+    for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
+    gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
+    gWindows[0][0x20 / 4] = 105;
+
+    for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+    gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
+    gWindows[1][0x20 / 4] = 146;
+
+    for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
+    gWindows[2][0x100 / 4 + 6] = lutRow(166, 1);            // 3187.2 MHz turbo
+    gWindows[2][0x100 / 4 + 7] = lutRow(166);
+    gWindows[2][0x20 / 4] = 154;
+
+    configure(4, 0, 0, 1, 0, 0, 0, 0); // default ACK policy: boostMaxC=95, boostResumeC=90, eShed=1
+    std::memset((void *)native_thermal_info, 0, sizeof native_thermal_info);
+    std::memset((void *)native_thermal_over, 0, sizeof native_thermal_over);
+    std::memset((void *)native_thermal_lmh, 0, sizeof native_thermal_lmh);
+    native_thermal_info[0] = 2;
+    native_thermal_info[1] = 1;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 75000;
+    sheng_cpufreq_probe();
+
+    auto runN = [&](std::array<uint32_t, 8> busy, unsigned n = 1) {
+        gBusySchedule.assign(n, busy);
+        gSleepCalls = 0;
+        try { governorThread(nullptr, 0); CHECK(false); }
+        catch (const StopSampler &) {}
+        return snapshot();
+    };
+
+    // 1. over_any=1 + unmapped GIC (lmh=2) at 80 C must NOT throttle d1/d2 or block X3 turbo at busy=780.
+    native_thermal_over[0] = 0x1;
+    native_thermal_lmh[2][7] = 2;
+    native_thermal_now[0] = 72000;
+    native_thermal_now[1] = 80000;
+    native_thermal_now[2] = 80000;
+    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 780}, 1);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+    gWindows[2][0x20 / 4] = 166;
+
+    // 2. E-cluster sheds FIRST when P hits 91 C (while d1/d2 stay at full speed, X3 still turbos <95 C!).
+    native_thermal_now[1] = 91000;
+    native_thermal_now[2] = 91000;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 800}, 10);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800); // 66% cap -> 1324.8 MHz
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200); // 100% below 98 C
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 91 C < 95 C -> turbo active
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+
+    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds further to 1094.4 MHz.
+    native_thermal_now[2] = 95000;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    gWindows[2][0x20 / 4] = 154;
+
+    // 4. Non-sticky LMh interrupt at 88 C (below 90 C resume): clears 0x308, skips 1 window, then re-enters boost next window.
+    native_thermal_now[2] = 88000;
+    native_thermal_lmh[2][7] = 1;
+    gWindows[2][0x308 / 4] = 0;
+    text = runN({100, 100, 100, 950, 950, 950, 950, 850}, 1);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(gWindows[2][0x308 / 4] == 4);
+    native_thermal_lmh[2][7] = 0;
+    text = runN({100, 100, 100, 950, 950, 950, 950, 850}, 1);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
+    gWindows[2][0x20 / 4] = 166;
+
+    // 5. DDR mem-thermal 90 C -> caps d1/d2 to <= 85% and blocks boost; holds at 87 C; clears at 84 C.
+    gThermalMemMc = 90000;
+    native_thermal_now[1] = 85000;
+    native_thermal_now[2] = 85000;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2380800);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") <= 2515200);
+    gThermalMemMc = 87000;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2380800);
+    gThermalMemMc = 84000;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+
+    // 6. PR #171 TRAPPING (3) & SLEEPING (4) enforce immediate drop, while d0 NEVER drops below gEFloorKHz (768 MHz).
+    gThermalPressureLevel = 3;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1804800); // 65% of 2803.2 = 1822.08 -> 1804.8 MHz
+    gThermalPressureLevel = 4;
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 1);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 1401600);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 1478400);
+
+    // 7. Framing via native_adreno_submit_count() (Method 21 path) raises d1/d2 but exempts d0.
+    gThermalPressureLevel = 0;
+    native_thermal_now[0] = 60000; native_thermal_now[1] = 60000; native_thermal_now[2] = 60000;
+    gAdrenoSubmitExtra = 0;
+    gIncrementSubmitOnSleep = true;
+    text = runN({0, 0, 0, 0, 0, 0, 0, 0}, 10);
+    gIncrementSubmitOnSleep = false;
+    CHECK(field(lineFor(text, "version="), "frame_floor") == 1);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000); // E stays at gEFloorKHz, not lifted to 60% (1228+ MHz)
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") >= 1804800); // P lifted >= 60% of 2803.2 MHz
+
+    cleanup();
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -840,6 +977,7 @@ int main(int argc, char **argv) {
     else if (scenario == "boost-default-off") result = boostDefaultOffTest();
     else if (scenario == "boost-thermal-gate") result = boostThermalGateTest();
     else if (scenario == "mem-bcm-completion") result = memBcmCompletionTest();
+    else if (scenario == "ack-thermal-policy") result = ackThermalPolicyTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;
