@@ -116,6 +116,45 @@ static inline uint32_t sheng_thermal_domain_cap_khz(
     return (uint32_t)cap;
 }
 
+/* R6: LMh/load-reactive Gold (d1) anti-overvoltage cap protecting Prime X3 (d2) on shared VDD_APC1.
+ * During active framing when Prime X3 (d2) is loaded (>= 750 pm), 4 busy Gold cores voting 2.80 GHz
+ * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down
+ * to 2227-2592 MHz). Capping d1 to a healthy 2188.8-2457.6 MHz ceiling (strict floor >= 2188.8 MHz)
+ * avoids the 2.80 GHz over-voltage cliff without ever starving Server/C2/WindowServer. */
+static inline uint32_t sheng_d1_lmh_cap_khz(
+    uint32_t non_turbo_max_khz,
+    uint32_t cap_khz,
+    int enabled,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    unsigned d1_hot_cores,
+    int32_t p_hot_mc)
+{
+    if (!enabled || !framing || d2_busy_pm < 750u || non_turbo_max_khz < 2000000u)
+        return non_turbo_max_khz;
+    uint32_t base = cap_khz ? cap_khz : 2323200u;
+    if (base < 2188800u) base = 2188800u;
+    if (base > non_turbo_max_khz) base = non_turbo_max_khz;
+
+    if (d2_clipped) {
+        const uint32_t tighter = base > 2188800u ? 2188800u : base;
+        return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
+    }
+    if (d1_hot_cores >= 3u) {
+        if (p_hot_mc != THERMAL_NONE && p_hot_mc >= 88000) {
+            const uint32_t tighter = base > 2188800u ? 2188800u : base;
+            return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
+        }
+        return base;
+    }
+    if (p_hot_mc != THERMAL_NONE && p_hot_mc >= 90000) {
+        const uint32_t warm_cap = 2457600u;
+        return warm_cap < non_turbo_max_khz ? warm_cap : non_turbo_max_khz;
+    }
+    return non_turbo_max_khz;
+}
+
 /* GPU DCVS thermal ceiling state with 2 C hysteresis (SM8550 Adreno 740 OPP 1..8: 220..680 MHz). */
 struct sheng_gpu_thermal_state {
     uint8_t tier;

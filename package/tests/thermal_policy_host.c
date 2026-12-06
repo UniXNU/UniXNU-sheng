@@ -128,9 +128,30 @@ static void test_snapshot_freshness(void)
     assert(sheng_thermal_snapshot_fresh(1, 0ull, 5000000000ull, 2000000000ull) == 0);
 }
 
+static void test_d1_lmh_cap(void)
+{
+    const uint32_t d1_max = 2803200u;
+    /* Disabled, non-framing, or low d2 busy: never caps d1. */
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 0, 1, 950u, 1, 4u, 95000) == d1_max);
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 0, 950u, 1, 4u, 95000) == d1_max);
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 749u, 1, 4u, 95000) == d1_max);
+    /* Framing + busy d2, cool + <= 2 hot Gold cores + unclipped: stays at 2803.2 MHz. */
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 950u, 0, 2u, 85000) == d1_max);
+    /* 1-2 hot Gold cores at >= 90 C: trims 2.80 GHz over-voltage corner to 2457.6 MHz. */
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 950u, 0, 2u, 90000) == 2457600u);
+    /* >= 3 hot Gold cores cool -> base 2323.2 MHz; at >= 88 C -> tight 2188.8 MHz. */
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 950u, 0, 3u, 80000) == 2323200u);
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 950u, 0, 3u, 88000) == 2188800u);
+    /* Active d2 HW clipping -> immediate 2188.8 MHz floor (never starves below 2188.8 MHz!). */
+    assert(sheng_d1_lmh_cap_khz(d1_max, 2323200u, 1, 1, 800u, 1, 1u, 75000) == 2188800u);
+    assert(sheng_d1_lmh_cap_khz(d1_max, 1785600u, 1, 1, 950u, 1, 4u, 95000) == 2188800u);
+    assert(sheng_d1_lmh_cap_khz(d1_max, 0u, 1, 1, 950u, 0, 4u, 82000) == 2323200u);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
+    test_d1_lmh_cap();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
     printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, DDR hyst, GPU DCVS & thermal ceiling)\n");

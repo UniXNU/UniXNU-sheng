@@ -1027,14 +1027,14 @@ static int eHeadroomPolicyTest() {
     initWindows();
     // Realistic SM8550 A510 LUT steps including 768, 1228.8, 1363.2, 1536.0, 2016.0 MHz.
     const unsigned d0L[] = {16, 40, 64, 71, 80, 105};    // 307.2, 768, 1228.8, 1363.2, 1536.0, 2016.0 MHz
-    const unsigned d1L[] = {26, 73, 94, 107, 121, 146};  // 499.2, 1401.6, 1804.8, 2054.4, 2323.2, 2803.2 MHz
-    const unsigned d2L[] = {31, 77, 100, 114, 131, 154}; // 595.2, 1478.4, 1920.0, 2188.8, 2515.2, 2956.8 MHz
+    const unsigned d1L[] = {26, 73, 94, 114, 121, 128, 146}; // 499.2, 1401.6, 1804.8, 2188.8, 2323.2, 2457.6, 2803.2 MHz
+    const unsigned d2L[] = {31, 77, 100, 114, 131, 154};     // 595.2, 1478.4, 1920.0, 2188.8, 2515.2, 2956.8 MHz
     for (unsigned i = 0; i < 6; ++i) gWindows[0][0x100 / 4 + i] = lutRow(d0L[i]);
     gWindows[0][0x100 / 4 + 6] = lutRow(d0L[5]);
     gWindows[0][0x20 / 4] = 105;
 
-    for (unsigned i = 0; i < 6; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
-    gWindows[1][0x100 / 4 + 6] = lutRow(d1L[5]);
+    for (unsigned i = 0; i < 7; ++i) gWindows[1][0x100 / 4 + i] = lutRow(d1L[i]);
+    gWindows[1][0x100 / 4 + 7] = lutRow(d1L[6]);
     gWindows[1][0x20 / 4] = 146;
 
     for (unsigned i = 0; i < 6; ++i) gWindows[2][0x100 / 4 + i] = lutRow(d2L[i]);
@@ -1062,22 +1062,33 @@ static int eHeadroomPolicyTest() {
         return snapshot();
     };
 
-    // 1. At p_hot=86 C -> d0 caps at 76% (1532.16 -> 1363.2 MHz on 1363.2/1536 LUT), d1 stays full 2803.2 MHz!
+    // 1a. At p_hot=86 C with <= 2 hot Gold cores & unclipped d2 -> d0 caps at 76% (1363.2 MHz), d1 stays full 2803.2 MHz!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     gIncrementSubmitOnSleep = true;
-    std::string text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
-    gIncrementSubmitOnSleep = false;
+    std::string text = runN({950, 950, 950, 950, 950, 100, 100, 950}, 12);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1363200);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 2. At p_hot=95 C -> d0 caps at 61% (1229.76 -> 1228.8 MHz), d1 STILL stays full 2803.2 MHz (below 98 C),
+    // 1b. With >= 3 hot Gold cores at 86 C during active framing -> d1 anti-overvoltage cap trims d1 to 2323.2 MHz!
+    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 2);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+
+    // 1c. When d2 is HW-clipped (2515.2 MHz < 2956.8 * 0.98), d1 steps down immediately to 2188.8 MHz (never below!).
+    gWindows[2][0x20 / 4] = 131;
+    text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 2);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
+    gWindows[2][0x20 / 4] = 154;
+
+    // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at 61% (1228.8 MHz), d1 caps at 2188.8 MHz (framing),
     //    d2 drops boost cleanly to 2956.8 MHz.
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
+    gIncrementSubmitOnSleep = false;
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
-    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
 
