@@ -800,6 +800,7 @@ void governorThread(void *, wait_result_t) {
         }
         bool pLmhActive = false;
         bool d2ClippedNow = false;
+        bool d2SevereClip = false;
         for (unsigned pd = 1; pd < 3; ++pd) {
             if (!gDomain[pd].va || !ready[pd] || busy[pd] < 700 || gDomain[pd].voted < 0) continue;
             const uint32_t pState = (rd32(gDomain[pd].va, kRegDomainState) & 0xff) * kXoKHz;
@@ -811,6 +812,8 @@ void governorThread(void *, wait_result_t) {
                 if ((pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 98ull) ||
                     (tsnapFresh && tsnap.lmh_pending[2] == 1u))
                     d2ClippedNow = true;
+                if (pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 92ull)
+                    d2SevereClip = true;
             }
         }
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
@@ -827,7 +830,8 @@ void governorThread(void *, wait_result_t) {
             &sched_perfcontrol_update_recommended_cores && armInitDone;
         const uint32_t wantRecMask = sheng_gold_shed_update(
             &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
-            framing ? 1 : 0, (uint32_t)busy[2], d2Clipped ? 1 : 0, d1HotCores,
+            framing ? 1 : 0, (uint32_t)busy[2], (uint32_t)busy[0],
+            d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
@@ -848,10 +852,16 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            if (busy[d] < 750) {
+            const bool eSpillActive = (d == 0 && !gThermalLegacy && framing && goldShedSt.active != 0);
+            const uint64_t hispeedBusy = eSpillActive ? 550ull : 750ull;
+            if (busy[d] < hispeedBusy) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
+                /* R10: break the 787 MHz fixed-point trap (787*0.55*1.5 < 787) when A510 absorbs spilled workers. */
+                if (eSpillActive && busy[0] >= 350u) {
+                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[nonTurboMax] * 75ull) ++want;
+                }
             }
             if (busy[d] >= 500 && cur[d] <= l.count) {
                 volatile uint32_t *th = &native_cpufreq_throttle[d * 3];
@@ -923,11 +933,12 @@ void governorThread(void *, wait_result_t) {
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
-                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active ? 1 : 0);
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
+                    const uint32_t d1Floor = (goldShedSt.active >= 2u && d2Clipped) ? 2054400u : 2188800u;
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
-                    while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= 2188800u) --want;
+                    while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= d1Floor) --want;
                     if (want < prevWant) thermalUrgent = true;
                 }
             }
@@ -1112,7 +1123,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     const bool haveD1CapArg = PE_parse_boot_argn("cpufreq-d1-lmh-cap", &d1LmhCapMHz, sizeof(d1LmhCapMHz));
     gThermalLegacy = (thermalLegacy != 0);
     gEShedEnabled = (eShedEn != 0);
-    gGoldShedMode = goldShedEn > 2u ? 2u : goldShedEn;
+    gGoldShedMode = goldShedEn > 3u ? 3u : goldShedEn;
     gD2ShedTurbo = (d2ShedTurbo != 0);
     if (!haveD1CapArg) {
         gD1LmhCapKHz = 2323200u;

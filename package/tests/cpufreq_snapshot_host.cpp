@@ -936,20 +936,20 @@ static int ackThermalPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     gWindows[2][0x20 / 4] = 166;
 
-    // 2. R5: E-cluster preserves 1228-1536 MHz headroom at P >= 85/90/95 C (76%/68%/61% -> 1324.8/1094.4 MHz on mock LUT)
+    // 2. R10: E-cluster (VDD_APC0) decoupled from mild p_hot < 95 C -> stays full 2016 MHz at p_hot=86 C,
     // while d1 stays at full 2803.2 MHz below 98 C and X3 still turbos < 95 C!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 800}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1651200); // 83% of 2016 = 1673.28 -> 1651.2 MHz on mock LUT
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000); // decoupled from mild p_hot < 95 C
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200); // 100% below 98 C
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 86 C < 95 C -> turbo active
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 67% (1350.72 -> 1324.8 MHz on mock LUT).
+    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 89% (1794.24 -> 1651.2 MHz on mock LUT).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1651200);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     gWindows[2][0x20 / 4] = 154;
@@ -1097,13 +1097,13 @@ static int eHeadroomPolicyTest() {
         return snapshot();
     };
 
-    // 1a. At p_hot=86 C with <= 1 hot Gold core & unclipped d2 -> d0 caps at 83% (1536.0 MHz on mock LUT),
+    // 1a. At p_hot=86 C with <= 1 hot Gold core & unclipped d2 -> d0 stays full 2016 MHz (separate VDD_APC0),
     //     d1 stays full 2803.2 MHz, and d2 gets true single-Gold-burst 3187.2 MHz turbo!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     gIncrementSubmitOnSleep = true;
     std::string text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 12);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 2016000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
@@ -1128,12 +1128,12 @@ static int eHeadroomPolicyTest() {
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
     gWindows[2][0x20 / 4] = 154;
 
-    // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at 61% (1228.8 MHz), d1 caps at 2188.8 MHz (framing),
+    // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at 89% (1536.0 MHz on mock LUT), d1 caps at 2188.8 MHz (framing),
     //    d2 holds clean 2956.8 MHz (boost=0).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
     gIncrementSubmitOnSleep = false;
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1228800);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
@@ -1259,6 +1259,46 @@ static int goldShedPolicyTest() {
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
+
+    // 2a. Adaptive Stage-1 -> Stage-2 -> Stage-1 + d0 787 MHz trap fix:
+    //     under >= 400 ms severe d2 clipping (state=2496 MHz < 92% of 2956.8 MHz), mode 1 escalates 0xbf -> 0x9f!
+    //     Also verify d0 jumps to >= 75% (1536 MHz) at busy[0]=400 when gold_shed is active (breaking 787 MHz trap).
+    cleanup();
+    setupFullLuts();
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    sheng_cpufreq_probe();
+    gWindows[2][0x20 / 4] = 130; // severe clip: 2496 MHz < 92% of 2956.8 MHz
+    seq.clear();
+    // 3 windows -> enters Stage-1 (0xbf, call #1)
+    for (int i = 0; i < 3; ++i) seq.push_back({400, 300, 200, 950, 950, 950, 950, 950});
+    // 55 windows * 8ms = 440 ms severe clip -> escalates Stage-1 -> Stage-2 (0x9f, call #2)
+    for (int i = 0; i < 55; ++i) seq.push_back({400, 300, 200, 950, 950, 950, 0, 950});
+    gBusySchedule = seq;
+    gSleepCalls = 0;
+    gSleepGated = false;
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(!gRecCoreSawLockHeld.load());
+    CHECK(gRecCoreCalls.load() == 2u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_2);
+    CHECK(lineFor(text, "version=").find("gold_shed=2 rec_mask=0x9f") != std::string::npos);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") >= 1536000); // broke 787 MHz fixed-point trap at busy[0]=400!
+
+    // 2a-rollback: Mode 3 (edge-gold-lmh-shed=3) stays fixed at Stage-1 (0xbf) even under > 440 ms severe clip.
+    cleanup();
+    setupFullLuts();
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    gGoldShedBootArg = 3;
+    sheng_cpufreq_probe();
+    gWindows[2][0x20 / 4] = 130;
+    gBusySchedule = seq;
+    gSleepCalls = 0;
+    gSleepGated = false;
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(gRecCoreCalls.load() == 1u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
 
     // 2b. Mode 2 (edge-gold-lmh-shed=2): parks both A710 cores (cpu5-6 -> 0x9f, gold_shed=2).
     cleanup();
