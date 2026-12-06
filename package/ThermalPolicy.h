@@ -64,12 +64,12 @@ static inline uint32_t sheng_thermal_domain_cap_pct(
         if (e_shed_enabled) {
             int32_t hot_mc = domain_mc;
             if (p_hot_mc != THERMAL_NONE && (hot_mc == THERMAL_NONE || p_hot_mc > hot_mc)) hot_mc = p_hot_mc;
-            /* R5: A510 (d0, separate VDD_APC0 rail) absorbs UT/BG threads kept off VDD_APC1 Gold cores:
-             * preserve 1228-1536 MHz headroom (61%/68%/76%) instead of starving d0 at 787-902 MHz,
+            /* R9: A510 (d0, separate VDD_APC0 rail) absorbs UT/BG + overflow worker threads kept off VDD_APC1:
+             * use 67%/77%/83% so 2016 MHz quantizes cleanly to 1344/1536/1651 MHz (fixing 76% -> 1344 MHz step-down),
              * while PR #171 TRAPPING/SLEEPING still clamps d0 to gEFloorKHz (>= 768 MHz). */
-            if (hot_mc != THERMAL_NONE && hot_mc >= 95000) pct = 61u;
-            else if (hot_mc != THERMAL_NONE && hot_mc >= 90000) pct = 68u;
-            else if ((hot_mc != THERMAL_NONE && hot_mc >= 85000) || p_lmh_active) pct = 76u;
+            if (hot_mc != THERMAL_NONE && hot_mc >= 95000) pct = 67u;
+            else if (hot_mc != THERMAL_NONE && hot_mc >= 90000) pct = 77u;
+            else if ((hot_mc != THERMAL_NONE && hot_mc >= 85000) || p_lmh_active) pct = 83u;
         } else if (domain_mc != THERMAL_NONE && domain_mc >= 98000) {
             if (domain_mc >= 106000) pct = 65u;
             else pct = 100u - (uint32_t)(((uint64_t)(domain_mc - 98000) * 35ull) / 8000ull);
@@ -129,7 +129,8 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     uint32_t d2_busy_pm,
     int d2_clipped,
     unsigned d1_hot_cores,
-    int32_t p_hot_mc)
+    int32_t p_hot_mc,
+    int gold_shed_active)
 {
     if (!enabled || !framing || d2_busy_pm < 500u || non_turbo_max_khz < 2000000u)
         return non_turbo_max_khz;
@@ -141,7 +142,7 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     if (d2_clipped || d1_hot_cores >= 3u) {
         return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
     }
-    if (d1_hot_cores >= 2u) {
+    if (d1_hot_cores >= 2u || gold_shed_active) {
         if (p_hot_mc != THERMAL_NONE && p_hot_mc >= 85000) {
             return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
         }
@@ -154,13 +155,14 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     return non_turbo_max_khz;
 }
 
-/* R8: ACK core_ctl / hw-pressure style Gold WFI core-parking policy for SM8550 VDD_APC1.
+/* R9: ACK core_ctl / hw-pressure style Gold WFI core-parking policy for SM8550 VDD_APC1.
  * On SM8550, d1 (cpu3-4 A715 + cpu5-6 A710) and d2 (cpu7 Cortex-X3) share VDD_APC1.
- * Parking the two slower A710 cores (cpu5-6 -> recommended mask 0x9Fu, normal 0xFFu) via XNU's
- * native sched_perfcontrol_update_recommended_cores() drops VDD_APC1 active load from 5 -> 3 cores
- * (~40% less rail current), eliminating HW LMh clipping on Prime X3 (d2) without offlining CPUs. */
-#define SHENG_CPU_MASK_ALL       0xFFu
-#define SHENG_CPU_MASK_SHED_A710 0x9Fu
+ * Mode 1 (default, 0xBFu) parks only cpu6 (1xA710), keeping 2xA715 + 1xA710 + 1xX3 (3 Gold + Prime)
+ * active to prevent Gold starvation during steady-state and dynamic chunk rebuilds while relieving
+ * VDD_APC1 LMh. Mode 2 (0x9Fu) parks both A710 cores (cpu5-6). Mode 0 disables parking (0xFFu). */
+#define SHENG_CPU_MASK_ALL         0xFFu
+#define SHENG_CPU_MASK_SHED_A710_1 0xBFu
+#define SHENG_CPU_MASK_SHED_A710_2 0x9Fu
 
 struct sheng_gold_shed_state {
     uint8_t active;
@@ -169,7 +171,7 @@ struct sheng_gold_shed_state {
 
 static inline uint32_t sheng_gold_shed_update(
     struct sheng_gold_shed_state *st,
-    int enabled,
+    unsigned shed_mode,
     int ready,
     int framing,
     uint32_t d2_busy_pm,
@@ -179,28 +181,32 @@ static inline uint32_t sheng_gold_shed_update(
     uint64_t dt_ns)
 {
     if (!st) return SHENG_CPU_MASK_ALL;
-    if (!enabled || !ready || pressure_level >= 3u) {
+    if (shed_mode == 0u || !ready || pressure_level >= 3u) {
         st->active = 0u;
         st->hold_ns = 0ull;
         return SHENG_CPU_MASK_ALL;
     }
+    const uint8_t level = shed_mode >= 2u ? 2u : 1u;
+    const uint32_t target_mask = (level >= 2u) ? SHENG_CPU_MASK_SHED_A710_2 : SHENG_CPU_MASK_SHED_A710_1;
     if (!st->active) {
         if (framing && d2_busy_pm >= 500u && (d2_clipped || d1_hot_cores >= 3u)) {
-            st->active = 1u;
+            st->active = level;
             st->hold_ns = 1000000000ull;
-            return SHENG_CPU_MASK_SHED_A710;
+            return target_mask;
         }
         return SHENG_CPU_MASK_ALL;
     }
-    /* Stay latched while active framing keeps Prime X3 busy even after cpu5-6 drop to 0 pm
-     * (d1_hot_cores drops 4 -> <= 2); release after 1.0 s grace once framing or X3 load stops. */
+    /* Stay latched while active framing keeps Prime X3 busy even after parked A710 core(s) drop to 0 pm;
+     * release after 1.0 s grace once framing or X3 load stops. */
     if (framing && d2_busy_pm >= 400u) {
+        st->active = level;
         st->hold_ns = 1000000000ull;
-        return SHENG_CPU_MASK_SHED_A710;
+        return target_mask;
     }
     if (st->hold_ns > dt_ns) {
+        st->active = level;
         st->hold_ns -= dt_ns;
-        return SHENG_CPU_MASK_SHED_A710;
+        return target_mask;
     }
     st->active = 0u;
     st->hold_ns = 0ull;

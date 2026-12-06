@@ -3,17 +3,19 @@ Prefer Prime X3 (CPU 7) for foreground/critical/active GPU render threads on PSE
   into CPU 7 private bound_runq (`th_sheng_prime_runq_enqueued`) so idle Gold 3-6 cannot
   steal them from shared `pset_clutch_root`, with safe offline/derecommend drain in both
   `sched_clutch_processor_queue_shutdown` and `sched_edge_processor_queue_shutdown`.
-- Protect role >= 3 threads on CPU 7 against <= BASEPRI_FOREGROUND (Server/C2/Worker)
-  timeshare-decayed preemption (including cross-priority `processor_setrun` IPI on verified
-  `SCHED_STIR_POT` prime takeover) while preserving immediate AboveUI/WindowServer & RT preemption.
+- Reserve Prime X3 (CPU 7) for active GPU render threads (role >= 3) while a GPU render lease
+  is active and at least one Gold core is recommended (`sheng_prime_reserved_for_render`): steer
+  WindowServer/critical (role == 2, pri 79) and FG/BG threads onto Gold A715 (CPU 3, 4) in parallel
+  across takeover, idle pick, last_processor, active preemption, and clutch_highest_thread
+  (starvation-free; restores WindowServer -> CPU 7 when no GPU renderer is active).
 - Extend GPU-render TG interactivity floor to FG/IN/DF buckets (`scbg_bucket <= TH_BUCKET_SHARE_DF`).
 - Take over busy Prime X3 before idle-Gold fastpaths (`SCHED_STIR_POT`) and pull stranded
   GPU render threads off Gold via `sched_edge_balance` + `sched_edge_thread_avoid_processor`.
 - Keep E-preferred UT/BG threads on A510 (VDD_APC0) instead of stealing onto
   Gold (VDD_APC1) while an active GPU render lease exists (edge-ep-bg-keep=1).
-- Spill excess role == 0 (non-RT, non-render, non-UI-critical, non-foreground) threads
-  from saturated PSET_AMP_P onto idle A510 (VDD_APC0) while A710 Gold cores are WFI-parked
-  (<= 3 recommended P cores, edge-gold-spill-e=1, rollback 0).
+- Spill excess role == 0 threads from genuinely backed-up PSET_AMP_P (> p_cpus) onto idle A510
+  (VDD_APC0) while A710 Gold core cpu6 (or cpu5-6) is WFI-parked (<= 4 recommended P cores with
+  bit 6 cleared, edge-gold-spill-e=1, rollback 0).
 
 diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 30cf966..9618850 100644
@@ -46,7 +48,7 @@ index 30cf966..9618850 100644
  		/* Only update the pset load average when the pset lock is held */
  		SCHED(update_pset_load_average)(processor->processor_set, 0);
 diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
-index 815dfc5..c9edafd 100644
+index 815dfc5..016ea0d 100644
 --- a/osfmk/kern/sched_clutch.c
 +++ b/osfmk/kern/sched_clutch.c
 @@ -2012,6 +2012,15 @@ sched_clutch_bucket_group_cpu_usage_update(
@@ -107,32 +109,41 @@ index 815dfc5..c9edafd 100644
  	}
  
  	return thread;
-@@ -3576,8 +3604,34 @@ sched_clutch_processor_highest_thread(
+@@ -3576,8 +3604,43 @@ sched_clutch_processor_highest_thread(
  
  	bool prev_thread_is_not_processor_bound = has_prev_thread && (prev_thread->bound_processor == NULL);
  	bool prev_thread_is_processor_bound = has_prev_thread && (prev_thread->bound_processor != NULL);
 +	int effective_bound_pri = bound_pri;
 +#if __AMP__ && CONFIG_SCHED_EDGE
 +	if (sheng_edge_gpu_render_boost != 0 &&
-+	    sheng_edge_prime_cpu >= 0 && processor->cpu_id == sheng_edge_prime_cpu &&
++	    sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
++	    processor->cpu_id == sheng_edge_prime_cpu &&
 +	    processor->processor_set->pset_type == PSET_AMP_P) {
++		processor_set_t pset = processor->processor_set;
++		const uint64_t rec_gold = pset->recommended_bitmask & ~(1ULL << sheng_edge_prime_cpu);
++		const bool gold_will_run_clutch = (clutch_pri < BASEPRI_RTQUEUES) &&
++		    (((pset->cpu_state_map[PROCESSOR_IDLE] |
++		       pset->cpu_state_map[PROCESSOR_DISPATCHING] |
++		       pset->pending_AST_URGENT_cpu_mask |
++		       os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed)) & rec_gold) != 0);
++		const int protect_pri = gold_will_run_clutch ? (BASEPRI_RTQUEUES - 1) : BASEPRI_FOREGROUND;
 +		if (bound_runq->count > 0) {
 +			thread_t bound_top = run_queue_peek(bound_runq);
 +			if (bound_top != THREAD_NULL && bound_top->th_sheng_prime_runq_enqueued &&
 +			    sheng_sched_thread_prime_role_ext(bound_top) >= 3u &&
 +			    (!has_prev_thread ||
 +			     (prev_thread->bound_processor == NULL &&
-+			      prev_thread->sched_pri <= BASEPRI_FOREGROUND &&
++			      prev_thread->sched_pri <= protect_pri &&
 +			      sheng_sched_thread_prime_role_ext(prev_thread) < 3u))) {
-+				if (effective_bound_pri < BASEPRI_FOREGROUND) {
-+					effective_bound_pri = BASEPRI_FOREGROUND;
++				if (effective_bound_pri < protect_pri) {
++					effective_bound_pri = protect_pri;
 +				}
 +			}
 +		} else if (prev_thread_is_not_processor_bound &&
-+		    clutch_pri <= BASEPRI_FOREGROUND &&
++		    clutch_pri <= protect_pri &&
 +		    sheng_sched_thread_prime_role_ext(prev_thread) >= 3u) {
 +			/* Keep active GPU render thread pinned on Prime X3 against <= FG clutch candidates
-+			 * (Server/C2/Worker threads run freely on Gold 3-6); AboveUI/WindowServer & RT preempt. */
++			 * (and against non-RT AboveUI/WindowServer when a Gold core is idle or already has a pending AST). */
 +			return prev_thread;
 +		}
 +	}
@@ -143,7 +154,7 @@ index 815dfc5..c9edafd 100644
  		if (root_clutch->scr_thr_count == 0) {
  			goto found_thread;
  		}
-@@ -3587,8 +3641,14 @@ sched_clutch_processor_highest_thread(
+@@ -3587,8 +3650,14 @@ sched_clutch_processor_highest_thread(
  		    (prev_thread_is_processor_bound && sched_clutch_pri_greater_than_tiebreak(prev_thread->sched_pri, bound_runq->highq, processor->first_timeslice))) {
  			goto found_thread;
  		}
@@ -160,7 +171,7 @@ index 815dfc5..c9edafd 100644
  		assert(mode == SCHED_CLUTCH_TRAVERSE_REMOVE_HIERARCHY_ONLY || next_thread != prev_thread);
  	}
  found_thread:
-@@ -3616,6 +3676,21 @@ sched_clutch_processor_enqueue(
+@@ -3616,6 +3685,21 @@ sched_clutch_processor_enqueue(
  	boolean_t       result;
  
  	thread_set_runq_locked(thread, processor);
@@ -182,7 +193,7 @@ index 815dfc5..c9edafd 100644
  	if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
  		sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  		result = sched_clutch_thread_insert(pset_clutch_root, thread, options);
-@@ -3692,12 +3767,43 @@ sched_clutch_processor_bound_count(processor_t processor)
+@@ -3692,12 +3776,43 @@ sched_clutch_processor_bound_count(processor_t processor)
  
  #if !SCHED_TEST_HARNESS
  
@@ -226,7 +237,7 @@ index 815dfc5..c9edafd 100644
  	/* We only need to migrate threads if this is the last active processor in the pset */
  	if (pset->online_processor_count == 0) {
  		while (sched_clutch_root_count(pset_clutch_root) > 0) {
-@@ -3726,6 +3832,13 @@ sched_clutch_processor_queue_remove(
+@@ -3726,6 +3841,13 @@ sched_clutch_processor_queue_remove(
  		 * Thread is on a run queue and we have a lock on
  		 * that run queue.
  		 */
@@ -240,7 +251,7 @@ index 815dfc5..c9edafd 100644
  		if (SCHED_CLUTCH_THREAD_ELIGIBLE(thread)) {
  			sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  			sched_clutch_thread_remove_internal(pset_clutch_root, thread, mach_absolute_time(), SCHED_CLUTCH_BUCKET_OPTIONS_NONE, false);
-@@ -4522,6 +4635,9 @@ sched_edge_processor_queue_shutdown(processor_t processor, struct pulled_thread_
+@@ -4522,6 +4644,9 @@ sched_edge_processor_queue_shutdown(processor_t processor, struct pulled_thread_
  	processor_set_t pset = processor->processor_set;
  	sched_clutch_root_t pset_clutch_root = sched_clutch_processor_root_clutch(processor);
  
@@ -250,7 +261,7 @@ index 815dfc5..c9edafd 100644
  	/* We only need to migrate threads if this is the last active or last recommended processor in the pset */
  	if (pset->online_processor_count == 0 || !pset_is_recommended(pset)) {
  		atomic_bitmap_clear(sched_edge_available_pset_bitmask, pset->pset_id, memory_order_relaxed);
-@@ -4846,6 +4962,19 @@ sched_edge_pset_peek_steal_possible(
+@@ -4846,6 +4971,19 @@ sched_edge_pset_peek_steal_possible(
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		int highest_populated_bucket = lsb_first(populated_queues);
  		if (highest_populated_bucket != -1) {
@@ -270,7 +281,7 @@ index 815dfc5..c9edafd 100644
  			sched_clutch_edge silo_edge =
  			    sched_edge_config_get(silo_id, idle_pset->pset_id, highest_populated_bucket);
  			if (silo_edge.sce_steal_allowed || (silo_id == idle_pset->pset_id)) {
-@@ -4917,6 +5046,19 @@ sched_edge_pset_steal_thread(
+@@ -4917,6 +5055,19 @@ sched_edge_pset_steal_thread(
  		    sched_edge_steal_silo_from_pset_id(silo_id, &steal_from_pset->pset_clutch_root);
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
@@ -290,15 +301,15 @@ index 815dfc5..c9edafd 100644
  			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
  			if ((silo_edge.sce_steal_allowed == false) && (silo_id != idle_pset->pset_id)) {
  				/*
-@@ -5701,6 +5843,37 @@ sched_edge_run_count_incr(thread_t thread)
+@@ -5701,6 +5852,37 @@ sched_edge_run_count_incr(thread_t thread)
   * better place where it would prefer to run.
   * Called on current_processor(), for the current thread, with the pset lock held.
   */
 +#if __AMP__
-+/* R8: When A710 Gold cores (cpu5-6) are WFI-parked (<= 3 recommended P cores: 2xA715 + 1xX3),
-+ * allow excess role == 0 threads (Server/C2/Worker/GC) to overflow from a saturated P pset onto
-+ * idle A510 cores (VDD_APC0) instead of starving on 2 A715 cores, while keeping Render (role 3),
-+ * WindowServer/critical (role 2), and FG (role 1) strictly on P. */
++/* R9: When A710 Gold core cpu6 (or cpu5-6) is WFI-parked (<= 4 recommended P cores with bit 6 cleared),
++ * allow excess role == 0 workers (e.g., C2/GC/chunk builders) to overflow from a genuinely backed-up P pset
++ * (> p_cpus) onto idle A510 cores (VDD_APC0), keeping Render (role 3), WindowServer/critical (role 2),
++ * FG (role 1), and unbacked-up Server/Sound/completion threads on P. */
 +static inline bool
 +sheng_edge_allow_gold_spill_to_e(processor_set_t p_pset, thread_t thread)
 +{
@@ -311,7 +322,7 @@ index 815dfc5..c9edafd 100644
 +	}
 +	const uint64_t rec_mask = os_atomic_load(&p_pset->recommended_bitmask, relaxed);
 +	const int rec_cpus = bit_count(rec_mask);
-+	if (rec_cpus <= 0 || rec_cpus > 3 || (rec_mask & ((1ULL << 5) | (1ULL << 6))) != 0) {
++	if (rec_cpus <= 0 || rec_cpus > 4 || (rec_mask & (1ULL << 6)) != 0) {
 +		return false;
 +	}
 +	if (sheng_sched_thread_prime_role_ext(thread) != 0u) {
@@ -321,14 +332,14 @@ index 815dfc5..c9edafd 100644
 +	if (p_cpus <= 0) {
 +		return false;
 +	}
-+	return os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_BG], relaxed) >= (uint32_t)p_cpus;
++	return os_atomic_load(&p_pset->pset_runnable_depth[TH_BUCKET_SHARE_BG], relaxed) > (uint32_t)p_cpus;
 +}
 +#endif
 +
  static bool
  sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
  {
-@@ -5712,6 +5885,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5712,6 +5894,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  		return false;
  	}
  
@@ -366,7 +377,7 @@ index 815dfc5..c9edafd 100644
  	/*
  	 * On quantum expiry, check the migration bitmask if this thread should be migrated off this core.
  	 * A migration is only recommended if there's also an idle core available that needn't be avoided.
-@@ -5740,7 +5944,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5740,7 +5953,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread) == false &&
  	    preferred_pset->pset_id != processor->processor_set->pset_id &&
  	    edge.sce_migration_allowed == false &&
@@ -380,7 +391,7 @@ index 815dfc5..c9edafd 100644
  		/*
  		 * Thread isn't allowed to be here, according to the edge migration graph.
  		 * Perhaps the thread's priority or boundness or its thread group's preferred
-@@ -5889,9 +6098,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
+@@ -5889,9 +6107,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
   * Called with idle_pset's lock held but drops it before returning.
   */
  static bool
@@ -441,7 +452,7 @@ index 815dfc5..c9edafd 100644
  	pset_unlock(idle_pset);
  
  	/*
-@@ -6259,6 +6518,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6259,6 +6527,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  	/* Look at edge weights to decide the most ideal migration candidate for this thread */
  	selected_pset = sched_edge_migrate_edges_evaluate(preferred_pset, preferred_pset_load, thread);
  
@@ -477,10 +488,10 @@ index 815dfc5..c9edafd 100644
  	if (selected_pset == NULL) {
  		/* The selected_pset has not finished initializing at boot */
 diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
-index b2aae03..f2b311f 100644
+index b2aae03..4419034 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -166,6 +166,305 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
+@@ -166,6 +166,331 @@ TUNABLE_DEV_WRITEABLE(int, safe_fixed_multiplier, "safe_fixed_multiplier", SAFE_
  
  #define         MAX_POLL_QUANTA                 2
  TUNABLE(int, max_poll_quanta, "poll", MAX_POLL_QUANTA);
@@ -715,6 +726,22 @@ index b2aae03..f2b311f 100644
 +}
 +
 +#if __AMP__
++/* R9: While an active GPU render thread (role >= 3) holds a lease and at least one Gold core is
++ * recommended, reserve Prime X3 (CPU 7) for role >= 3 so WindowServer (role == 2, pri 79) and
++ * FG/BG threads execute in parallel on A715 Gold instead of preempting Render and thrashing L1/L2.
++ * Preserves desktop WindowServer -> CPU 7 when no GPU renderer is active, and never blocks RT. */
++static inline bool
++sheng_prime_reserved_for_render(processor_set_t pset, thread_t thread, uint32_t role)
++{
++	if (pset == PROCESSOR_SET_NULL || pset->pset_type != PSET_AMP_P ||
++	    sheng_edge_prime_cpu < 0 || sheng_edge_prime_cpu >= 64 ||
++	    !sheng_edge_gpu_render_boost || thread->sched_pri >= BASEPRI_RTQUEUES || role >= 3u) {
++		return false;
++	}
++	return (pset->recommended_bitmask & ~(1ULL << sheng_edge_prime_cpu)) != 0 &&
++	       sheng_sched_has_active_gpu_render();
++}
++
 +/* Attempt to take over busy Prime X3 (CPU 7) for a role >= 2 thread (active GPU renderer / UI critical)
 + * when CPU 7 is running a strictly lower-priority or equal-priority lower-role non-RT thread. */
 +static inline processor_t
@@ -725,7 +752,8 @@ index b2aae03..f2b311f 100644
 +	sched_options_t *options)
 +{
 +	if (options == NULL || pset->pset_type != PSET_AMP_P || sheng_edge_prime_cpu < 0 || sheng_edge_prime_cpu >= 64 ||
-+	    thread->sched_pri >= BASEPRI_RTQUEUES || thread_prime_role < 2u) {
++	    thread->sched_pri >= BASEPRI_RTQUEUES || thread_prime_role < 2u ||
++	    sheng_prime_reserved_for_render(pset, thread, thread_prime_role)) {
 +		return PROCESSOR_NULL;
 +	}
 +	const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
@@ -762,13 +790,22 @@ index b2aae03..f2b311f 100644
 +#if __AMP__
 +	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
 +		const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
-+		if (sheng_sched_thread_prime_role(thread) != 0u) {
++		const uint32_t role = sheng_sched_thread_prime_role(thread);
++		const bool avoid_prime = (role == 0u) || sheng_prime_reserved_for_render(pset, thread, role);
++		if (!avoid_prime) {
 +			if ((map & prime_bit) != 0) {
 +				return sheng_edge_prime_cpu;
 +			}
 +		} else if ((map & ~prime_bit) != 0) {
-+			/* Keep idle Prime X3 clear for foreground/render threads when a Gold core is idle. */
++			/* Keep idle Prime X3 clear for active GPU render (or FG/critical when idle) when Gold is idle;
++			 * steer WindowServer (role == 2) onto A715 (cpu3-4) ahead of A710 (cpu5). */
 +			map &= ~prime_bit;
++			if (role == 2u) {
++				const uint64_t a715_map = map & ((1ULL << 3) | (1ULL << 4));
++				if (a715_map != 0) {
++					map = a715_map;
++				}
++			}
 +		}
 +	}
 +#else
@@ -786,7 +823,7 @@ index b2aae03..f2b311f 100644
  
  #define         SCHED_POLL_YIELD_SHIFT          4               /* 1/16 */
  int             sched_poll_yield_shift = SCHED_POLL_YIELD_SHIFT;
-@@ -4593,7 +4892,13 @@ processor_setrun(
+@@ -4593,7 +4918,13 @@ processor_setrun(
  		} else if (processor->state == PROCESSOR_DISPATCHING) {
  			processor_set_pending_AST_URGENT(pset, processor, thread, SCHED_AST_URGENT_SET_REASON_SETRUN_PREEMPT);
  		} else if (processor->state == PROCESSOR_RUNNING &&
@@ -801,7 +838,7 @@ index b2aae03..f2b311f 100644
  			ipi_action = eInterruptRunning;
  		}
  	} else {
-@@ -5102,7 +5407,7 @@ choose_processor(
+@@ -5102,7 +5433,7 @@ choose_processor(
  	processor_set_t         starting_pset,
  	processor_t             processor,
  	thread_t                thread,
@@ -810,7 +847,7 @@ index b2aae03..f2b311f 100644
  {
  	processor_set_t pset = starting_pset;
  	processor_set_t nset;
-@@ -5144,6 +5449,29 @@ choose_processor(
+@@ -5144,6 +5475,32 @@ choose_processor(
  					 * that needn't be avoided, don't continue running on the same core.
  					 */
  					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
@@ -819,7 +856,8 @@ index b2aae03..f2b311f 100644
 +						    thread->sched_pri < BASEPRI_RTQUEUES) {
 +							const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
 +							const uint32_t role = sheng_sched_thread_prime_role(thread);
-+							if (role != 0u && processor->cpu_id != sheng_edge_prime_cpu) {
++							const bool prime_reserved = sheng_prime_reserved_for_render(pset, thread, role);
++							if (role != 0u && !prime_reserved && processor->cpu_id != sheng_edge_prime_cpu) {
 +								if ((idle_map & prime_bit) != 0) {
 +									processor = PROCESSOR_NULL;
 +									break;
@@ -831,7 +869,9 @@ index b2aae03..f2b311f 100644
 +									}
 +								}
 +							}
-+							if (role == 0u && processor->cpu_id == sheng_edge_prime_cpu && (idle_map & ~prime_bit) != 0) {
++							if (processor->cpu_id == sheng_edge_prime_cpu &&
++							    ((role == 0u && (idle_map & ~prime_bit) != 0) ||
++							     (prime_reserved && ((idle_map & ~prime_bit) != 0 || thread->sched_pri > BASEPRI_FOREGROUND)))) {
 +								processor = PROCESSOR_NULL;
 +								break;
 +							}
@@ -840,19 +880,45 @@ index b2aae03..f2b311f 100644
  						return processor;
  					}
  				}
-@@ -5216,13 +5544,25 @@ choose_processor(
+@@ -5216,13 +5573,51 @@ choose_processor(
  		/* there shouldn't be a pending AST if the processor is idle */
  		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
  
 +#if __AMP__
 +		const bool pset_has_prime = (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64);
++		const uint64_t prime_bit = pset_has_prime ? (1ULL << sheng_edge_prime_cpu) : 0ULL;
 +		const uint32_t thread_prime_role = pset_has_prime ? sheng_sched_thread_prime_role(thread) : 0u;
-+		/* Gap B fix: for role >= 2 (active GPU renderer / UI critical), prefer taking over busy Prime X3
-+		 * from a lower-role/lower-pri occupant rather than landing on an idle Gold core. */
-+		if (pset_has_prime && thread_prime_role >= 2u && (idle_map & (1ULL << sheng_edge_prime_cpu)) == 0) {
++		const bool prime_reserved = pset_has_prime &&
++		    sheng_prime_reserved_for_render(pset, thread, thread_prime_role);
++		/* Gap B fix: for role >= 2 (active GPU renderer / UI critical when no renderer holds prime),
++		 * prefer taking over busy Prime X3 from a lower-role/lower-pri occupant rather than idle Gold. */
++		if (pset_has_prime && !prime_reserved && thread_prime_role >= 2u && (idle_map & prime_bit) == 0) {
 +			processor_t prime_proc = sheng_try_takeover_prime(pset, thread, thread_prime_role, options);
 +			if (prime_proc != PROCESSOR_NULL) {
 +				return prime_proc;
++			}
++		}
++		/* R9: If Prime X3 is briefly idle while Gold cores are busy with lower-priority work,
++		 * steer WindowServer/AboveUI (> FG) to preempt Gold A715 instead of landing on CPU 7. */
++		if (prime_reserved && thread->sched_pri > BASEPRI_FOREGROUND &&
++		    (idle_map & prime_bit) != 0 && (idle_map & ~prime_bit) == 0) {
++			uint64_t gold_busy = (pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++			    pset->recommended_bitmask & ~prime_bit & ~pset->pending_AST_URGENT_cpu_mask;
++			if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
++				gold_busy &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
++			}
++			bool gold_preemptible = false;
++			for (int gcpu = lsb_first(gold_busy); gcpu >= 0; gcpu = lsb_next(gold_busy, gcpu)) {
++				processor_t gproc = processor_array[gcpu];
++				if (gproc != PROCESSOR_NULL && gproc->current_pri < BASEPRI_RTQUEUES &&
++				    gproc->current_pri < thread->sched_pri) {
++					gold_preemptible = true;
++					break;
++				}
++			}
++			if (gold_preemptible) {
++				idle_map &= ~prime_bit;
++				preferred_idle_map &= ~prime_bit;
 +			}
 +		}
 +#else
@@ -870,7 +936,7 @@ index b2aae03..f2b311f 100644
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			pset->cpu_preferred_last_chosen = cpuid;
-@@ -5234,10 +5574,7 @@ choose_processor(
+@@ -5234,10 +5629,7 @@ choose_processor(
  		 */
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
@@ -882,7 +948,7 @@ index b2aae03..f2b311f 100644
  			if (cpuid >= 0) {
  				processor = processor_array[cpuid];
  				pset->cpu_preferred_last_chosen = cpuid;
-@@ -5248,7 +5585,7 @@ choose_processor(
+@@ -5248,7 +5640,7 @@ choose_processor(
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
@@ -891,18 +957,21 @@ index b2aae03..f2b311f 100644
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
-@@ -5267,13 +5604,30 @@ choose_processor(
+@@ -5267,13 +5659,36 @@ choose_processor(
  			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
  		}
  
 +#if __AMP__
-+		if (pset_has_prime && thread_prime_role == 1u && (active_map & (1ULL << sheng_edge_prime_cpu)) != 0) {
++		if (pset_has_prime && !prime_reserved && thread_prime_role == 1u && (active_map & prime_bit) != 0) {
 +			processor_t prime_proc = processor_array[sheng_edge_prime_cpu];
 +			if (prime_proc != PROCESSOR_NULL && prime_proc->current_pri < BASEPRI_RTQUEUES &&
 +			    prime_proc->current_pri < thread->sched_pri) {
 +				pset->last_chosen = sheng_edge_prime_cpu;
 +				return prime_proc;
 +			}
++		}
++		if (prime_reserved && (active_map & ~prime_bit) != 0) {
++			active_map &= ~prime_bit;
 +		}
 +#endif
 +
@@ -915,9 +984,12 @@ index b2aae03..f2b311f 100644
 -			if (cpri < lowest_priority) {
 +			if (cpri < lowest_priority
 +#if __AMP__
-+			    || (pset_has_prime && thread_prime_role == 0u && cpri == lowest_priority &&
-+			        lp_processor != PROCESSOR_NULL &&
-+			        lp_processor->cpu_id == sheng_edge_prime_cpu && cpuid != sheng_edge_prime_cpu)
++			    || (pset_has_prime && cpri == lowest_priority && lp_processor != PROCESSOR_NULL &&
++			        ((thread_prime_role == 0u &&
++			          lp_processor->cpu_id == sheng_edge_prime_cpu && cpuid != sheng_edge_prime_cpu) ||
++			         (prime_reserved && thread_prime_role == 2u &&
++			          (cpuid == 3 || cpuid == 4) &&
++			          lp_processor->cpu_id != 3 && lp_processor->cpu_id != 4)))
 +#endif
 +			    ) {
  				lowest_priority = cpri;

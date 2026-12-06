@@ -941,15 +941,15 @@ static int ackThermalPolicyTest() {
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 800}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800); // 76% of 2016 = 1532.16 -> 1324.8 MHz on mock LUT
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1651200); // 83% of 2016 = 1673.28 -> 1651.2 MHz on mock LUT
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200); // 100% below 98 C
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);   // 86 C < 95 C -> turbo active
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
 
-    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 61% (1229.76 -> 1094.4 MHz on mock LUT).
+    // 3. X3 hits 95 C -> drops turbo immediately to 2956.8 MHz, d0 sheds to 67% (1350.72 -> 1324.8 MHz on mock LUT).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 10);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1094400);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1324800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     gWindows[2][0x20 / 4] = 154;
@@ -1097,13 +1097,13 @@ static int eHeadroomPolicyTest() {
         return snapshot();
     };
 
-    // 1a. At p_hot=86 C with <= 1 hot Gold core & unclipped d2 -> d0 caps at 76% (1363.2 MHz),
+    // 1a. At p_hot=86 C with <= 1 hot Gold core & unclipped d2 -> d0 caps at 83% (1536.0 MHz on mock LUT),
     //     d1 stays full 2803.2 MHz, and d2 gets true single-Gold-burst 3187.2 MHz turbo!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     gIncrementSubmitOnSleep = true;
     std::string text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 12);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1363200);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1536000);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
@@ -1242,15 +1242,13 @@ static int goldShedPolicyTest() {
     CHECK(gRecCoreCalls.load() == 0u);
     CHECK(lineFor(text, "version=").find("gold_shed=0 rec_mask=0xff") != std::string::npos);
 
-    // 2. Once armcpu_cpu_init_completed == 1, 4 hot Gold cores during framing immediately parks A710 (cpu5-6 -> 0x9f)
-    //    STRICTLY outside gLock.
+    // 2. Default mode 1: once armcpu_cpu_init_completed == 1, 4 hot Gold cores during framing parks ONLY cpu6
+    //    (1xA710 -> 0xbf) STRICTLY outside gLock, stays latched with ZERO redundant calls, AND never lets d1 leak to 2803 MHz!
     armcpu_cpu_init_completed = 1;
-    // Start a clean governor loop with persistent state across windows!
     std::vector<std::array<uint32_t, 8>> seq;
-    // 3 windows: 4 hot Gold cores + framing -> enters 0x9f (1 call)
     for (int i = 0; i < 3; ++i) seq.push_back({100, 100, 100, 950, 950, 950, 950, 950});
-    // 20 windows: cpu5-6 parked to 0, d2 unclipped -> MUST stay latched at 0x9f with ZERO redundant calls!
-    for (int i = 0; i < 20; ++i) seq.push_back({400, 300, 200, 950, 450, 0, 0, 950});
+    // 20 windows: cpu6 parked to 0, only 1 hot Gold core (d1HotCores == 1) -> stays 0xbf AND d1 stays capped <= 2323.2 MHz!
+    for (int i = 0; i < 20; ++i) seq.push_back({400, 300, 200, 950, 450, 300, 0, 950});
     gBusySchedule = seq;
     gSleepCalls = 0;
     gSleepGated = false;
@@ -1258,8 +1256,28 @@ static int goldShedPolicyTest() {
     text = snapshot();
     CHECK(!gRecCoreSawLockHeld.load());
     CHECK(gRecCoreCalls.load() == 1u);
-    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710);
-    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0x9f") != std::string::npos);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
+
+    // 2b. Mode 2 (edge-gold-lmh-shed=2): parks both A710 cores (cpu5-6 -> 0x9f, gold_shed=2).
+    cleanup();
+    setupFullLuts();
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    gGoldShedBootArg = 2;
+    sheng_cpufreq_probe();
+    seq.clear();
+    for (int i = 0; i < 3; ++i) seq.push_back({100, 100, 100, 950, 950, 950, 950, 950});
+    for (int i = 0; i < 10; ++i) seq.push_back({400, 300, 200, 950, 450, 0, 0, 950});
+    gBusySchedule = seq;
+    gSleepCalls = 0;
+    gSleepGated = false;
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(!gRecCoreSawLockHeld.load());
+    CHECK(gRecCoreCalls.load() == 1u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_2);
+    CHECK(lineFor(text, "version=").find("gold_shed=2 rec_mask=0x9f") != std::string::npos);
 
     // 3. Exit grace: stay 0x9f for 500 ms after d2 drops < 400, then restore 0xff after crossing 1.0 s!
     cleanup();
@@ -1303,7 +1321,7 @@ static int goldShedPolicyTest() {
     };
     // After 3 sleeps complete and worker pauses at sleep #4, 3 windows have executed!
     for (size_t i = 0; i < 3; ++i) stepAndWait(i + 1);
-    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710 && gRecCoreCalls.load() == 1u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1 && gRecCoreCalls.load() == 1u);
     gThermalPressureLevel = 3;
     {
         std::unique_lock<std::mutex> guard(gSleepMutex);
@@ -1345,7 +1363,7 @@ static int goldShedPolicyTest() {
     gSleepGated = false;
     try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
     text = snapshot();
-    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
     // If d2 clips while goldShed is active, immediately drop back to 2956.8 MHz even with d2-shed-turbo=1.
@@ -1357,13 +1375,13 @@ static int goldShedPolicyTest() {
     gWindows[2][0x20 / 4] = 130; // clipped at 2496 MHz
     seq.clear();
     for (int i = 0; i < 3; ++i) seq.push_back({100, 100, 100, 950, 950, 950, 950, 950});
-    for (int i = 0; i < 3; ++i) seq.push_back({100, 100, 100, 950, 950, 0, 0, 950});
+    for (int i = 0; i < 3; ++i) seq.push_back({100, 100, 100, 950, 950, 300, 0, 950});
     gBusySchedule = seq;
     gSleepCalls = 0;
     gSleepGated = false;
     try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
     text = snapshot();
-    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
 

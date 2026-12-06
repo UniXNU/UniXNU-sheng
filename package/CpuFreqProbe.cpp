@@ -217,7 +217,7 @@ bool gBoostEnabled;
 bool gMemBcmEnabled = true;
 bool gThermalLegacy = false;
 bool gEShedEnabled = true;
-bool gGoldShedEnabled = true;
+unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 uint32_t gD1LmhCapKHz = 2323200u;
@@ -826,7 +826,7 @@ void governorThread(void *, wait_result_t) {
         const bool schedReady = ready[0] && ready[1] && ready[2] && kCpus == 8 &&
             &sched_perfcontrol_update_recommended_cores && armInitDone;
         const uint32_t wantRecMask = sheng_gold_shed_update(
-            &goldShedSt, (gGoldShedEnabled && !gThermalLegacy) ? 1 : 0, schedReady ? 1 : 0,
+            &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
             framing ? 1 : 0, (uint32_t)busy[2], d2Clipped ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns);
         for (unsigned d = 0; d < 3; ++d) {
@@ -884,8 +884,9 @@ void governorThread(void *, wait_result_t) {
             // while >= 2 Gold cores are active never delivers 3187 MHz, only lifts Gold voltage/clocks
             // (2592 -> 2707 MHz) and trips HW LMh clipping d2 down to 2227-2477 MHz. Reserve 3187.2 MHz
             // for true <= 1 Gold core bursts (rollback via cpufreq-d1-lmh-cap=0).
-            const bool d2ShedTurboOk = gD2ShedTurbo && goldShedSt.active && !d2Clipped &&
-                cpuBusy[5] < 50u && cpuBusy[6] < 50u;
+            const bool shedCoresQuiet = (goldShedSt.active >= 2u)
+                ? (cpuBusy[5] < 50u && cpuBusy[6] < 50u) : (cpuBusy[6] < 50u);
+            const bool d2ShedTurboOk = gD2ShedTurbo && goldShedSt.active && !d2Clipped && shedCoresQuiet;
             const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && framing &&
                 ((d1HotCores >= 2u && !d2ShedTurboOk) || (goldShedSt.active && d2Clipped)));
             const bool boostAllowed = gBoostEnabled && l.hasBoost &&
@@ -922,7 +923,7 @@ void governorThread(void *, wait_result_t) {
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
-                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc);
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active ? 1 : 0);
                 if (d1Cap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
@@ -1012,7 +1013,8 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     const uint64_t ageNs = s.sequence && nowNs >= s.sampleNs ? nowNs - s.sampleNs : 0;
     const uint32_t recMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
-    const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710) ? 1u : 0u;
+    const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
+        ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     size_t n = (size_t)snprintf(out, capacity,
         "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u gold_shed=%u rec_mask=0x%x\n",
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
@@ -1110,7 +1112,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     const bool haveD1CapArg = PE_parse_boot_argn("cpufreq-d1-lmh-cap", &d1LmhCapMHz, sizeof(d1LmhCapMHz));
     gThermalLegacy = (thermalLegacy != 0);
     gEShedEnabled = (eShedEn != 0);
-    gGoldShedEnabled = (goldShedEn != 0);
+    gGoldShedMode = goldShedEn > 2u ? 2u : goldShedEn;
     gD2ShedTurbo = (d2ShedTurbo != 0);
     if (!haveD1CapArg) {
         gD1LmhCapKHz = 2323200u;
