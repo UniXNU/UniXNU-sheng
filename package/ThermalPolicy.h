@@ -131,19 +131,18 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     unsigned d1_hot_cores,
     int32_t p_hot_mc)
 {
-    if (!enabled || !framing || d2_busy_pm < 750u || non_turbo_max_khz < 2000000u)
+    if (!enabled || !framing || d2_busy_pm < 500u || non_turbo_max_khz < 2000000u)
         return non_turbo_max_khz;
     uint32_t base = cap_khz ? cap_khz : 2323200u;
     if (base < 2188800u) base = 2188800u;
     if (base > non_turbo_max_khz) base = non_turbo_max_khz;
+    const uint32_t tighter = base > 2188800u ? 2188800u : base;
 
-    if (d2_clipped) {
-        const uint32_t tighter = base > 2188800u ? 2188800u : base;
+    if (d2_clipped || d1_hot_cores >= 3u) {
         return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
     }
-    if (d1_hot_cores >= 3u) {
-        if (p_hot_mc != THERMAL_NONE && p_hot_mc >= 88000) {
-            const uint32_t tighter = base > 2188800u ? 2188800u : base;
+    if (d1_hot_cores >= 2u) {
+        if (p_hot_mc != THERMAL_NONE && p_hot_mc >= 85000) {
             return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
         }
         return base;
@@ -226,7 +225,7 @@ static inline struct sheng_gpu_dcvs_decision sheng_gpu_dcvs_decide(
     int wake_boost)
 {
     struct sheng_gpu_dcvs_decision out = {cur, 0u, down, 0};
-    if (sum_ns && (sum_busy * 100ull > sum_ns * 75ull || run_ns >= 32000000ull || display_bound)) {
+    if (sum_ns && (sum_busy * 100ull > sum_ns * 85ull || run_ns >= 32000000ull || display_bound)) {
         out.want = top_level;
         out.reason = 1u;
     } else {

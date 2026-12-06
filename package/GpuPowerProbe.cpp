@@ -1936,7 +1936,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
     unsigned down = 0, hold = 0;
-    unsigned span = bootArg("gpu-dcvs-span", 1);
+    unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
     if (span > kGpuSpanMax) span = kGpuSpanMax;
     const unsigned keep = span > 1 ? kGpuKeep : 1;

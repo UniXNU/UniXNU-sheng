@@ -724,7 +724,7 @@ void governorThread(void *, wait_result_t) {
     bool fastPoll = false;
     ShengThermalBoostSnapshot lastValidTsnap = {};
     bool haveLastValidTsnap = false;
-    uint64_t d1ClipHoldNs = 0;
+    uint64_t d1ClipHoldNs = 0, d1ActiveHoldNs = 0;
     for (;;) {
         IOSleep(fastPoll ? 8 : 16);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
@@ -809,8 +809,11 @@ void governorThread(void *, wait_result_t) {
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
         else d1ClipHoldNs = d1ClipHoldNs > ns ? d1ClipHoldNs - ns : 0;
         const bool d2Clipped = d2ClippedNow || d1ClipHoldNs > 0;
+        if (framing && busy[2] >= 500u) d1ActiveHoldNs = 250000000ull;
+        else d1ActiveHoldNs = d1ActiveHoldNs > ns ? d1ActiveHoldNs - ns : 0;
+        const uint32_t d1EffD2Busy = (framing && d1ActiveHoldNs > 0 && busy[2] < 500u) ? 500u : (uint32_t)busy[2];
         unsigned d1HotCores = 0;
-        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 850u) ++d1HotCores;
+        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -862,7 +865,12 @@ void governorThread(void *, wait_result_t) {
                 // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.
                 while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;
             }
-            const bool boostAllowed = gBoostEnabled && l.hasBoost &&
+            // On SM8550 VDD_APC1 is shared by d1 (4xGold) and d2 (1xX3): voting d2 3187.2 MHz turbo
+            // while >= 2 Gold cores are active never delivers 3187 MHz, only lifts Gold voltage/clocks
+            // (2592 -> 2707 MHz) and trips HW LMh clipping d2 down to 2227-2477 MHz. Reserve 3187.2 MHz
+            // for true <= 1 Gold core bursts (rollback via cpufreq-d1-lmh-cap=0).
+            const bool d2MultiGoldRailBlock = (!gThermalLegacy && d == 2 && gD1LmhCapKHz && framing && d1HotCores >= 2u);
+            const bool boostAllowed = gBoostEnabled && l.hasBoost && !d2MultiGoldRailBlock &&
                 boostAdmitted(d, thermNowNs, stateKHz, w.voted >= 0 ? w.votedKHz : 0,
                               &sheng_thermal_boost_snapshot ? &tsnap : nullptr, tsnapHave);
             const uint64_t boostBusyMin = (!gThermalLegacy && d == 2) ? 750ull : 900ull;
@@ -895,7 +903,7 @@ void governorThread(void *, wait_result_t) {
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
-                    (uint32_t)busy[2], d2Clipped ? 1 : 0, d1HotCores, pHotMc);
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc);
                 if (d1Cap < l.khz[nonTurboMax]) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;

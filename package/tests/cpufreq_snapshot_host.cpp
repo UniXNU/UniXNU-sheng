@@ -1062,28 +1062,39 @@ static int eHeadroomPolicyTest() {
         return snapshot();
     };
 
-    // 1a. At p_hot=86 C with <= 2 hot Gold cores & unclipped d2 -> d0 caps at 76% (1363.2 MHz), d1 stays full 2803.2 MHz!
+    // 1a. At p_hot=86 C with <= 1 hot Gold core & unclipped d2 -> d0 caps at 76% (1363.2 MHz),
+    //     d1 stays full 2803.2 MHz, and d2 gets true single-Gold-burst 3187.2 MHz turbo!
     native_thermal_now[1] = 86000;
     native_thermal_now[2] = 86000;
     gIncrementSubmitOnSleep = true;
-    std::string text = runN({950, 950, 950, 950, 950, 100, 100, 950}, 12);
+    std::string text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 12);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 1363200);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2803200);
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
 
-    // 1b. With >= 3 hot Gold cores at 86 C during active framing -> d1 anti-overvoltage cap trims d1 to 2323.2 MHz!
-    text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 2);
+    // 1b. With 2 hot Gold cores at cool 80 C -> d1 trims to 2323.2 MHz AND d2 blocks phantom 3187.2 MHz
+    //     (holds clean 2956.8 MHz nonTurboMax so shared VDD_APC1 never lifts Gold into LMh)!
+    native_thermal_now[1] = 80000;
+    native_thermal_now[2] = 80000;
+    text = runN({950, 950, 950, 950, 800, 100, 100, 600}, 2);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
-    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
 
-    // 1c. When d2 is HW-clipped (2515.2 MHz < 2956.8 * 0.98), d1 steps down immediately to 2188.8 MHz (never below!).
+    // 1c. With >= 3 hot Gold cores (or 2 hot Gold cores at >= 85 C) -> d1 steps down to 2188.8 MHz floor!
+    text = runN({950, 950, 950, 950, 950, 950, 100, 950}, 2);
+    CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
+
+    // 1d. When d2 is HW-clipped (2515.2 MHz < 2956.8 * 0.98) even with 1 Gold core -> d1 caps at 2188.8 MHz!
     gWindows[2][0x20 / 4] = 131;
     text = runN({950, 950, 950, 950, 100, 100, 100, 950}, 2);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2188800);
     gWindows[2][0x20 / 4] = 154;
 
     // 2. At p_hot=95 C with 4 hot Gold cores -> d0 caps at 61% (1228.8 MHz), d1 caps at 2188.8 MHz (framing),
-    //    d2 drops boost cleanly to 2956.8 MHz.
+    //    d2 holds clean 2956.8 MHz (boost=0).
     native_thermal_now[2] = 95000;
     text = runN({950, 950, 950, 950, 950, 950, 950, 950}, 12);
     gIncrementSubmitOnSleep = false;
@@ -1092,9 +1103,14 @@ static int eHeadroomPolicyTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2956800);
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
 
-    // 3. Default boostResumeC=92 C: cooling to 91 C resumes X3 turbo cleanly.
+    // 3. Default boostResumeC=92 C: cooling to 91 C during active framing with <= 1 hot Gold core
+    //    resumes X3 turbo cleanly (whereas >= 2 hot Gold cores stays at 2956.8 MHz to prevent phantom VDD_APC1 rail lift).
     native_thermal_now[2] = 91000;
-    text = runN({100, 100, 100, 950, 950, 950, 950, 950}, 1);
+    gIncrementSubmitOnSleep = true;
+    text = runN({100, 100, 100, 950, 950, 950, 950, 950}, 3);
+    CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
+    text = runN({100, 100, 100, 950, 100, 100, 100, 950}, 3);
+    gIncrementSubmitOnSleep = false;
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 1);
 
     // 4. PR #171 TRAPPING (3) still clamps d0 immediately to gEFloorKHz (768 MHz).
