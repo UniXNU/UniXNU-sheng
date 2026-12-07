@@ -2,7 +2,7 @@ workflows:
   ipados27-package:
     name: iPadOS 27 Package
     max_build_duration: 120
-    instance_type: mac_mini_m4
+    instance_type: mac_mini_m2
     environment:
       vars:
         OS_PROFILE: "27"
