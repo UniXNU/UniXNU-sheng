@@ -1,0 +1,140 @@
+workflows:
+  ipados27-package:
+    name: iPadOS 27 Package
+    max_build_duration: 360
+    instance_type: mac_mini_m4
+    environment:
+      vars:
+        OS_PROFILE: "27"
+        INIT_DATA: "true"
+      xcode: "27.2"
+    scripts:
+      - name: Checkout UniXNU core
+        script: |
+          git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
+          cd UniXNU
+          git checkout 47657585ad2b357de7d544e7bd94057d0cef6c13
+          git submodule update --init --recursive
+      - name: Checkout uefi-sheng
+        script: |
+          git clone --recursive https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          cd uefi-sheng
+          git checkout e0dcc1144a02979a356271fa620bddb945475460
+          git submodule update --init --recursive
+      - name: Install tools
+        script: |
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
+          done
+      - name: Platform seed
+        script: |
+          if [ -z "$UNIXNU_UNIQUE_CHIP_ID" ]; then
+            echo 'Set UNIXNU_UNIQUE_CHIP_ID in Codemagic environment variables'
+            exit 1
+          fi
+          if ! [[ "$UNIXNU_UNIQUE_CHIP_ID" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits'
+            exit 1
+          fi
+      - name: Fetch Wi-Fi sources
+        script: |
+          cd device
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root = pathlib.Path('drivers/Ath12kWifi')
+          lock = json.loads((root / 'tools/source-lock.json').read_text())
+          for name in ('linux', 'freebsd'):
+              source = lock[name]
+              target = root / 'deps' / name
+              if not target.is_dir():
+                  subprocess.run(['git', 'init', '-q', str(target)], check=True)
+                  subprocess.run(['git', '-C', str(target), 'remote', 'add', 'origin', source['url']], check=True)
+              for attempt in range(3):
+                  result = subprocess.run(['git', '-C', str(target), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', source['commit']])
+                  if result.returncode == 0:
+                      break
+                  if attempt == 2:
+                      result.check_returncode()
+                  print('Locked source fetch retry', attempt + 1, flush=True)
+              subprocess.run(['git', '-C', str(target), 'checkout', '-q', '--detach', source['commit']], check=True)
+              subprocess.run(['git', '-C', str(target), 'sparse-checkout', 'set', '--no-cone', *source['paths']], check=True)
+          PY
+          bash drivers/Ath12kWifi/tools/fetch-sources.sh
+      - name: Verify prelink kit
+        script: |
+          cd UniXNU
+          git submodule update --init kits/XnuPrelink
+          test "$(git -C kits/XnuPrelink rev-parse HEAD)" = 34c80648e10bb08c13c44502e165fab37342049f
+          python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
+      - name: Prepare firmware inputs
+        script: |
+          cd device
+          python3 scripts/extract-files.py
+      - name: Guard macOS-only pager close hook
+        script: |
+          cd UniXNU
+          git submodule update --init --recursive -- drivers/Adreno740
+          python3 ../device/scripts/guard-adreno-pager-close.py .
+      - name: Verify selected component sources
+        script: |
+          cd UniXNU
+          git submodule update --init --recursive -- drivers/RamBlock drivers/QcomGeniSpi
+          git submodule status -- drivers/RamBlock drivers/QcomGeniSpi
+          test -f drivers/RamBlock/NativeRamBlock.cpp
+          test -f drivers/QcomGeniSpi/GeniSpi.h
+          python3 unixnu fetch -D ../device sm8550 IOStorageFamily IOHIDFamily
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          specs = {
+              'RamBlock': ('https://github.com/UniXNU/RamBlock.git', '00a6e5dd6bb1709e817e13daec7986308cfb6d0f'),
+              'QcomGeniSpi': ('https://github.com/UniXNU/QcomGeniSpi.git', 'eac47baefe6a5d2368a70351e6ad1b6361bedbe2'),
+          }
+          for name, (url, commit) in specs.items():
+              target = pathlib.Path('out/feeds') / (name + '-' + commit[:8])
+              if not (target / '.git').is_dir():
+                  subprocess.run(['git', 'clone', '--filter=blob:none', '--no-checkout', url, str(target)], check=True)
+              subprocess.run(['git', '-C', str(target), 'fetch', '--depth', '1', 'origin', commit], check=True)
+              subprocess.run(['git', '-C', str(target), 'checkout', '-q', '--detach', commit], check=True)
+              print(name, target, commit, flush=True)
+          PY
+          python3 unixnu status --json -D ../device
+          python3 - <<'PY'
+          import pathlib
+          required = {
+              'RamBlock': 'build modules must contain RamBlock/NativeRamBlock.cpp',
+              'QcomGeniSpi': 'build modules must contain QcomGeniSpi/GeniSpi.h',
+          }
+          roots = [pathlib.Path('out/feeds')]
+          for name, why in required.items():
+              matches = [p for root in roots if root.exists() for p in root.rglob(name + '*') if p.is_dir()]
+              print(name, [str(p) for p in matches])
+              if not any((p / ('NativeRamBlock.cpp' if name == 'RamBlock' else 'GeniSpi.h')).is_file() for p in matches):
+                  raise SystemExit(why)
+          PY
+      - name: Package
+        script: |
+          cd device
+          export UNIXNU_UNIQUE_CHIP_ID
+          export INIT_DATA=true
+          export OS_PROFILE=27
+          args=(--os "$OS_PROFILE" --uefi ../uefi-sheng \
+            --local-module RamBlock=../UniXNU/out/feeds/RamBlock-00a6e5dd \
+            --local-module QcomGeniSpi=../UniXNU/out/feeds/QcomGeniSpi-eac47bae)
+          if [ "$INIT_DATA" = true ]; then
+            args+=(--init-data)
+          fi
+          scripts/package.sh "${args[@]}"
+      - name: List outputs
+        script: |
+          find UniXNU/out/sheng -type f \( -name 'boot.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' \) 2>/dev/null || true
+    artifacts:
+      - UniXNU/out/sheng/*/*/boot/boot.img
+      - UniXNU/out/sheng/*/*/payload/payload.img
+      - UniXNU/out/sheng/*/*/kernel/kernel.macho
+      - UniXNU/out/sheng/*/*/package.manifest.json
+    triggering:
+      events:
+        - manual
