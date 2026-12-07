@@ -7,9 +7,8 @@ workflows:
       vars:
         OS_PROFILE: "27"
         INIT_DATA: "true"
-        # Community-shared 32-bit platform seed from UniXNU-sheng issue #158.
-        # Used only to validate the build; replace with your own device SN for real use.
-        UNIXNU_UNIQUE_CHIP_ID: "0b471fb5"
+        # Device cpuid read from fastboot on sheng 9732b499: 0x000004378c4f0b6e
+        UNIXNU_UNIQUE_CHIP_ID: "8c4f0b6e"
       xcode: "27.2"
     scripts:
       - name: Checkout UniXNU core
