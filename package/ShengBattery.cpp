@@ -16,9 +16,13 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <libkern/crypto/sha2.h>
@@ -27,6 +31,15 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
+}
+
+extern "C" {
+volatile int32_t sheng_battery_ac_connected = -1;
+// Weak default so standalone builds work with kern.unixnu_charge_limit while allowing a central policy controller to override.
+volatile uint32_t sheng_charge_limit_pct __attribute__((weak)) = 0u;
+extern volatile uint32_t sheng_pm_settings_mask __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern void sheng_power_policy_set_ac(int connected) __attribute__((weak_import));
 }
 
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
@@ -51,12 +64,26 @@ extern "C" {extern volatile int32_t native_battery_stats[16];}
 extern "C" {volatile int32_t native_battery_raw[10];}
 // The charger as the firmware reports it (-1 no reading): [0] USB online, [1] USB type, [2] adapter type, [3] the board's adapter type,
 // [4] input current limit mA, [5] the most the port offers mA, [6] USB mV, [7] USB mA, [8] battery status, [9] charge type, [10] thermal
-// level, [11] charge current mA, [12] adapter watts, [13] bits: 0 cell 1 authenticated, 1 cell 2, 2 PD adapter authenticated, 3 input
-// suspended (each with bit +8 set when read), [14] limit sets | tries << 8 | port type << 16, [15] last limit result
+// level, [11] charge current mA, [12] adapter watts, [13] flags: bits 0..4 (cell1 auth, cell2 auth, PD auth, input suspend, smart_chg != 0)
+// with valid bits 8..12, bits 16..23 charge_limit_pct, bit 24 smart_chg active, bit 25 faulted, bits 26..27 smart_chg_mode, bits 28..31
+// BmSmartChg read-back low nibble; [14] limit sets | tries << 8 | port type << 16, [15] last limit result
 extern "C" {volatile int32_t native_charger_stats[16];}
 extern "C" {volatile int32_t native_charger_auth_stats[32];}
 
+#define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
+
 namespace {
+// Bit positions shared with the board power-policy bitmask when present.
+constexpr uint32_t kPmBitAcConnected = 1u << 16;
+inline uint32_t readChargeLimitPct() {
+    return __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE);
+}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+constexpr uint32_t kPmBitWakeOnAc = 1u << 2;
+inline bool wakeOnAcEnabled() {
+    return &sheng_pm_settings_mask ? ((__atomic_load_n(&sheng_pm_settings_mask, __ATOMIC_ACQUIRE) & kPmBitWakeOnAc) != 0u) : true;
+}
+#endif
 // The keyboard thread only writes atomics. This service and its event source live for the platform lifetime.
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
@@ -85,8 +112,17 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t ringHead = 0, ringCount = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false;
+    int lastExternal = -1;  // the external power last published, -1 before a first reading
     uint32_t refreshes = 0;
     ShengBattmgr bm;
+    ShengAcDebounce acDebounce;
+    IOTimerEventSource *acDebounceTimer = nullptr;
+    bool acDebounceArmed = false;
+    bool serialPublished = false, lastChargeFaulted = false;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
+#endif
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
@@ -153,9 +189,48 @@ class ShengBattery : public IOPMPowerSource {
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    bool ucsiExplicitlyDisconnected() {
+        uint32_t generation = 0, status = 0;
+        if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
+        return ((status >> 19) & 1u) == 0;
+    }
+
+    static void acDebounceAction(OSObject *owner, IOTimerEventSource *) {
+        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+        if (!self) return;
+        self->acDebounceArmed = false;
+        if (self->wasUp && self->acDebounce.drop_pending) {
+            sheng_battmgr_refresh(&self->bm, 0);
+            self->pump();
+        }
+    }
+
+    void syncChargeLimit() {
+        static const char kModeOff[] SHENG_BAT_DC = "off";
+        static const char kModeNav[] SHENG_BAT_DC = "nav";
+        static const char kModeGlobal[] SHENG_BAT_DC = "global";
+        const uint32_t limit = readChargeLimitPct();
+        sheng_battmgr_set_charge_limit(&bm, limit);
+        const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
+        const uint8_t activePct = bm.charge_suspended_by_us ? bm.smart_chg_applied_pct : 0u;
+        const uint32_t rb = ((bm.valid >> BmSmartChg) & 1u) ? (uint32_t)bm.value[BmSmartChg] : 0xffffffffu;
+        if (activeMode != lastSmartChgMode || activePct != lastSmartChgPct) {
+            lastSmartChgMode = activeMode;
+            lastSmartChgPct = activePct;
+            const char *mode = activeMode == 2 ? kModeGlobal : activeMode == 1 ? kModeNav : kModeOff;
+            IOLog("sheng battery: smart_chg %s %u%% rb=0x%x\n", mode, (unsigned)activePct, rb);
+        }
+        const bool faulted = bm.charge_limit_faulted != 0;
+        if (faulted && !lastChargeFaulted) {
+            IOLog("sheng battery: smart_chg %u%% fault res=%d rb=0x%x\n",
+                  (unsigned)bm.charge_limit_pct, (int)bm.suspend_result, rb);
+        }
+        lastChargeFaulted = faulted;
+    }
+
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
@@ -184,72 +259,184 @@ class ShengBattery : public IOPMPowerSource {
         if (symbol) setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
         OSSafeReleaseNULL(symbol);
     }
+    void string(const char *key, const char *value) {
+        const OSSymbol *symbol = OSSymbol::withCString(key);
+        OSString *str = OSString::withCString(value);
+        if (symbol && str) setPSProperty(symbol, str);
+        OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
+    }
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
-        for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1 ? bm.value[fields[i]] : -999999;
-        native_battery_raw[7] = (int32_t)bm.valid;
+        for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
+        native_battery_raw[7] = (int32_t)(bm.valid & 0xffffffffu);
         native_battery_raw[8] = bm.last_timeout;
+        native_battery_raw[9] = (int32_t)(bm.valid >> 32);
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
-        if (qcom_dwc3_vbus && (bm.valid >> BmUsbOnline) & 1) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
+        if (qcom_dwc3_vbus && (bm.valid >> BmUsbOnline) & 1u) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
         for (unsigned i = 0; i < 13; ++i)
-            native_charger_stats[i] = (bm.valid >> charger[i]) & 1 ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
-        static const int bits[4] = {BmAuthentic, BmSlaveAuthentic, BmPdVerified, BmInputSuspend};
-        int32_t flags = 0;
-        for (unsigned i = 0; i < 4; ++i)
-            if ((bm.valid >> bits[i]) & 1) flags |= (bm.value[bits[i]] != 0) << i | 1 << (i + 8);
-        native_charger_stats[13] = flags;
+            native_charger_stats[i] = (bm.valid >> charger[i]) & 1u ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
+        static const int bits[5] = {BmAuthentic, BmSlaveAuthentic, BmPdVerified, BmInputSuspend, BmSmartChg};
+        uint32_t flags = 0;
+        for (unsigned i = 0; i < 5; ++i)
+            if ((bm.valid >> bits[i]) & 1u)
+                flags |= ((bm.value[bits[i]] != 0) ? (1u << i) : 0u) | (1u << (i + 8));
+        flags |= ((uint32_t)bm.charge_limit_pct & 0xffu) << 16;
+        if (bm.charge_suspended_by_us) flags |= 1u << 24;
+        if (bm.charge_limit_faulted) flags |= 1u << 25;
+        flags |= ((uint32_t)bm.smart_chg_mode & 0x3u) << 26;
+        if ((bm.valid >> BmSmartChg) & 1u) flags |= ((uint32_t)bm.value[BmSmartChg] & 0xfu) << 28;
+        native_charger_stats[13] = (int32_t)flags;
         native_charger_stats[14] = (int32_t)(bm.limit_sets | bm.limit_tries << 8 | (uint32_t)(bm.limit_port & 0xff) << 16);
         native_charger_stats[15] = bm.limit_result;
     }
     void publish() {
+        syncChargeLimit();
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        int debouncedExternal = s.external;
+        const int debounceState = sheng_battmgr_ac_debounce(
+            &acDebounce, s.external_known, s.external,
+            ucsiExplicitlyDisconnected() ? 1 : 0, chargeNowMs(), &debouncedExternal);
+        const bool acPendingDrop = debounceState == BmAcDebouncePending;
+        if (acPendingDrop) {
+            if (!acDebounceArmed && acDebounceTimer) {
+                acDebounceArmed = true;
+                acDebounceTimer->setTimeoutMS(SHENG_AC_DEBOUNCE_STEP_MS);
+            }
+            s.external = debouncedExternal;
+            if (s.external) {
+                s.warn = 0;
+                s.critical = 0;
+            }
+        } else if (acDebounceArmed && acDebounceTimer) {
+            acDebounceArmed = false;
+            acDebounceTimer->cancelTimeout();
+        }
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
-            setExternalChargeCapable(s.external);
+            if (!acPendingDrop) setExternalChargeCapable(s.external && !s.charge_inhibited);
             // macOS powerd reads AppleRawExternalConnected to decide whether displayed capacity may rise while charging.
             flag("AppleRawExternalConnected", s.external);
+            __atomic_store_n(&sheng_battery_ac_connected, s.external ? 1 : 0, __ATOMIC_RELEASE);
+            if (sheng_power_policy_set_ac) {
+                sheng_power_policy_set_ac(s.external ? 1 : 0);
+            } else if (&sheng_pm_settings_mask) {
+                if (s.external)
+                    __atomic_fetch_or(&sheng_pm_settings_mask, kPmBitAcConnected, __ATOMIC_RELEASE);
+                else
+                    __atomic_fetch_and(&sheng_pm_settings_mask, ~kPmBitAcConnected, __ATOMIC_RELEASE);
+            }
         }
-        if (s.external_known && s.status_known) setIsCharging(s.charging);
+        if (s.external_known && s.status_known && !acPendingDrop) {
+            setIsCharging(s.charging);
+            flag("FullyCharged", s.fully_charged);
+        }
+        setAtWarnLevel(s.warn);
         setAtCriticalLevel(s.critical);
         setCurrentCapacity((unsigned)s.percent);
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
         if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
-        setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
-                                    : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
-        if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
+        if (!acPendingDrop) {
+            setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
+                                        : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
+            setAdapterInfo(s.external ? (s.adapter_watts > 0 ? s.adapter_watts : 1) : 0);
+        }
+        if (!serialPublished) {
+            if (const OSSymbol *ser = OSSymbol::withCString("SHENG-BAT-0001")) {
+                setSerial(const_cast<OSSymbol *>(ser));
+                ser->release();
+                serialPublished = true;
+            }
+        }
+        string(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
+        number("PermanentFailureStatus", 0);
+        if (s.max_capacity_percent > 0) number("MaximumCapacityPercent", s.max_capacity_percent);
         number("InstantAmperage", s.current_ma);
         if (s.temperature_valid) number("Temperature", s.temperature);
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
-        OSDictionary *adapter = OSDictionary::withCapacity(5);
-        if (adapter) {
-            OSNumber *family = OSNumber::withNumber(s.adapter_family, 32);
-            if (family) {adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, family); family->release();}
-            if (s.external) {
-                OSNumber *w = OSNumber::withNumber((unsigned long long)s.adapter_watts, 32), *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32),
-                         *ma = OSNumber::withNumber((unsigned long long)s.adapter_ma, 32);
-                if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
-                if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
-                if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
+        if (OSDictionary *bdata = OSDictionary::withCapacity(8)) {
+            const auto putNum = [&](const char *k, int64_t v) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                if (n) {bdata->setObject(k, n); n->release();}
+            };
+            if (s.design_mah > 0) putNum("DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) {
+                putNum("NominalChargeCapacity", s.full_mah);
+                putNum("FullChargeCapacity", s.full_mah);
             }
-            const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
-            if (key) setPSProperty(key, adapter);
+            putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
+            putNum("PermanentFailureStatus", 0);
+            putNum("StateOfCharge", s.percent);
+            const OSSymbol *key = OSSymbol::withCString("BatteryData");
+            if (key) setPSProperty(key, bdata);
             OSSafeReleaseNULL(key);
-            adapter->release();
+            bdata->release();
+        }
+        if (!acPendingDrop) {
+            static const char kChargerData[] SHENG_BAT_DC = "ChargerData";
+            static const char kIsCharging[] SHENG_BAT_DC = "IsCharging";
+            static const char kNotChargingReason[] SHENG_BAT_DC = "NotChargingReason";
+            static const char kSlowChargingReason[] SHENG_BAT_DC = "SlowChargingReason";
+            if (OSDictionary *cdata = OSDictionary::withCapacity(4)) {
+                const auto putNum = [&](const char *k, uint32_t v) {
+                    OSNumber *n = OSNumber::withNumber((unsigned long long)v, 32);
+                    if (n) {cdata->setObject(k, n); n->release();}
+                };
+                const uint32_t notChargingReason = (!s.external || s.charging) ? 0u : (s.charge_inhibited ? 0x400000u : 0x1u);
+                putNum(kIsCharging, s.charging ? 1u : 0u);
+                putNum(kNotChargingReason, notChargingReason);
+                putNum(kSlowChargingReason, 0u);
+                const OSSymbol *key = OSSymbol::withCString(kChargerData);
+                if (key) setPSProperty(key, cdata);
+                OSSafeReleaseNULL(key);
+                cdata->release();
+            }
+        }
+        if (!acPendingDrop) {
+            OSDictionary *adapter = OSDictionary::withCapacity(5);
+            if (adapter) {
+                OSNumber *family = OSNumber::withNumber(s.adapter_family, 32);
+                if (family) {adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, family); family->release();}
+                if (s.external) {
+                    OSNumber *w = OSNumber::withNumber((unsigned long long)s.adapter_watts, 32), *mv = OSNumber::withNumber((unsigned long long)s.adapter_mv, 32),
+                             *ma = OSNumber::withNumber((unsigned long long)s.adapter_ma, 32);
+                    if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
+                    if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
+                    if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
+                }
+                const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+                if (key) setPSProperty(key, adapter);
+                OSSafeReleaseNULL(key);
+                adapter->release();
+            }
         }
         native_battery_stats[1] = s.percent; native_battery_stats[2] = s.voltage_mv; native_battery_stats[3] = s.current_ma;
         native_battery_stats[4] = s.temperature;
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
-        native_battery_stats[10] = (bm.valid >> BmUsbType) & 1 ? bm.value[BmUsbType] : -1;
+        native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery)
+        // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.
+        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+            if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, 1)) {
+                constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
+                constexpr UInt32 kSetValue = kIOPMSetValue;
+                root->receivePowerNotification(s.external ? (kAcNotify | kSetValue) : kAcNotify);
+                IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
+            }
+        }
+#endif
+        const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
+        (void)change;
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
             // The properties are in place before anyone finds the service.
@@ -257,6 +444,22 @@ class ShengBattery : public IOPMPowerSource {
             registerService();
             native_battery_stats[0] = 4;
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // Plugging or unplugging power counts as a user action (ShengBattmgr.h). powerd gets the request before the source change,
+        // so the battery's shorter display sleep does not dim a display whose cable the user just moved.
+        if (change != BmPowerSame) {
+            const int wakeOnAc = wakeOnAcEnabled() ? 1 : 0;
+            const int panelOff = (&native_legacy_panel_off &&
+                                  __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
+            if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
+                if (IOPMrootDomain *root = IOService::getPMRootDomain())
+                    root->requestUserActive(this, change == BmPowerConnected ? "sheng power connected" : "sheng power disconnected");
+                IOLog("sheng battery: power %s, user activity requested\n", change == BmPowerConnected ? "connected" : "disconnected");
+            } else {
+                IOLog("sheng battery: power %s, wake-on-ac disabled while panel off\n", change == BmPowerConnected ? "connected" : "disconnected");
+            }
+        }
+#endif
         updateStatus();
     }
     void counters() {
@@ -301,6 +504,11 @@ class ShengBattery : public IOPMPowerSource {
             if (__atomic_exchange_n(&self->channelLost, 0u, __ATOMIC_ACQ_REL)) {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
+                if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
+                self->acDebounceArmed = false;
+                self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                self->lastSmartChgMode = self->lastSmartChgPct = 0;
+                self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
@@ -312,6 +520,7 @@ class ShengBattery : public IOPMPowerSource {
             if (up && !before) {
                 const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
                 if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
+                self->syncChargeLimit();
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
@@ -323,14 +532,20 @@ class ShengBattery : public IOPMPowerSource {
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
+                if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
+                self->acDebounceArmed = false;
+                self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                self->lastSmartChgMode = self->lastSmartChgPct = 0;
+                self->lastChargeFaulted = false;
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
         }
         const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
-        if (self->wasUp && attached >= 0) {
-            sheng_battmgr_keyboard(&self->bm, attached);
+        if (self->wasUp) {
+            if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
+            self->syncChargeLimit();
             self->pump();
         }
         for (;;) {
@@ -385,6 +600,7 @@ class ShengBattery : public IOPMPowerSource {
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp) return;
+        self->syncChargeLimit();
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
         sender->setTimeoutMS(kRefreshMs);
@@ -397,10 +613,17 @@ class ShengBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
+        sheng_battmgr_ac_debounce_init(&acDebounce);
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
+        uint32_t chargeLimit = 0;
+        if (PE_parse_boot_argn("charge-limit", &chargeLimit, sizeof chargeLimit) &&
+            chargeLimit >= SHENG_BATTMGR_CHARGE_LIMIT_MIN && chargeLimit <= SHENG_BATTMGR_CHARGE_LIMIT_MAX &&
+            __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&sheng_charge_limit_pct, chargeLimit, __ATOMIC_RELEASE);
+        }
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
@@ -413,9 +636,12 @@ public:
         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer || loop->addEventSource(inbox) != kIOReturnSuccess ||
+        acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
+        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer || !acDebounceTimer ||
+            loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
-            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess)
+            loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess ||
+            loop->addEventSource(acDebounceTimer) != kIOReturnSuccess)
             return false;
         native_battery_stats[0] = 1;
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
@@ -449,6 +675,12 @@ extern "C" void sheng_battery_start(void) {
 // Nonblocking handoff; PMIC requests stay on the battery work loop and share its one-request queue.
 extern "C" void sheng_battery_keyboard_attached(int attached) {
     __atomic_store_n(&gKeyboardAttached, attached ? 1 : 0, __ATOMIC_RELEASE);
+    IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
+    if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Nonblocking poke when kern.unixnu_charge_limit changes at runtime so the work loop evaluates immediately.
+extern "C" void sheng_battery_charge_limit_refresh(void) {
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
 }
