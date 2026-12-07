@@ -43,7 +43,7 @@ workflows:
           fi
       - name: Fetch Wi-Fi sources
         script: |
-          cd device
+          cd "$CM_BUILD_DIR"
           python3 - <<'PY'
           import json, pathlib, subprocess
           root = pathlib.Path('drivers/Ath12kWifi')
@@ -73,13 +73,14 @@ workflows:
           python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
       - name: Prepare firmware inputs
         script: |
-          cd device
-          python3 scripts/extract-files.py
+          python3 "$CM_BUILD_DIR/scripts/extract-files.py"
       - name: Guard macOS-only pager close hook
         script: |
+          # Codemagic clones the device repo into $CM_BUILD_DIR, not device/.
+          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
           cd UniXNU
           git submodule update --init --recursive -- drivers/Adreno740
-          python3 ../device/scripts/guard-adreno-pager-close.py .
+          python3 "$CM_BUILD_DIR/scripts/guard-adreno-pager-close.py" .
       - name: Verify selected component sources
         script: |
           cd UniXNU
@@ -87,7 +88,7 @@ workflows:
           git submodule status -- drivers/RamBlock drivers/QcomGeniSpi
           test -f drivers/RamBlock/NativeRamBlock.cpp
           test -f drivers/QcomGeniSpi/GeniSpi.h
-          python3 unixnu fetch -D ../device sm8550 IOStorageFamily IOHIDFamily
+          python3 unixnu fetch -D "$CM_BUILD_DIR" sm8550 IOStorageFamily IOHIDFamily
           python3 - <<'PY'
           import json, pathlib, subprocess
           specs = {
@@ -102,7 +103,7 @@ workflows:
               subprocess.run(['git', '-C', str(target), 'checkout', '-q', '--detach', commit], check=True)
               print(name, target, commit, flush=True)
           PY
-          python3 unixnu status --json -D ../device
+          python3 unixnu status --json -D "$CM_BUILD_DIR"
           python3 - <<'PY'
           import pathlib
           required = {
@@ -118,7 +119,7 @@ workflows:
           PY
       - name: Package
         script: |
-          cd device
+          cd "$CM_BUILD_DIR"
           export UNIXNU_UNIQUE_CHIP_ID
           export INIT_DATA=true
           export OS_PROFILE=27
