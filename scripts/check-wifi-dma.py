@@ -9,7 +9,13 @@ import subprocess
 root = Path(__file__).resolve().parents[1]
 source = (root / 'package/WifiProbe.cpp').read_text()
 storage = (root / 'drivers/ShengUfs/NativeUfs.cpp').read_text()
-blocks = int(re.search(r'kExtraBlocks = (\d+), kBlock = 2U << 20', storage)[1])
+m_blocks = re.search(r'kExtraBlocks = (\d+), kBlock = 2U << 20', storage)
+if m_blocks:
+    blocks = int(m_blocks[1])
+else:
+    m_mib = re.search(r'uint32_t dmaMiB = (\d+);', storage)
+    assert m_mib, 'Could not determine default Wi-Fi DMA window size from NativeUfs.cpp'
+    blocks = (int(m_mib[1]) + 1) // 2
 production = 'constexpr unsigned kArenaBlocks' + source.split('constexpr unsigned kArenaBlocks', 1)[1].split('uint64_t pNowNs()', 1)[0]
 out = root / 'build/wifi-dma'
 out.mkdir(exist_ok=True)

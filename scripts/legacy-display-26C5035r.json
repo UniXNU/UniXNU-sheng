@@ -2016,6 +2016,7 @@
   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
   "_native_legacy_set_refresh_properties": "0xfffffe000ac329d0",
   "_native_legacy_swap_info_dispatch": "0xfffffe000ac2e8a0",
+  "_native_legacy_relbufinfo_notify_dispatch": "0xfffffe000ac2e780",
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
