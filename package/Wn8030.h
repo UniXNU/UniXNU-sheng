@@ -145,44 +145,53 @@ void wn8030_touchpad_census(struct wn8030_census *census, const uint8_t in[WN803
 /* The census of every report wn8030_touchpad_report has processed (one caller thread; the boot log reads it without a lock). */
 extern struct wn8030_census native_keyboard_census;
 
-/* The touchpad as a pointer, for a system without a driver for touchpad collections (macOS takes only Apple's own trackpads and HID
- * pointers): one finger moves the pointer, two or more scroll, the click is the left button and with two fingers down the right one.
- * A click keeps the button it began as until it ends, however many fingers are down by then: one press is one button. Movement is
- * taken between two reports with the same touching contacts only, so a finger that came, went or was replaced does not jump.
- * `touchpad` is a report wn8030_touchpad_report has already processed (palms lifted); its Y grows away from the user. `out` gets a pointer report: the
- * ID, the buttons, X and Y as signed 16-bit counts, then the vertical and horizontal scroll steps as signed bytes. Returns its length,
- * or 0 when nothing changed. */
-#define WN8030_POINTER_ID 0x1au
-#define WN8030_POINTER_REPORT 8u
 /* The bucket of a gap between two touchpad reports (wn8030_gap_bucket): under 10, 20, 30, 45, 60, 100, 250 ms, then the rest. */
 #define WN8030_GAP_BUCKETS 8u
-struct wn8030_pointer {
-    uint8_t fingers, buttons;
-    uint8_t click;                            /* the button the click held now began as (0: none held) */
-    uint8_t ids[WN8030_TOUCHPAD_FINGERS];     /* the touching fingers' contact ids, ascending */
-    int32_t x, y;            /* where the finger (or the fingers' centre) was */
-    int32_t move_x, move_y;  /* motion not yet sent, in controller counts */
-    int32_t scroll_x, scroll_y;
-    uint32_t at_ms;          /* when the report before arrived (wn8030_pointer_report_at) */
-    /* The timing record (wn8030_pointer_report_at): touchpad reports, pointer reports sent, touches the pause rule restarted, and
-     * the gaps before reports that follow one with a finger down, by wn8030_gap_bucket. */
-    uint32_t reports, sent, restarts;
-    uint32_t gaps[WN8030_GAP_BUCKETS];
-};
-unsigned wn8030_gap_bucket(uint32_t ms);
-unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
-                               uint8_t out[WN8030_POINTER_REPORT]);
-/* The same with the report's arrival time in milliseconds (any origin; the count may wrap). A report more than
- * WN8030_POINTER_GAP_MS after the one before starts from where the fingers are, like a new touch, and drops what was pending: the
- * controller can keep a finger's contact id across a lift and the next touch, and when the report of the lift is lost the touch
- * would read as one leap from where the finger lifted to where it landed. While a finger moves, reports come about every 13 ms. */
 #define WN8030_POINTER_GAP_MS 60u
-unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
-                                  uint8_t out[WN8030_POINTER_REPORT]);
+unsigned wn8030_gap_bucket(uint32_t ms);
 
 /* The reports that release every key, consumer usage and finger (input gated off). */
 void wn8030_release_reports(uint8_t keyboard[WN8030_KEYBOARD_REPORT], uint8_t consumer[WN8030_CONSUMER_REPORT],
                             uint8_t touchpad[WN8030_TOUCHPAD_REPORT]);
+
+/* Native Apple Multitouch trackpad framing (MTCompactV7, report ID 0x31) for macOS: assembles 1..8-finger PTP hybrid packets,
+ * maps controller contacts onto slot IDs 1..15, retires contacts that jump across the pad after > 60 ms, and appends a 4-byte
+ * empty convergence frame whenever the last touching contact lifts with no button held. */
+#define WN8030_MT_ID 0x31u
+#define WN8030_MT_SLOTS 15u
+#define WN8030_MT_MAX_FINGERS 8u
+#define WN8030_MT_MAX_REPORT 144u
+#define WN8030_MT_MAX_OUT 3u
+#define WN8030_MT_JUMP_COUNTS 300
+#define WN8030_MT_STAGE_TIMEOUT_MS 8u
+
+struct wn8030_mt_slot {
+    uint8_t active, contact_id, touching;
+    uint16_t x, y;
+};
+struct wn8030_mt_finger {
+    uint8_t contact_id;
+    uint16_t x, y;
+};
+struct wn8030_mt {
+    struct wn8030_mt_slot slots[WN8030_MT_SLOTS];
+    struct wn8030_mt_finger staged[WN8030_MT_MAX_FINGERS];
+    uint8_t staged_count, staged_packets_left, staged_buttons;
+    uint32_t staged_at_ms;
+    uint8_t buttons, fingers_down, ts_started;
+    /* The slots the last frame sent lifted (state 7): a landing contact takes another while one is free. */
+    uint16_t retired_last;
+    uint32_t at_ms, last_ts21;
+    uint32_t reports, sent, restarts, wide;
+    uint32_t gaps[WN8030_GAP_BUCKETS];
+};
+struct wn8030_mt_batch {
+    unsigned count;
+    uint32_t length[WN8030_MT_MAX_OUT];
+    uint8_t data[WN8030_MT_MAX_OUT][WN8030_MT_MAX_REPORT];
+};
+unsigned wn8030_mt_report(struct wn8030_mt *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
+                          struct wn8030_mt_batch *out);
 
 #ifdef __cplusplus
 }
