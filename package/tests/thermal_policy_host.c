@@ -227,6 +227,39 @@ static void test_gold_shed_policy(void)
     assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 0, 0, 2u, 0u, 1ull) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 1000000000ull);
 
+    /* Adaptive Stage-2 exit-grace decay: alternating d2_busy < 400 and >= 400 while unclipped
+     * MUST keep decaying stage2_hold_ns and relax 0x9Fu -> 0xBFu at 1.5 s total without freezing,
+     * while continuous 1.0 s exit grace still restores 0xFFu cleanly. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.stage2_clip_armed == 1u);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.stage2_hold_ns == 1500000000ull && st.hold_ns == 1000000000ull);
+    /* 800 ms at d2_busy=390 (< 400): both hold_ns (200 ms left) and stage2_hold_ns (700 ms left) decay. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 390u, 0, 0, 2u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.hold_ns == 200000000ull && st.stage2_hold_ns == 700000000ull);
+    /* 200 ms at d2_busy=450 unclipped: hold_ns refreshes to 1.0 s, stage2_hold_ns decays to 500 ms. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 450u, 0, 0, 2u, 0u, 200000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.hold_ns == 1000000000ull && st.stage2_hold_ns == 500000000ull);
+    /* 499 ms + 1 ms at d2_busy=390: reaches 1.5 s total unclipped -> relaxes cleanly 0x9Fu -> 0xBFu! */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 390u, 0, 0, 2u, 0u, 499000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.stage2_hold_ns == 1000000ull);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 390u, 0, 0, 2u, 0u, 1000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.active == 1u && st.stage2_hold_ns == 0ull && st.hold_ns == 500000000ull);
+    /* Refresh hold back to 1.0 s before testing full 1.0 s Stage-1 -> 0xFFu exit grace. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 0, 0, 2u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.active == 1u && st.hold_ns == 1000000000ull);
+
+    /* Continuous 1.0 s !framing exit grace from fresh Stage-2 still restores 0xFFu directly at 1.0 s. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 950u, 1, 1, 3u, 0u, 800000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.stage2_hold_ns == 1500000000ull && st.hold_ns == 1000000000ull);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull) == SHENG_CPU_MASK_SHED_A710_2);
+    assert(st.active == 2u && st.hold_ns == 400000000ull && st.stage2_hold_ns == 900000000ull);
+    assert(sheng_gold_shed_update(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 400000000ull) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u && st.hold_ns == 0ull && st.stage2_hold_ns == 0ull);
+    /* Re-enter Stage-1 for the Stage-1 exit grace check below. */
+    assert(sheng_gold_shed_update(&st, 1u, 1, 1, 900u, 0, 0, 3u, 0u, 16000000ull) == SHENG_CPU_MASK_SHED_A710_1);
+
     /* Exit grace: !framing decays 1.0 s hold smoothly; full 1.0 s decay restores 0xFFu. */
     assert(sheng_gold_shed_update(&st, 1u, 1, 0, 100u, 0, 0, 0u, 0u, 600000000ull) == SHENG_CPU_MASK_SHED_A710_1);
     assert(st.active == 1u && st.hold_ns == 400000000ull);

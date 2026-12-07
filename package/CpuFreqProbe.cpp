@@ -939,7 +939,9 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
                     while (want > 0 && l.khz[want] > d0Cap && (!gEFloorKHz || l.khz[want - 1] >= gEFloorKHz)) --want;
-                    if (want < prevWant && (d2Clipped || d2SevereClip || pLmhActive)) thermalUrgent = true;
+                    if ((want < prevWant || (want < cur[d] && curKHz > d0Cap)) &&
+                        (d2Clipped || d2SevereClip || pLmhActive))
+                        thermalUrgent = true;
                 }
             }
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
@@ -951,7 +953,7 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
                     while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= d1Floor) --want;
-                    if (want < prevWant) thermalUrgent = true;
+                    if (want < prevWant || (want < cur[d] && curKHz > d1Cap)) thermalUrgent = true;
                 }
             }
             if (want > cur[d]) {

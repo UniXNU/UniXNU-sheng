@@ -300,9 +300,19 @@ static inline uint32_t sheng_gold_shed_update(
         st->stage2_hold_ns = 0ull;
         return SHENG_CPU_MASK_SHED_A710_1;
     }
-    /* Framing or X3 load dropped: decay 1.0 s exit grace before restoring 0xFFu. */
+    /* Framing or X3 load dropped: decay 1.0 s exit grace before restoring 0xFFu.
+     * In adaptive mode 1, keep decaying Stage-2 hold during exit grace so alternating
+     * d2_busy < 400 / >= 400 unclipped intervals cannot freeze 0x9Fu -> 0xBFu relaxation. */
     st->stage2_clip_armed = 0u;
     st->stage2_clip_ns = 0ull;
+    if (shed_mode == 1u && st->active >= 2u) {
+        if (st->stage2_hold_ns > dt_ns) {
+            st->stage2_hold_ns -= dt_ns;
+        } else {
+            st->active = 1u;
+            st->stage2_hold_ns = 0ull;
+        }
+    }
     if (st->hold_ns > dt_ns) {
         st->hold_ns -= dt_ns;
         return (st->active >= 2u) ? SHENG_CPU_MASK_SHED_A710_2 : SHENG_CPU_MASK_SHED_A710_1;
