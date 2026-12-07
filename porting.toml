@@ -200,7 +200,7 @@ result = "Boot da1dbd496 recorded 6,680 exact SpringBoard samples with CPU IDs, 
 [[area.evidence]]
 kind = "source"
 reference = "package/ThermalPolicy.h"
-result = "Replaced the unconditional over_any 75% P-cluster cliff with ACK-aligned E-first shedding (d0 82/66/55% above 85/90/95 C or P LMh, never below gEFloorKHz=768 MHz), smooth P/Prime thermal curves (98..106 C and 100..107 C), DDR mem-thermal 90/85 C hysteresis, PR #171 TRAPPING/SLEEPING enforcement with fail-closed stale-snapshot retention, Method 21 native_adreno_submit_count() frame-floor tracking (d0 exempt), non-sticky LMh backoff, and XNU Prime X3 (CPU 7) role-based steering/preemption. Verified by host ASan/UBSan suites check-thermal-policy-host.py, check-cpufreq-snapshot-host.py, and check-thermal-level-host.py."
+result = "Replaced the unconditional over_any 75% P-cluster cliff with ACK-aligned E-first shedding (d0 82/66/55% above 85/90/95 C or P LMh, never below gEFloorKHz=768 MHz) plus efficiency-knee d0 framing caps (1344/1017.6/902.4 MHz when d2_busy >= 500 or Gold-shed latched), d1 LMh anti-overvoltage clip (2323.2/2188.8/2054.4 MHz) and multi-Gold phantom d2 3187.2 MHz vote blocking on shared VDD_APC1, default edge-gold-lmh-shed=1 fixed Stage-1 1-core A710 WFI parking (0xBFu, 3 Gold + 1 Prime; optional adaptive Stage-2 0x9Fu in mode 2), smooth P/Prime thermal curves (98..106 C and 100..107 C), DDR mem-thermal 90/85 C hysteresis, PR #171 TRAPPING/SLEEPING enforcement with fail-closed stale-snapshot retention, native_adreno_submit_count() frame-floor tracking, non-sticky LMh backoff, and XNU Prime X3 (CPU 7) role-based steering/preemption. Verified by host ASan/UBSan suites check-thermal-policy-host.py, check-cpufreq-snapshot-host.py, and check-thermal-level-host.py."
 
 [[area]]
 id = "memory"
@@ -601,7 +601,7 @@ result = "iPadOS 27 build 24A446, same manual sequence in each boot. metal-flow=
 [[area.evidence]]
 kind = "source"
 reference = "package/GpuPowerProbe.cpp"
-result = "Removed the unconditional displayBound -> 680 MHz lock (rollback gpu-dcvs-display-top=1), lowered activeFloor default from level 6 (550 MHz) to level 4 (401 MHz, tunable gpu-dcvs-active-min), tuned ramp thresholds (>75% busy or >=32 ms job -> top, 1.15x up / 0.85x down), and enforced ACK-aligned GPU thermal ceilings (88/92/96 C 2 C hyst + PR #171 TRAPPING/SLEEPING) strictly after floor/touch/wake with fail-closed stale-snapshot retention. Verified by host ASan/UBSan suite check-thermal-policy-host.py."
+result = "Removed the unconditional displayBound -> 680 MHz lock (rollback gpu-dcvs-display-top=1), lowered activeFloor default from level 6 (550 MHz) to level 3 (348 MHz, tunable gpu-dcvs-active-min), smoothed GPU DCVS averaging with gpu-dcvs-span=3 (~50 ms window, rollback 1), tuned ramp thresholds (>75% busy or >=32 ms job -> top, 1.15x up / 0.85x down), and enforced ACK-aligned GPU thermal ceilings (88/92/96 C 2 C hyst + PR #171 TRAPPING/SLEEPING) strictly after floor/touch/wake with fail-closed stale-snapshot retention. Verified by host ASan/UBSan suite check-thermal-policy-host.py."
 
 [[area.evidence]]
 kind = "host"
@@ -1027,6 +1027,12 @@ kind = "source"
 reference = "package/ThermalLevel.cpp"
 result = "Multi-source thermal fusion combines TSENS CPU, GPU, CPUSS and OTHER groups with battery pack temperature (native_battery_stats[4], 42/45/48 C with 1.5 C hysteresis) and charger BmThermalLevel (native_charger_stats[10], 8/12/15 with hysteresis 2), plus 3 s sustained critical overtemp admission (SoC >= 108 C or battery >= 52 C) into THERMAL_LEVEL_SLEEPING. Read-only trip tables and row formats are placed in __DATA_CONST,__const. On macOS, IOPMrootDomain thermal warnings stay at kIOPMThermalLevelNormal (0) through NOMINAL/MODERATE/HEAVY so mTPL updates without triggering ThermalTrap.app popups; only TRAPPING (100) and SLEEPING (110 with kIOPMOverTemp) notify IOPMrootDomain with a 10 s clear hold. Host verification covers scripts/check-thermal-level-host.py under ASan/UBSan and standalone arm64e XNU header compilation. Prior integrated macOS 27.3 hardware testing on Xiaomi Pad 6S Pro (sheng, SM8550) verified multi-source sampling, no ThermalTrap.app false triggers at HEAVY, steady-state temperatures around 62 to 66 C and zero false alarms; this isolated branch has not been separately rebuilt and booted on hardware."
 
+[[area.evidence]]
+kind = "source"
+reference = "package/GpuPowerProbe.cpp"
+result = "Aligned GPU DCVS and thermal policy with ACK curves: removed unconditional display-active top-clock lock, set gpu-dcvs-active-min=3 (348 MHz) and gpu-dcvs-span=3, enforced 88/92/96 C plus #171 TRAPPING/SLEEPING ceilings with fail-closed stale-snapshot retention, and updated ThermalPolicy.h domain curves and VDD_APC1 LMh safeguards; verified under ASan/UBSan."
+
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -1043,7 +1049,7 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 [[area.evidence]]
 kind = "source"
 reference = "patches/xnu-12377/sheng-edge-prime-cpu.patch"
-result = "Defaults edge-prime-cpu=7 (rollback -1), adds lock-free 8-slot seqlock GPU render lease (250 ms), steers non-prime P work onto Gold first, publishes atomic per-CPU 2-bit role from processor_state_update_{from_thread,idle}() for safe same-priority role takeover with SCHED_STIR_POT preemption, and floors active GPU renderers FG interactivity score in sched_clutch.c. Patch applies cleanly across the full XNU 12377 series; concurrent seqlock stress verified by check-thermal-policy-host.py."
+result = "Defaults edge-prime-cpu=7 (rollback -1), adds lock-free 8-slot seqlock GPU render lease (250 ms), pins role >= 3 GPU render threads to Prime CPU 7 bound_runq (with safe drain on both sched_clutch and sched_edge shutdown), steers WindowServer (role == 2) onto A715 Gold cores (CPU 3-4) during active render to prevent Prime preemption, steers UT/BG work onto A510, publishes atomic per-CPU 2-bit role from processor_state_update_{from_thread,idle}() for safe takeover with SCHED_STIR_POT preemption, and floors active GPU renderers DF/FG interactivity score in sched_clutch.c. Patch applies cleanly across the full XNU 12377 series; concurrent seqlock stress verified by check-thermal-policy-host.py."
 
 [[area.evidence]]
 kind = "source"
@@ -1437,6 +1443,12 @@ kind = "source"
 reference = "scripts/check-thermal-level-host.py"
 result = "Host ASan/UBSan suite covering thermal_host.c, backward-compatible thermallevel_host.c, multi-source fusion with hysteresis and 3 s sustained critical hold, and production ThermalLevel.cpp IOPMrootDomain gating, 10 s clear hold, kIOPMOverTemp and sleep gating."
 
+[[area.evidence]]
+kind = "source"
+reference = "package/CpuFreqProbe.cpp"
+result = "Added decoupled native_adreno_submit_count() frame-floor tracking, efficiency-knee d0 framing caps, d1 LMh anti-overvoltage clip, multi-Gold phantom d2 3187.2 MHz vote blocking, and default edge-gold-lmh-shed=1 fixed Stage-1 0xBFu A710 WFI derecommendation; verified by check-cpufreq-snapshot-host.py and check-thermal-policy-host.py under ASan/UBSan."
+
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -1467,7 +1479,7 @@ result = "dyld cache iOS 26.5, 4261 images, 83 subcaches; 1208 SMSTART SM and 12
 [[area.evidence]]
 kind = "source"
 reference = "patches/xnu-12377/sheng-edge-prime-cpu.patch"
-result = "Updated XNU 12377 Prime X3 (CPU 7) scheduler patch: default edge-prime-cpu=7, lock-free 8-slot seqlock GPU render lease, atomic per-CPU 2-bit role published from processor_state_update_{from_thread,idle}() for safe same-priority takeover with SCHED_STIR_POT, and TH_BUCKET_SHARE_FG interactivity floor in sched_clutch.c. Patch series applies cleanly across xnu-12377; concurrent seqlock verified under ASan/UBSan."
+result = "Updated XNU 12377 Prime X3 (CPU 7) scheduler patch: default edge-prime-cpu=7, lock-free 8-slot seqlock GPU render lease, Prime CPU 7 bound_runq pinning for role >= 3 GPU render threads (drained safely in sched_clutch and sched_edge shutdown), WindowServer (role == 2) A715 steering during active render, atomic per-CPU 2-bit role published from processor_state_update_{from_thread,idle}() for safe takeover with SCHED_STIR_POT, and TH_BUCKET_SHARE_DF/FG interactivity floor in sched_clutch.c. Patch series applies cleanly across xnu-12377; concurrent seqlock verified under ASan/UBSan."
 
 [[area.evidence]]
 kind = "host"
