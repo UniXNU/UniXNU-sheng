@@ -30,6 +30,64 @@ static uint8_t *load(const char *path, uint32_t *size)
     return p;
 }
 
+/* A touchpad report with n fingers pressed (slots 0..n-1, state 7) and the contact count `count`. */
+static void swipe_report(uint8_t r[21], uint8_t count, unsigned n, const uint16_t x[], const uint16_t y[], const uint8_t id[])
+{
+    memset(r, 0, WN8030_TOUCHPAD_REPORT);
+    r[0] = WN8030_TOUCHPAD_ID;
+    for (unsigned f = 0; f < n; ++f) {
+        uint8_t *p = r + 2 + 6 * f;
+        p[0] = 7; p[1] = id[f];
+        p[2] = (uint8_t)x[f]; p[3] = (uint8_t)(x[f] >> 8);
+        p[4] = (uint8_t)y[f]; p[5] = (uint8_t)(y[f] >> 8);
+    }
+    r[20] = count;
+}
+
+struct v7_contact {
+    int32_t mt_x, mt_y;
+    uint8_t finger, state, major, minor, size, pressure, slot_id, flags, orientation;
+};
+
+struct v7_frame {
+    uint8_t button, flags;
+    uint32_t ts21;
+    unsigned count;
+    struct v7_contact c[15];
+};
+
+static int unpack_v7(const uint8_t *buf, uint32_t len, struct v7_frame *out)
+{
+    memset(out, 0, sizeof *out);
+    if (len < 4 || buf[0] != 0x31 || (len - 4) % 9 != 0) return 0;
+    const unsigned n = (len - 4) / 9;
+    if (n > 15) return 0;
+    const uint32_t hdr = (uint32_t)buf[1] | (uint32_t)buf[2] << 8 | (uint32_t)buf[3] << 16;
+    out->button = (uint8_t)(hdr & 1u);
+    out->flags = (uint8_t)((hdr >> 1) & 3u);
+    out->ts21 = (hdr >> 3) & 0x1fffffu;
+    out->count = n;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t *p = buf + 4 + 9 * i;
+        const uint32_t ux = (uint32_t)p[0] | ((uint32_t)(p[1] & 0x1fu) << 8);
+        const uint32_t uy = ((uint32_t)(p[1] >> 5) & 0x07u) | ((uint32_t)p[2] << 3) | ((uint32_t)(p[3] & 0x03u) << 11);
+        const int32_t sx = ux & 0x1000u ? (int32_t)ux - 0x2000 : (int32_t)ux;
+        const int32_t sy = uy & 0x1000u ? (int32_t)uy - 0x2000 : (int32_t)uy;
+        out->c[i].mt_x = sx * 2;
+        out->c[i].mt_y = sy * 2 + 5000;
+        out->c[i].finger = (uint8_t)((p[3] >> 2) & 0x07u);
+        out->c[i].state = (uint8_t)((p[3] >> 5) & 0x07u);
+        out->c[i].major = p[4];
+        out->c[i].minor = p[5];
+        out->c[i].size = p[6];
+        out->c[i].pressure = p[7];
+        out->c[i].slot_id = (uint8_t)(p[8] & 0x0fu);
+        out->c[i].flags = (uint8_t)((p[8] >> 4) & 1u);
+        out->c[i].orientation = (uint8_t)(p[8] >> 5);   /* Linux hid-magicmouse: (tdata[8] >> 5) - 4, so 4 is no angle */
+    }
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t out[1 + WN8030_DATA_COMMAND_BYTES];
@@ -166,184 +224,220 @@ int main(int argc, char **argv)
         printf("CHUNKS %u CODE %u\n", count, fw_code);
         free(fw);
     }
-    {   /* The touchpad as a pointer (macOS): one finger moves, two scroll, the click is left and with two fingers right. */
-        struct wn8030_pointer st; memset(&st, 0, sizeof st);
-        uint8_t r[WN8030_TOUCHPAD_REPORT], o[WN8030_POINTER_REPORT];
-        memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
-#define FINGER(i, tip, id, x, y) do {uint8_t *f = r + 2 + 6 * (i); f[0] = (tip) ? 7 : 0; f[1] = (id); f[2] = (uint8_t)(x); f[3] = (uint8_t)((x) >> 8); \
-                                     f[4] = (uint8_t)(y); f[5] = (uint8_t)((y) >> 8);} while (0)
-#define S16(p) ((int16_t)((p)[0] | (p)[1] << 8))
-        FINGER(0, 1, 3, 1000, 1000);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);                       /* the first touch does not move */
-        FINGER(0, 1, 3, 1021, 990);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[0] == WN8030_POINTER_ID && S16(o + 2) == 21 && S16(o + 4) == 10 && !o[6] && !o[7]);   /* Y falling by 10: the pointer goes down */
-        FINGER(0, 1, 3, 1022, 990);                                         /* one raw count is visible immediately */
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 1 && S16(o + 4) == 0);
-        FINGER(1, 1, 4, 1500, 990);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);                       /* a second finger does not jump */
-        FINGER(0, 1, 3, 1022, 1090); FINGER(1, 1, 4, 1500, 1090);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 2 && !S16(o + 2) && !S16(o + 4));   /* away from the user by 100: two steps up */
-        r[1] = 1;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);   /* click with two fingers: right */
-        r[1] = 0; FINGER(1, 0, 0, 0, 0);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0 && !S16(o + 2) && !S16(o + 4));
-        r[1] = 1;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 1);   /* click with one finger: left */
+    /* Gap buckets used by ShengTouchpadTiming. */
+    CHECK(wn8030_gap_bucket(0) == 0 && wn8030_gap_bucket(9) == 0 && wn8030_gap_bucket(10) == 1 && wn8030_gap_bucket(19) == 1);
+    CHECK(wn8030_gap_bucket(20) == 2 && wn8030_gap_bucket(29) == 2 && wn8030_gap_bucket(30) == 3 && wn8030_gap_bucket(44) == 3);
+    CHECK(wn8030_gap_bucket(45) == 4 && wn8030_gap_bucket(59) == 4 && wn8030_gap_bucket(60) == 5 && wn8030_gap_bucket(99) == 5);
+    CHECK(wn8030_gap_bucket(100) == 6 && wn8030_gap_bucket(249) == 6 && wn8030_gap_bucket(250) == 7);
+    CHECK(wn8030_gap_bucket(0xffffffffu) == WN8030_GAP_BUCKETS - 1);
+    /* Apple MTCompactV7 (0x31) multi-packet assembler and 1..15 slot state machine. */
+    {
+        struct wn8030_mt mt;
+        struct wn8030_mt_batch b;
+        struct v7_frame f0, f1, f2;
+        uint8_t r[WN8030_TOUCHPAD_REPORT];
 
-        /* One press is one button. A second finger landing during a left click leaves it left; when the click ends and begins
-         * again with both fingers down it is right, and stays right while one of them lifts before the click ends. */
-        FINGER(1, 1, 4, 1500, 1090);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 1);
-        r[1] = 0;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
-        r[1] = 1;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
-        FINGER(1, 0, 0, 0, 0);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 2);
-        FINGER(0, 0, 0, 0, 0);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.buttons == 2);                 /* no finger left, the pad still pressed */
-        r[1] = 0;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
-        r[1] = 2;                                                                        /* the report's second button is the right one */
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 2);
-        r[1] = 0;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && o[1] == 0);
-
-        /* Every one-count sample is sent, including diagonals and a reversal. */
-        memset(&st, 0, sizeof st);
-        FINGER(0, 1, 7, 500, 500);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
-        int total = 0;
-        for (int i = 1; i <= 101; ++i) {
-            FINGER(0, 1, 7, 500 + i, 500 + i);
-            CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT);
-            CHECK(S16(o + 2) == 1 && S16(o + 4) == -1);
-            total += S16(o + 2);
-        }
-        CHECK(total == 101 && st.move_x == 0 && st.move_y == 0);
-        FINGER(0, 1, 7, 600, 602);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -1 && S16(o + 4) == -1);
-        FINGER(0, 1, 7, 597, 605);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == -3 && S16(o + 4) == -3);
-        /* Another contact in the finger's place starts without a jump or a remainder. */
-        FINGER(0, 1, 8, 2500, 100);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.move_x == 0);
-        FINGER(0, 1, 8, 2504, 100);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);  /* genuinely unchanged samples remain suppressed */
-        /* Equal-rate paths retain all nonzero samples at every angle, including alternating (1,0)/(0,1). */
-        for (int path = 0; path < 4; ++path) {
-            memset(&st, 0, sizeof st);
-            int x = 1000, y = 1000, tx = 0, ty = 0;
-            FINGER(0, 1, 8, x, y);
-            CHECK(wn8030_pointer_report(&st, r, o) == 0);
-            for (int i = 0; i < 300; ++i) {
-                const int dx = path == 1 ? 0 : path == 3 ? (i & 1) : 1;
-                const int dy = path == 0 ? 0 : path == 3 ? !(i & 1) : 1;
-                x += dx; y += dy;
-                FINGER(0, 1, 8, x, y);
-                CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT);
-                CHECK(S16(o + 2) == dx && S16(o + 4) == -dy);
-                tx += S16(o + 2); ty += S16(o + 4);
+        /* 1. Four-corner extrema, center mapping, and out-of-range contact_id (0, 200) -> slot_id in [1, 15]. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t xs[3] = {0, 3047, 1523}, ys[3] = {0, 2031, 1015};
+            const uint8_t ids[3] = {0, 200, 7};
+            swipe_report(r, 3, 3, xs, ys, ids);
+            CHECK(wn8030_mt_report(&mt, r, 1000, &b) == 1 && b.count == 1 && b.length[0] == 4 + 3 * 9);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 3 && f0.button == 0 && f0.flags == 0 && f0.ts21 == 1000);
+            CHECK(f0.c[0].mt_x == -4674 && f0.c[0].mt_y == 0);
+            CHECK(f0.c[1].mt_x == 4674 && f0.c[1].mt_y == 5550);
+            CHECK(f0.c[2].mt_x >= -2 && f0.c[2].mt_x <= 2 && f0.c[2].mt_y == 2774);
+            for (unsigned i = 0; i < 3; ++i) {
+                CHECK(f0.c[i].slot_id >= 1 && f0.c[i].slot_id <= 15 && f0.c[i].flags == 0 && f0.c[i].orientation == 4);
+                CHECK(f0.c[i].finger == 2 && f0.c[i].state == 3);
+                CHECK(f0.c[i].major == 100 && f0.c[i].minor == 100 && f0.c[i].size == 30 && f0.c[i].pressure == 10);
             }
-            CHECK(tx == x - 1000 && ty == 1000 - y);
+            CHECK(f0.c[0].slot_id != f0.c[1].slot_id && f0.c[0].slot_id != f0.c[2].slot_id && f0.c[1].slot_id != f0.c[2].slot_id);
         }
 
-        /* Scroll: 48 counts a step, the rest kept; more steps than a report holds go out with the next reports. */
-        memset(&st, 0, sizeof st);
-        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
-        FINGER(0, 1, 1, 1000, 1047); FINGER(1, 1, 2, 1400, 1047);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == 47);
-        FINGER(0, 1, 1, 1000, 1048); FINGER(1, 1, 2, 1400, 1048);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 1 && !o[7] && st.scroll_y == 0);
-        FINGER(0, 1, 1, 1000 - 50, 1048 - 100); FINGER(1, 1, 2, 1400 - 50, 1048 - 100);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == -2 && (int8_t)o[7] == -1 &&
-              st.scroll_y == -4 && st.scroll_x == -2 && !S16(o + 2) && !S16(o + 4));
-        /* The same two fingers in the other slots: the same contacts, no new start and no step. */
-        FINGER(0, 1, 2, 1350, 948); FINGER(1, 1, 1, 950, 948);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
-        /* One of the two replaced by another contact within one report: a new start although two fingers stay down. */
-        FINGER(1, 1, 5, 2950, 1948);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && st.scroll_y == -4 && st.scroll_x == -2);
-        FINGER(0, 1, 2, 1350, 1948);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 10 && !o[7]);   /* 500 up at the centre, less the 4 pending */
-        /* The whole pad's height in one report: 127 steps now, the remaining ones next. */
-        memset(&st, 0, sizeof st);
-        FINGER(0, 1, 1, 1000, 0); FINGER(1, 1, 2, 1400, 0);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0);
-        FINGER(0, 1, 1, 1000, 2031); FINGER(1, 1, 2, 1400, 2031);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 42 && st.scroll_y == 2031 - 42 * 48);
-        st.scroll_y += 200 * 48;
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 127);
-        CHECK(wn8030_pointer_report(&st, r, o) == WN8030_POINTER_REPORT && (int8_t)o[6] == 73 && st.scroll_y == 2031 - 42 * 48);
-        /* A finger lifting ends the scroll: what was pending does not become pointer movement. */
-        FINGER(1, 0, 0, 0, 0);
-        CHECK(wn8030_pointer_report(&st, r, o) == 0 && !st.scroll_y && !st.move_x && !st.move_y);
+        /* 2. Single-finger lifecycle, 21-bit timestamp wrap, single-packet liftoff + trailing 4B empty frame, and idle suppression. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t x0 = 1200, y0 = 900, x1 = 1240, y1 = 920;
+            const uint8_t id = 5;
+            swipe_report(r, 1, 1, &x0, &y0, &id);
+            CHECK(wn8030_mt_report(&mt, r, 0x1ffff8u, &b) == 1 && b.length[0] == 13);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 1 && f0.ts21 == 0x1ffff8u && f0.c[0].state == 3);
+            const uint8_t slot = f0.c[0].slot_id;
+            CHECK(slot >= 1 && slot <= 15);
 
-        /* Reports with their arrival time. The controller can keep a finger's contact id across a lift and a new touch, and the
-         * report of the lift may never arrive: the touch then reads as one finger that leapt from where it lifted to where it landed.
-         * A report more than WN8030_POINTER_GAP_MS after the one before starts from where the finger is, as a new touch does. */
-        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
-        FINGER(0, 1, 3, 1000, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 5000, o) == 0);
-        FINGER(0, 1, 3, 1013, 1000);                                        /* 13 ms later, the usual interval while moving */
-        CHECK(wn8030_pointer_report_at(&st, r, 5013, o) == WN8030_POINTER_REPORT && S16(o + 2) == 13 && !S16(o + 4));
-        FINGER(0, 1, 3, 2500, 300);                                         /* the same id 150 ms later, far away: a new touch */
-        CHECK(wn8030_pointer_report_at(&st, r, 5163, o) == 0 && !st.move_x && !st.move_y && st.x == 2500 && st.y == 300);
-        FINGER(0, 1, 3, 2504, 300);                                         /* and it moves on from there */
-        CHECK(wn8030_pointer_report_at(&st, r, 5176, o) == WN8030_POINTER_REPORT && S16(o + 2) == 4 && !S16(o + 4));
-        FINGER(0, 1, 3, 2510, 300);                                         /* exactly the limit apart: still the same touch */
-        CHECK(wn8030_pointer_report_at(&st, r, 5176 + WN8030_POINTER_GAP_MS, o) == WN8030_POINTER_REPORT && S16(o + 2) == 6);
-        FINGER(0, 1, 3, 2600, 300);                                         /* one millisecond past it: a new touch */
-        CHECK(wn8030_pointer_report_at(&st, r, 5177 + 2 * WN8030_POINTER_GAP_MS, o) == 0 && st.x == 2600);
-        /* The millisecond count wraps: 13 ms across the wrap is 13 ms. */
-        memset(&st, 0, sizeof st);
-        FINGER(0, 1, 3, 1000, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 0xfffffff8u, o) == 0);
-        FINGER(0, 1, 3, 1009, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 5u, o) == WN8030_POINTER_REPORT && S16(o + 2) == 9);
-        /* Two fingers that pause and land elsewhere neither scroll nor keep what was pending. */
-        memset(&st, 0, sizeof st);
-        FINGER(0, 1, 1, 1000, 1000); FINGER(1, 1, 2, 1400, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 100, o) == 0);
-        FINGER(0, 1, 1, 1000, 1040); FINGER(1, 1, 2, 1400, 1040);
-        CHECK(wn8030_pointer_report_at(&st, r, 113, o) == 0 && st.scroll_y == 40);
-        FINGER(0, 1, 1, 1000, 1900); FINGER(1, 1, 2, 1400, 1900);
-        CHECK(wn8030_pointer_report_at(&st, r, 400, o) == 0 && !st.scroll_y && !st.scroll_x);
-        /* A held click is not released by a pause. */
-        memset(&st, 0, sizeof st); FINGER(1, 0, 0, 0, 0);
-        FINGER(0, 1, 3, 1000, 1000); r[1] = 1;
-        CHECK(wn8030_pointer_report_at(&st, r, 100, o) == WN8030_POINTER_REPORT && o[1] == 1);
-        FINGER(0, 1, 3, 1500, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 400, o) == 0 && st.buttons == 1);
-        r[1] = 0;
+            swipe_report(r, 1, 1, &x1, &y1, &id);
+            CHECK(wn8030_mt_report(&mt, r, 0x1ffff8u + 13u, &b) == 1 && b.length[0] == 13);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 1 && f0.ts21 == 5u);
+            CHECK(f0.c[0].slot_id == slot && f0.c[0].state == 4 && f0.c[0].pressure == 10);
 
-        /* The timing record: every report, the gap before each report that follows one with a finger down (by bucket), the touches
-         * the pause rule restarted, and the pointer reports sent. */
-        CHECK(wn8030_gap_bucket(0) == 0 && wn8030_gap_bucket(9) == 0 && wn8030_gap_bucket(10) == 1 && wn8030_gap_bucket(19) == 1);
-        CHECK(wn8030_gap_bucket(20) == 2 && wn8030_gap_bucket(29) == 2 && wn8030_gap_bucket(30) == 3 && wn8030_gap_bucket(44) == 3);
-        CHECK(wn8030_gap_bucket(45) == 4 && wn8030_gap_bucket(59) == 4 && wn8030_gap_bucket(60) == 5 && wn8030_gap_bucket(99) == 5);
-        CHECK(wn8030_gap_bucket(100) == 6 && wn8030_gap_bucket(249) == 6 && wn8030_gap_bucket(250) == 7);
-        CHECK(wn8030_gap_bucket(0xffffffffu) == WN8030_GAP_BUCKETS - 1);
-        memset(&st, 0, sizeof st); memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
-        FINGER(0, 1, 3, 1000, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 1000, o) == 0);              /* no finger before: no gap */
-        FINGER(0, 1, 3, 1010, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 1013, o) == WN8030_POINTER_REPORT);   /* 13 ms: bucket 1 */
-        FINGER(0, 1, 3, 1020, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 1063, o) == WN8030_POINTER_REPORT);   /* 50 ms: bucket 4 */
-        FINGER(0, 1, 3, 1900, 1000);
-        CHECK(wn8030_pointer_report_at(&st, r, 1163, o) == 0);              /* 100 ms: bucket 6, a restart */
-        FINGER(0, 0, 0, 0, 0);
-        CHECK(wn8030_pointer_report_at(&st, r, 1170, o) == 0);              /* the lift, 7 ms: bucket 0 */
-        FINGER(0, 1, 4, 500, 500);
-        CHECK(wn8030_pointer_report_at(&st, r, 3000, o) == 0);              /* no finger before: no gap, no restart */
-        CHECK(st.reports == 6 && st.sent == 2 && st.restarts == 1);
-        CHECK(st.gaps[0] == 1 && st.gaps[1] == 1 && st.gaps[4] == 1 && st.gaps[6] == 1);
-        CHECK(st.gaps[2] == 0 && st.gaps[3] == 0 && st.gaps[5] == 0 && st.gaps[7] == 0);
-#undef FINGER
-#undef S16
+            /* Single-packet liftoff must emit state=7 AND trailing 4-byte empty convergence frame in the SAME call. */
+            memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+            CHECK(wn8030_mt_report(&mt, r, 0x1ffff8u + 26u, &b) == 2 && b.count == 2);
+            CHECK(b.length[0] == 13 && unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 1 && f0.ts21 == 18u);
+            CHECK(f0.c[0].slot_id == slot && f0.c[0].state == 7);
+            CHECK(f0.c[0].major == 0 && f0.c[0].minor == 0 && f0.c[0].size == 0 && f0.c[0].pressure == 0 && f0.c[0].orientation == 4);
+            CHECK(b.length[1] == 4 && unpack_v7(b.data[1], b.length[1], &f1) && f1.count == 0 && f1.button == 0 && f1.ts21 == 19u);
+
+            /* Subsequent idle empty reports are suppressed. */
+            CHECK(wn8030_mt_report(&mt, r, 0x1ffff8u + 39u, &b) == 0 && b.count == 0);
+        }
+
+        /* 3. Physical button press & two-finger secondary click force distribution (200g primary + 20g secondary = 220g < 300g). */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t xs[2] = {1000, 1500}, ys[2] = {1000, 1000};
+            const uint8_t ids[2] = {2, 3};
+            swipe_report(r, 2, 2, xs, ys, ids);
+            CHECK(wn8030_mt_report(&mt, r, 500, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0));
+            CHECK(f0.button == 0 && f0.count == 2 && f0.c[0].pressure == 10 && f0.c[1].pressure == 10);
+
+            r[1] = 1;
+            CHECK(wn8030_mt_report(&mt, r, 513, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0));
+            CHECK(f0.button == 1 && f0.count == 2 && f0.c[0].pressure == 100 && f0.c[1].pressure == 10);
+
+            r[1] = 0;
+            CHECK(wn8030_mt_report(&mt, r, 526, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0));
+            CHECK(f0.button == 0 && f0.count == 2 && f0.c[0].pressure == 10 && f0.c[1].pressure == 10);
+        }
+
+        /* 4a. Standard 4-finger hybrid two-packet assembly. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t x_a[3] = {600, 1000, 1400}, y_a[3] = {900, 950, 950};
+            const uint8_t id_a[3] = {1, 2, 3};
+            const uint16_t x_b[1] = {1800}, y_b[1] = {900};
+            const uint8_t id_b[1] = {4};
+            swipe_report(r, 4, 3, x_a, y_a, id_a);
+            CHECK(wn8030_mt_report(&mt, r, 2000, &b) == 0 && mt.wide == 1);
+            swipe_report(r, 0, 1, x_b, y_b, id_b);
+            CHECK(wn8030_mt_report(&mt, r, 2002, &b) == 1 && b.length[0] == 4 + 4 * 9);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 4);
+            for (unsigned i = 0; i < 4; ++i) CHECK(f0.c[i].state == 3);
+        }
+
+        /* 4b. Hybrid 4-finger where packet 1 had a lifted palm (only 2 valid contacts left): does NOT stall waiting for 4th finger. */
+        memset(&mt, 0, sizeof mt);
+        {
+            uint8_t raw[WN8030_TOUCHPAD_REPORT];
+            const uint16_t x_a[3] = {600, 1000, 2900}, y_a[3] = {900, 950, 200};
+            const uint8_t id_a[3] = {1, 2, 9};
+            const uint16_t x_b[1] = {1800}, y_b[1] = {900};
+            const uint8_t id_b[1] = {4};
+            swipe_report(raw, 4, 3, x_a, y_a, id_a);
+            raw[2 + 12] = 0x03;   /* palm without confidence in slot 2 */
+            CHECK(wn8030_touchpad_report(raw, r) == 1);
+            CHECK(wn8030_mt_report(&mt, r, 3000, &b) == 0);
+            swipe_report(r, 0, 1, x_b, y_b, id_b);
+            CHECK(wn8030_mt_report(&mt, r, 3002, &b) == 1 && b.length[0] == 4 + 3 * 9);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 3);
+        }
+
+        /* 4c. Wide report without continuation flushes on next count > 0, and full release hits WN8030_MT_MAX_OUT == 3. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t x_a[3] = {700, 1100, 1500}, y_a[3] = {1000, 1000, 1000};
+            const uint16_t x_b[3] = {730, 1130, 1530};
+            const uint8_t ids[3] = {1, 2, 3};
+            swipe_report(r, 4, 3, x_a, y_a, ids);
+            CHECK(wn8030_mt_report(&mt, r, 4000, &b) == 0);
+            /* Firmware sends next count=4 directly without a count=0 continuation: previous 3-finger frame flushes immediately. */
+            swipe_report(r, 4, 3, x_b, y_a, ids);
+            CHECK(wn8030_mt_report(&mt, r, 4013, &b) == 1 && b.length[0] == 31);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 3 && f0.c[0].state == 3);
+            /* Now an immediate all-lifted report arrives while the second count=4 frame is staged:
+             * [0] flushed 3-finger Touching frame, [1] 3-finger state=7 liftoff frame, [2] 4B empty convergence frame! */
+            memset(r, 0, sizeof r); r[0] = WN8030_TOUCHPAD_ID;
+            CHECK(wn8030_mt_report(&mt, r, 4020, &b) == 3 && b.count == WN8030_MT_MAX_OUT);
+            CHECK(b.length[0] == 31 && unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 3 && f0.c[0].state == 4);
+            CHECK(b.length[1] == 31 && unpack_v7(b.data[1], b.length[1], &f1) && f1.count == 3 && f1.c[0].state == 7);
+            CHECK(b.length[2] == 4 && unpack_v7(b.data[2], b.length[2], &f2) && f2.count == 0);
+            CHECK(f0.ts21 < f1.ts21 && f1.ts21 < f2.ts21);
+        }
+
+        /* 5a. Stationary hold over 60 ms (200 ms gap, 20 counts <= 300) preserves slot_id and state=4 without restart. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t x0 = 1500, y0 = 1000, x1 = 1512, y1 = 1008;
+            const uint8_t id = 6;
+            swipe_report(r, 1, 1, &x0, &y0, &id);
+            CHECK(wn8030_mt_report(&mt, r, 5000, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0));
+            const uint8_t slot = f0.c[0].slot_id;
+            swipe_report(r, 1, 1, &x1, &y1, &id);
+            CHECK(wn8030_mt_report(&mt, r, 5200, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f1));
+            CHECK(f1.c[0].slot_id == slot && f1.c[0].state == 4 && mt.restarts == 0 && mt.gaps[6] == 1);
+        }
+
+        /* 5b. Five-finger jump after > 60 ms retires 5 old slots (state=7) and lands 5 new slots (state=3) -> 10 records (94B) in one report. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t x1_a[3] = {400, 700, 1000}, y1_a[3] = {800, 800, 800};
+            const uint16_t x1_b[2] = {1300, 1600}, y1_b[2] = {800, 800};
+            const uint16_t x2_a[3] = {800, 1100, 1400}, y2_a[3] = {900, 900, 900};   /* |dx|+|dy| = 500 > 300 */
+            const uint16_t x2_b[2] = {1700, 2000}, y2_b[2] = {900, 900};
+            const uint8_t id_a[3] = {1, 2, 3}, id_b[2] = {4, 5};
+
+            swipe_report(r, 5, 3, x1_a, y1_a, id_a);
+            CHECK(wn8030_mt_report(&mt, r, 6000, &b) == 0);
+            swipe_report(r, 0, 2, x1_b, y1_b, id_b);
+            CHECK(wn8030_mt_report(&mt, r, 6002, &b) == 1 && b.length[0] == 4 + 5 * 9);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 5);
+            uint16_t old_mask = 0;
+            for (unsigned i = 0; i < 5; ++i) {
+                CHECK(f0.c[i].state == 3);
+                old_mask |= (uint16_t)(1u << f0.c[i].slot_id);
+            }
+
+            /* 100 ms later (> 60 ms), same 5 contact_ids jump by +500 counts. */
+            swipe_report(r, 5, 3, x2_a, y2_a, id_a);
+            CHECK(wn8030_mt_report(&mt, r, 6102, &b) == 0);
+            swipe_report(r, 0, 2, x2_b, y2_b, id_b);
+            CHECK(wn8030_mt_report(&mt, r, 6104, &b) == 1 && b.length[0] == 4 + 10 * 9);
+            CHECK(unpack_v7(b.data[0], b.length[0], &f1) && f1.count == 10 && mt.restarts >= 5);
+            unsigned retired = 0, landed = 0;
+            uint16_t new_mask = 0;
+            for (unsigned i = 0; i < 10; ++i) {
+                if (f1.c[i].state == 7) {
+                    ++retired;
+                    CHECK((old_mask & (1u << f1.c[i].slot_id)) != 0);
+                    CHECK(f1.c[i].major == 0 && f1.c[i].pressure == 0);
+                } else {
+                    CHECK(f1.c[i].state == 3);
+                    ++landed;
+                    CHECK((old_mask & (1u << f1.c[i].slot_id)) == 0);
+                    new_mask |= (uint16_t)(1u << f1.c[i].slot_id);
+                }
+            }
+            CHECK(retired == 5 && landed == 5 && (old_mask & new_mask) == 0);
+        }
+
+        /* 6. A slot lifted in one frame is not taken by a contact that lands in the next frame (MultitouchSupport ends a path
+         * only after a frame without its slot): thumb rests, index taps twice. */
+        memset(&mt, 0, sizeof mt);
+        {
+            const uint16_t xs[2] = {600, 1500}, ys[2] = {400, 1200};
+            const uint8_t ids[2] = {1, 2};
+            swipe_report(r, 2, 2, xs, ys, ids);
+            CHECK(wn8030_mt_report(&mt, r, 7000, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 2);
+            const uint8_t thumb = f0.c[0].slot_id, index = f0.c[1].slot_id;
+            swipe_report(r, 1, 1, xs, ys, ids);   /* the index lifts */
+            CHECK(wn8030_mt_report(&mt, r, 7013, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0) && f0.count == 2);
+            CHECK(f0.c[0].slot_id == index && f0.c[0].state == 7 && f0.c[1].slot_id == thumb && f0.c[1].state == 4);
+            const uint8_t ids2[2] = {1, 3};
+            swipe_report(r, 2, 2, xs, ys, ids2);   /* the index lands again at once */
+            CHECK(wn8030_mt_report(&mt, r, 7026, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f1) && f1.count == 2);
+            CHECK(f1.c[0].slot_id == thumb && f1.c[0].state == 4);
+            CHECK(f1.c[1].state == 3 && f1.c[1].slot_id != index && f1.c[1].slot_id != thumb);
+            const uint8_t second = f1.c[1].slot_id;
+            swipe_report(r, 1, 1, xs, ys, ids2);   /* and lifts */
+            CHECK(wn8030_mt_report(&mt, r, 7039, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f0));
+            CHECK(f0.count == 2 && f0.c[0].slot_id == second && f0.c[0].state == 7);
+            const uint8_t ids3[2] = {1, 4};
+            swipe_report(r, 2, 2, xs, ys, ids3);   /* the second tap's slot rests one frame too; the first one's is free again */
+            CHECK(wn8030_mt_report(&mt, r, 7052, &b) == 1 && unpack_v7(b.data[0], b.length[0], &f2) && f2.count == 2);
+            CHECK(f2.c[1].state == 3 && f2.c[1].slot_id != second && f2.c[1].slot_id != thumb);
+        }
     }
     {   /* The census of the touchpad's reports: contacts with and without confidence, the palms' travel and the kept reports. */
         struct wn8030_census c; memset(&c, 0, sizeof c);
