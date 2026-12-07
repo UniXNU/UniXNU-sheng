@@ -1382,12 +1382,34 @@ static int goldShedPolicyTest() {
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") == 2323200);
 
-    // 2a. R11: Adaptive 0xBFu-primary + reactive d0 framing shed + 800 ms last-resort Stage-2 (0x9Fu):
-    //     at d2=2592 MHz (87.7% >= 87%), stays in Stage-1 (0xbf) while d0 sheds immediately to <= 902.4 MHz (768 on mock LUT);
-    //     under >= 800 ms deep clip (d2=2457.6 MHz < 87% of 2956.8 MHz), escalates 0xbf -> 0x9f!
+    // 2a. R12 default (edge-gold-lmh-shed=1, fixed Stage-1 0xBFu): stays in Stage-1 (0xbf, 3 Gold + 1 Prime)
+    //     even under > 840 ms deep d2 HW clip (2457.6 MHz < 87%) while d0 sheds immediately to <= 902.4 MHz (768 MHz)!
     cleanup();
     setupFullLuts();
     configure(4, 0, 0, 1, 0, 0, 0, 0);
+    sheng_cpufreq_probe();
+    gWindows[2][0x20 / 4] = 128; // deep clip: 2457.6 MHz < 87% of 2956.8 MHz
+    seq.clear();
+    for (int i = 0; i < 3; ++i) seq.push_back({950, 950, 950, 950, 950, 950, 950, 950});
+    for (int i = 0; i < 105; ++i) seq.push_back({950, 950, 950, 950, 950, 950, 0, 950});
+    gBusySchedule = seq;
+    gSleepCalls = 0;
+    gSleepGated = false;
+    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+    text = snapshot();
+    CHECK(!gRecCoreSawLockHeld.load());
+    CHECK(gRecCoreCalls.load() == 1u);
+    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
+    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000); // d0 shed <= 902.4 MHz -> 768 MHz on mock LUT!
+
+    // 2a-adaptive: Mode 3 (edge-gold-lmh-shed=3, opt-in adaptive 0xbf <-> 0x9f):
+    //   - at d2=2592 MHz (87.7% >= 87%), stays in Stage-1 (0xbf) while d0 sheds to <= 902.4 MHz;
+    //   - under >= 800 ms deep clip (2457.6 MHz < 87%), escalates 0xbf -> 0x9f!
+    cleanup();
+    setupFullLuts();
+    configure(4, 0, 0, 1, 0, 0, 0, 0);
+    gGoldShedBootArg = 3;
     sheng_cpufreq_probe();
     gWindows[2][0x20 / 4] = 135; // 2592 MHz (< 92% severe d0 shed, >= 87% so stays Stage-1 0xbf!)
     seq.clear();
@@ -1402,12 +1424,12 @@ static int goldShedPolicyTest() {
     CHECK(gRecCoreCalls.load() == 1u);
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
     CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
-    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000); // d0 shed <= 902.4 MHz -> 768 MHz on mock LUT!
+    CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
 
-    // Now test deep clip < 87% (2457.6 MHz, L=128) for >= 800 ms -> escalates 0xbf -> 0x9f!
     cleanup();
     setupFullLuts();
     configure(4, 0, 0, 1, 0, 0, 0, 0);
+    gGoldShedBootArg = 3;
     sheng_cpufreq_probe();
     gWindows[2][0x20 / 4] = 128; // deep clip: 2457.6 MHz < 87% of 2956.8 MHz
     seq.clear();
@@ -1424,22 +1446,6 @@ static int goldShedPolicyTest() {
     CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_2);
     CHECK(lineFor(text, "version=").find("gold_shed=2 rec_mask=0x9f") != std::string::npos);
     CHECK(field(lineFor(text, "d0 "), "vote_khz") == 768000);
-
-    // 2a-rollback: Mode 3 (edge-gold-lmh-shed=3) stays fixed at Stage-1 (0xbf) even under > 840 ms deep clip.
-    cleanup();
-    setupFullLuts();
-    configure(4, 0, 0, 1, 0, 0, 0, 0);
-    gGoldShedBootArg = 3;
-    sheng_cpufreq_probe();
-    gWindows[2][0x20 / 4] = 128;
-    gBusySchedule = seq;
-    gSleepCalls = 0;
-    gSleepGated = false;
-    try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
-    text = snapshot();
-    CHECK(gRecCoreCalls.load() == 1u);
-    CHECK(gLastRecCoreMask.load() == SHENG_CPU_MASK_SHED_A710_1);
-    CHECK(lineFor(text, "version=").find("gold_shed=1 rec_mask=0xbf") != std::string::npos);
 
     // 2b. Mode 2 (edge-gold-lmh-shed=2): parks both A710 cores (cpu5-6 -> 0x9f, gold_shed=2).
     cleanup();

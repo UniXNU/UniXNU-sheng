@@ -193,13 +193,12 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     return non_turbo_max_khz;
 }
 
-/* R11: 0xBFu-primary adaptive 2-stage Gold WFI core-parking policy for SM8550 VDD_APC1.
- * - Mode 1 (default, adaptive 1->2): enters Stage-1 0xBFu (parks cpu6, 3 Gold + 1 Prime) for unstarved
- *   static & dynamic parallelism; escalates to last-resort Stage-2 0x9Fu (parks cpu5-6) ONLY if Stage-1
- *   still suffers >= 800 ms deep d2 HW LMh clipping (< 87% nonTurboMax, <= 2476.8 MHz) after arming
- *   (leaky-bucket 1:1 decay), and relaxes cleanly 0x9Fu -> 0xBFu after 1.5 s unclipped.
- * - Mode 2: forced Stage-2 (0x9Fu).
- * - Mode 3: fixed Stage-1 (0xBFu).
+/* R12: 0xBFu-fixed-default Gold WFI core-parking policy for SM8550 VDD_APC1.
+ * - Mode 1 (default, fixed Stage-1): parks cpu6 (0xBFu, 3 Gold + 1 Prime) for unstarved static & dynamic
+ *   parallelism without ever latching into 0x9Fu (2 Gold) on transient dynamic chunk-streaming bursts.
+ * - Mode 2: forced Stage-2 (0x9Fu, parks cpu5-6, manual override).
+ * - Mode 3: adaptive Stage-1 0xBFu <-> last-resort Stage-2 0x9Fu (>= 800 ms deep d2 HW LMh clipping
+ *   < 87% nonTurboMax / <= 2476.8 MHz after arming, 1:1 leaky-bucket decay, 1.5 s unclipped relaxation).
  * - Mode 0: disabled (0xFFu). */
 #define SHENG_CPU_MASK_ALL         0xFFu
 #define SHENG_CPU_MASK_SHED_A710_1 0xBFu
@@ -256,14 +255,14 @@ static inline uint32_t sheng_gold_shed_update(
             st->stage2_hold_ns = 1500000000ull;
             return SHENG_CPU_MASK_SHED_A710_2;
         }
-        if (shed_mode >= 3u) {
+        if (shed_mode == 1u) {
             st->active = 1u;
             st->stage2_clip_armed = 0u;
             st->stage2_clip_ns = 0ull;
             st->stage2_hold_ns = 0ull;
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Mode 1 (adaptive 1 -> 2 -> 1): arm on first deep-clip sample so a single late wake cannot
+        /* Mode 3 (adaptive 1 -> 2 -> 1): arm on first deep-clip sample so a single late wake cannot
          * instantaneously escalate, then accumulate with 1:1 leaky-bucket decay up to 800 ms (overflow-safe). */
         if (st->active == 1u) {
             if (d2_stage2_clip) {
@@ -301,11 +300,11 @@ static inline uint32_t sheng_gold_shed_update(
         return SHENG_CPU_MASK_SHED_A710_1;
     }
     /* Framing or X3 load dropped: decay 1.0 s exit grace before restoring 0xFFu.
-     * In adaptive mode 1, keep decaying Stage-2 hold during exit grace so alternating
+     * In adaptive mode 3, keep decaying Stage-2 hold during exit grace so alternating
      * d2_busy < 400 / >= 400 unclipped intervals cannot freeze 0x9Fu -> 0xBFu relaxation. */
     st->stage2_clip_armed = 0u;
     st->stage2_clip_ns = 0ull;
-    if (shed_mode == 1u && st->active >= 2u) {
+    if (shed_mode >= 3u && st->active >= 2u) {
         if (st->stage2_hold_ns > dt_ns) {
             st->stage2_hold_ns -= dt_ns;
         } else {
