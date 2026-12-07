@@ -455,6 +455,13 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "The touchscreen sends a release frame on cover closure and gates later frames until opening. Power-key wakes are consumed by the wake path and request a full user wake. Existing lid-gate and wake-source host checks passed."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/keyboard-hid/MockHid.h"
+command = "python3 -I scripts/check-keyboard-cover-host.py"
+revision = "f8e027facc2ee47621b6b7f4110f76e748de7e00"
+result = "Extended the host IOHID stub (MockHid.h) for dual-IOHIDDevice startup/rollback/fallback and Apple Multitouch Feature Reports; touchscreen and stylus input paths are unchanged. PASS keyboard HID (iPadOS 5200 / macOS 8187 checks). Not run on hardware from this PR branch."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
@@ -554,6 +561,7 @@ result = "Cover pointer reports use their arrival timestamps; a gap above 60 ms 
 kind = "host"
 reference = "package/KeyboardCover.cpp"
 command = "python3 -I scripts/check-wn8030-host.py && python3 -I scripts/check-keyboard-cover-host.py"
+revision = "f8e027facc2ee47621b6b7f4110f76e748de7e00"
 result = "PASS WN8030: 2655 checks (MTCompactV7 0x31 framing, 4-finger hybrid assembly, lifted-palm anti-stall, liftoff + trailing 4B empty frame, 60 ms hold vs 5-finger jump retirement, 1-frame lifted-slot rest, contact angle 4, MiAuth parsing/commands); PASS keyboard HID (iPadOS): 5200 checks, (macOS): 8187 checks under ASan and UBSan covering dual-IOHIDDevice isolation, sibling startup rollback, keyboard-only fallback on trackpad start failure, 6 Feature Reports with setLength, and MTCompactV7 0x31 routing. Not run on hardware from this PR branch."
 
 [[area]]
@@ -1453,6 +1461,13 @@ result = "Host ASan/UBSan suite covering thermal_host.c, backward-compatible the
 kind = "source"
 reference = "package/CpuFreqProbe.cpp"
 result = "Added decoupled native_adreno_submit_count() frame-floor tracking, efficiency-knee d0 framing caps, d1 LMh anti-overvoltage clip, multi-Gold phantom d2 3187.2 MHz vote blocking, and default edge-gold-lmh-shed=1 fixed Stage-1 0xBFu A710 WFI derecommendation; verified by check-cpufreq-snapshot-host.py and check-thermal-policy-host.py under ASan/UBSan."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/keyboard-hid/MockHid.h"
+command = "python3 -I scripts/check-keyboard-cover-host.py && python3 -I scripts/check-wn8030-host.py"
+revision = "f8e027facc2ee47621b6b7f4110f76e748de7e00"
+result = "Extended the synchronous host IOHID stub (MockHid.h) for dual-IOHIDDevice startup/rollback/fallback failure injection, 6 Apple Multitouch Feature Reports and MTCompactV7 0x31 routing; PASS keyboard HID (iPadOS 5200 / macOS 8187 checks) and PASS WN8030 (2655 checks) under ASan and UBSan. Not run on hardware from this PR branch."
 
 
 [[area]]
