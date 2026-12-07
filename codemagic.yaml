@@ -13,12 +13,14 @@ workflows:
     scripts:
       - name: Checkout UniXNU core
         script: |
+          cd "$CM_BUILD_DIR/.."
           git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
           cd UniXNU
           git checkout 47657585ad2b357de7d544e7bd94057d0cef6c13
           git submodule update --init --recursive
       - name: Checkout uefi-sheng
         script: |
+          cd "$CM_BUILD_DIR/.."
           git clone --recursive https://github.com/UniXNU/uefi-sheng.git uefi-sheng
           cd uefi-sheng
           git checkout e0dcc1144a02979a356271fa620bddb945475460
@@ -67,7 +69,7 @@ workflows:
           bash drivers/Ath12kWifi/tools/fetch-sources.sh
       - name: Verify prelink kit
         script: |
-          cd UniXNU
+          cd "$CM_BUILD_DIR/UniXNU"
           git submodule update --init kits/XnuPrelink
           test "$(git -C kits/XnuPrelink rev-parse HEAD)" = 34c80648e10bb08c13c44502e165fab37342049f
           python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
@@ -78,12 +80,12 @@ workflows:
         script: |
           # Codemagic clones the device repo into $CM_BUILD_DIR, not device/.
           export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
-          cd UniXNU
+          cd "$CM_BUILD_DIR/UniXNU"
           git submodule update --init --recursive -- drivers/Adreno740
           python3 "$CM_BUILD_DIR/scripts/guard-adreno-pager-close.py" .
       - name: Verify selected component sources
         script: |
-          cd UniXNU
+          cd "$CM_BUILD_DIR/UniXNU"
           git submodule update --init --recursive -- drivers/RamBlock drivers/QcomGeniSpi
           git submodule status -- drivers/RamBlock drivers/QcomGeniSpi
           test -f drivers/RamBlock/NativeRamBlock.cpp
