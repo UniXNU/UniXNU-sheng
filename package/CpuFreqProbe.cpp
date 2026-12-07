@@ -801,6 +801,7 @@ void governorThread(void *, wait_result_t) {
         bool pLmhActive = false;
         bool d2ClippedNow = false;
         bool d2SevereClip = false;
+        bool d2Stage2Clip = false;
         for (unsigned pd = 1; pd < 3; ++pd) {
             if (!gDomain[pd].va || !ready[pd] || busy[pd] < 700 || gDomain[pd].voted < 0) continue;
             const uint32_t pState = (rd32(gDomain[pd].va, kRegDomainState) & 0xff) * kXoKHz;
@@ -814,6 +815,8 @@ void governorThread(void *, wait_result_t) {
                     d2ClippedNow = true;
                 if (pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 92ull)
                     d2SevereClip = true;
+                if (pState && d2Ref && (uint64_t)pState * 100ull < (uint64_t)d2Ref * 87ull)
+                    d2Stage2Clip = true;
             }
         }
         if (d2ClippedNow) d1ClipHoldNs = 200000000ull;
@@ -830,8 +833,8 @@ void governorThread(void *, wait_result_t) {
             &sched_perfcontrol_update_recommended_cores && armInitDone;
         const uint32_t wantRecMask = sheng_gold_shed_update(
             &goldShedSt, gThermalLegacy ? 0u : gGoldShedMode, schedReady ? 1 : 0,
-            framing ? 1 : 0, (uint32_t)busy[2], (uint32_t)busy[0],
-            d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, d1HotCores,
+            framing ? 1 : 0, (uint32_t)busy[2],
+            d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             capSnap ? capSnap->pressure_level : 0u, ns);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
@@ -852,15 +855,13 @@ void governorThread(void *, wait_result_t) {
             const uint32_t curKHz = levelKHz(l, cur[d]);
             const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             unsigned want = nonTurboMax;
-            const bool eSpillActive = (d == 0 && !gThermalLegacy && framing && goldShedSt.active != 0);
-            const uint64_t hispeedBusy = eSpillActive ? 550ull : 750ull;
-            if (busy[d] < hispeedBusy) {
+            if (busy[d] < 750) {
                 const uint64_t need = (uint64_t)curKHz * busy[d] * 150 / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
-                /* R10: break the 787 MHz fixed-point trap (787*0.55*1.5 < 787) when A510 absorbs spilled workers. */
-                if (eSpillActive && busy[0] >= 350u) {
-                    while (want + 1 < l.count && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[nonTurboMax] * 75ull) ++want;
+                /* R11: modest 1017.6 MHz lift on unclipped GC/Sound bursts (strictly bounded by framing cap below). */
+                if (d == 0 && !gThermalLegacy && framing && !d2Clipped && !d2SevereClip && !pLmhActive && busy[0] >= 500u) {
+                    while (want + 1 < l.count && l.khz[want] < 1017600u) ++want;
                 }
             }
             if (busy[d] >= 500 && cur[d] <= l.count) {
@@ -930,12 +931,23 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
             }
+            if (d == 0 && !gThermalLegacy && gEShedEnabled) {
+                const uint32_t d0Cap = sheng_d0_framing_cap_khz(
+                    l.khz[nonTurboMax], gEFloorKHz, 1, framing ? 1 : 0,
+                    d1EffD2Busy, d2Clipped ? 1 : 0, d2SevereClip ? 1 : 0, pLmhActive ? 1 : 0, goldShedSt.active);
+                if (d0Cap < l.khz[nonTurboMax]) {
+                    const uint32_t prevWant = want;
+                    if (want > nonTurboMax) want = nonTurboMax;
+                    while (want > 0 && l.khz[want] > d0Cap && (!gEFloorKHz || l.khz[want - 1] >= gEFloorKHz)) --want;
+                    if (want < prevWant && (d2Clipped || d2SevereClip || pLmhActive)) thermalUrgent = true;
+                }
+            }
             if (d == 1 && !gThermalLegacy && gD1LmhCapKHz) {
                 const uint32_t d1Cap = sheng_d1_lmh_cap_khz(
                     l.khz[nonTurboMax], gD1LmhCapKHz, 1, framing ? 1 : 0,
                     d1EffD2Busy, d2Clipped ? 1 : 0, d1HotCores, pHotMc, goldShedSt.active);
                 if (d1Cap < l.khz[nonTurboMax]) {
-                    const uint32_t d1Floor = (goldShedSt.active >= 2u && d2Clipped) ? 2054400u : 2188800u;
+                    const uint32_t d1Floor = (goldShedSt.active >= 1u && d2Clipped) ? 2054400u : 2188800u;
                     const uint32_t prevWant = want;
                     if (want > nonTurboMax) want = nonTurboMax;
                     while (want > 0 && l.khz[want] > d1Cap && l.khz[want - 1] >= d1Floor) --want;

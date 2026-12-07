@@ -128,6 +128,31 @@ static inline uint32_t sheng_thermal_domain_cap_khz(
  * blow VDD_APC1's HW LMh power/current budget and clip BOTH d1 (down to 1920-2188 MHz) and d2 (down
  * to 2227-2592 MHz). Capping d1 to a healthy 2188.8-2457.6 MHz ceiling (strict floor >= 2188.8 MHz)
  * avoids the 2.80 GHz over-voltage cliff without ever starving Server/C2/WindowServer. */
+/* R11: Efficiency-knee cap for A510 (d0) during active framing/gold_shed so 3xA510 never hits the
+ * 1785-2016 MHz V^2*f cliff that steals 365-614 MHz from Prime X3 (d2) via SM8550 package power LMh.
+ * Normal framing caps d0 <= 1344 MHz; active d2 clipping sheds d0 immediately to 1017.6 MHz (or 902.4 MHz
+ * on severe d2 clip < 92%), always preserving the spinlock-safe gEFloorKHz (>= 768 MHz). */
+static inline uint32_t sheng_d0_framing_cap_khz(
+    uint32_t non_turbo_max_khz,
+    uint32_t e_floor_khz,
+    int enabled,
+    int framing,
+    uint32_t d2_busy_pm,
+    int d2_clipped,
+    int d2_severe_clip,
+    int p_lmh_active,
+    unsigned gold_shed_level)
+{
+    if (!enabled || (!framing && !gold_shed_level) || d2_busy_pm < 500u || non_turbo_max_khz < 1500000u)
+        return non_turbo_max_khz;
+    uint32_t cap = 1344000u;
+    if (d2_severe_clip) cap = 902400u;
+    else if (d2_clipped || p_lmh_active) cap = 1017600u;
+    if (e_floor_khz && cap < e_floor_khz) cap = e_floor_khz;
+    if (cap > non_turbo_max_khz) cap = non_turbo_max_khz;
+    return cap;
+}
+
 static inline uint32_t sheng_d1_lmh_cap_khz(
     uint32_t non_turbo_max_khz,
     uint32_t cap_khz,
@@ -146,9 +171,11 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     if (base > non_turbo_max_khz) base = non_turbo_max_khz;
     const uint32_t tighter = base > 2188800u ? 2188800u : base;
 
-    if (gold_shed_level >= 2u && d2_clipped) {
-        const uint32_t s2_cap = 2054400u;
-        return s2_cap < non_turbo_max_khz ? s2_cap : non_turbo_max_khz;
+    /* R11: When gold_shed (0xBFu or 0x9Fu) still sees active d2 LMh clipping, trim d1 1 OPP to 2054.4 MHz
+     * to free VDD_APC1 headroom while preserving 3-Gold parallelism (0xBFu) before escalating to 0x9Fu. */
+    if (gold_shed_level >= 1u && d2_clipped) {
+        const uint32_t shed_clip_cap = 2054400u;
+        return shed_clip_cap < non_turbo_max_khz ? shed_clip_cap : non_turbo_max_khz;
     }
     if (d2_clipped || d1_hot_cores >= 3u) {
         return tighter < non_turbo_max_khz ? tighter : non_turbo_max_khz;
@@ -166,14 +193,13 @@ static inline uint32_t sheng_d1_lmh_cap_khz(
     return non_turbo_max_khz;
 }
 
-/* R10: Adaptive 2-stage ACK core_ctl / hw-pressure Gold WFI core-parking policy for SM8550 VDD_APC1.
- * On SM8550, d1 (cpu3-4 A715 + cpu5-6 A710) and d2 (cpu7 Cortex-X3) share VDD_APC1:
+/* R11: 0xBFu-primary adaptive 2-stage Gold WFI core-parking policy for SM8550 VDD_APC1.
  * - Mode 1 (default, adaptive 1->2): enters Stage-1 0xBFu (parks cpu6, 3 Gold + 1 Prime) for unstarved
- *   static 100-113 FPS; escalates to Stage-2 0x9Fu (parks cpu5-6, 2xA715 + 1 Prime) ONLY when Stage-1
- *   still suffers >= 400 ms severe d2 HW LMh clipping (< 92% nonTurboMax, ~2720 MHz) during heavy dynamic
- *   chunk-gen/C2 saturation, holding Stage-2 with 1.5 s hysteresis while loaded before relaxing back to 0xBFu.
+ *   static & dynamic parallelism; escalates to last-resort Stage-2 0x9Fu (parks cpu5-6) ONLY if Stage-1
+ *   still suffers >= 800 ms deep d2 HW LMh clipping (< 87% nonTurboMax, <= 2476.8 MHz) after arming
+ *   (leaky-bucket 1:1 decay), and relaxes cleanly 0x9Fu -> 0xBFu after 1.5 s unclipped.
  * - Mode 2: forced Stage-2 (0x9Fu).
- * - Mode 3: fixed Stage-1 (0xBFu, R9 rollback).
+ * - Mode 3: fixed Stage-1 (0xBFu).
  * - Mode 0: disabled (0xFFu). */
 #define SHENG_CPU_MASK_ALL         0xFFu
 #define SHENG_CPU_MASK_SHED_A710_1 0xBFu
@@ -193,9 +219,8 @@ static inline uint32_t sheng_gold_shed_update(
     int ready,
     int framing,
     uint32_t d2_busy_pm,
-    uint32_t d0_busy_pm,
     int d2_clipped,
-    int d2_severe_clip,
+    int d2_stage2_clip,
     unsigned d1_hot_cores,
     uint32_t pressure_level,
     uint64_t dt_ns)
@@ -221,7 +246,7 @@ static inline uint32_t sheng_gold_shed_update(
         }
         return SHENG_CPU_MASK_ALL;
     }
-    /* Active framing keeps Prime X3 loaded: hold Stage-1 or manage adaptive Stage-1 <-> Stage-2 transitions. */
+    /* Active framing keeps Prime X3 loaded: hold Stage-1 or manage last-resort Stage-2 transitions. */
     if (framing && d2_busy_pm >= 400u) {
         st->hold_ns = 1000000000ull;
         if (shed_mode == 2u) {
@@ -238,13 +263,13 @@ static inline uint32_t sheng_gold_shed_update(
             st->stage2_hold_ns = 0ull;
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Mode 1 (adaptive 1 -> 2 -> 1): arm on first severe sample so a single late wake cannot
-         * instantaneously escalate, then require >= 400 ms consecutive severe clipping (overflow-safe). */
+        /* Mode 1 (adaptive 1 -> 2 -> 1): arm on first deep-clip sample so a single late wake cannot
+         * instantaneously escalate, then accumulate with 1:1 leaky-bucket decay up to 800 ms (overflow-safe). */
         if (st->active == 1u) {
-            if (d2_severe_clip) {
+            if (d2_stage2_clip) {
                 if (!st->stage2_clip_armed) {
                     st->stage2_clip_armed = 1u;
-                } else if (dt_ns >= 400000000ull - st->stage2_clip_ns) {
+                } else if (dt_ns >= 800000000ull - st->stage2_clip_ns) {
                     st->active = 2u;
                     st->stage2_clip_armed = 0u;
                     st->stage2_clip_ns = 0ull;
@@ -259,9 +284,9 @@ static inline uint32_t sheng_gold_shed_update(
             }
             return SHENG_CPU_MASK_SHED_A710_1;
         }
-        /* Currently in Stage-2 (0x9Fu): hold while clipping or heavy Gold+E dynamic load persists
-         * so 0x9Fu <-> 0xBFu never sawtooth-oscillates; relax to Stage-1 0xBFu after 1.5 s clean quiet. */
-        if (d2_severe_clip || d2_clipped || (d2_busy_pm >= 600u && d1_hot_cores >= 2u && d0_busy_pm >= 500u)) {
+        /* Stage-2 (0x9Fu) last-resort: refresh 1.5 s hold ONLY on actual d2 clipping; once unclipped
+         * for 1.5 s, always relax cleanly back to Stage-1 0xBFu (3 Gold cores). */
+        if (d2_stage2_clip || d2_clipped) {
             st->stage2_hold_ns = 1500000000ull;
             return SHENG_CPU_MASK_SHED_A710_2;
         }
