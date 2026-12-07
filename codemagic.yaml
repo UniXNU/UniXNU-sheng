@@ -7,6 +7,9 @@ workflows:
       vars:
         OS_PROFILE: "27"
         INIT_DATA: "true"
+        # Community-shared 32-bit platform seed from UniXNU-sheng issue #158.
+        # Used only to validate the build; replace with your own device SN for real use.
+        UNIXNU_UNIQUE_CHIP_ID: "0b471fb5"
       xcode: "27.2"
     scripts:
       - name: Checkout UniXNU core
