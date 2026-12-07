@@ -135,6 +135,3 @@ workflows:
       - UniXNU/out/sheng/*/*/payload/payload.img
       - UniXNU/out/sheng/*/*/kernel/kernel.macho
       - UniXNU/out/sheng/*/*/package.manifest.json
-    triggering:
-      events:
-        - manual
