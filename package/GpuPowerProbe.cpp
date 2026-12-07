@@ -1424,7 +1424,14 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+#else
+    // iPadOS libGFXShared reads these from each IOAcceleratorES before exposing an EAGL renderer.
+    accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESDefaultUseMetal", true);
+#endif
     gMetalStage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
