@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: addfb9e4ca0ae96720cf3ebbe5a0247a77849e48 # PR #10: 8/12/16 GiB memory map, avoids 0x8B9D00000 abort
+          ref: e0dcc1144a02979a356271fa620bddb945475460 # PR #11 merged: dynamic 8-16 GiB RAM + Demura/rmtfs + 15 MiB DBI Dump reclaim
           path: uefi-sheng
           submodules: recursive
       - name: tools
