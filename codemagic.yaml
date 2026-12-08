@@ -27,10 +27,19 @@ workflows:
           git submodule update --init --recursive
       - name: Install tools
         script: |
-          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:$PATH"
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw python@3.13
+          # mesa's meson build shells out to a bare python3.13, and pyenv's shims come first on PATH.
+          PY313="$(brew --prefix)/opt/python@3.13/bin/python3.13"
+          test -x "$PY313" || { echo "missing $PY313"; exit 1; }
+          # Only python3.13 is redirected; UniXNU's own scripts keep running under pyenv 3.12.
+          for dir in /opt/homebrew/bin "$HOME/.pyenv/shims"; do
+            if [ -d "$dir" ]; then ln -sf "$PY313" "$dir/python3.13"; fi
+          done
+          "$PY313" --version
+          command -v python3.13 && python3.13 --version
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw; do
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw python3.13; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
       - name: Platform seed
