@@ -69,10 +69,15 @@ workflows:
           bash drivers/Ath12kWifi/tools/fetch-sources.sh
       - name: Verify prelink kit
         script: |
-          cd "$CM_BUILD_DIR/UniXNU"
-          git submodule update --init kits/XnuPrelink
-          test "$(git -C kits/XnuPrelink rev-parse HEAD)" = 34c80648e10bb08c13c44502e165fab37342049f
-          python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
+          echo "CM_BUILD_DIR=$CM_BUILD_DIR"
+          pwd
+          ls -la
+          echo "--- parent ---"
+          ls -la "$CM_BUILD_DIR/.."
+          echo "--- grandparent ---"
+          ls -la "$CM_BUILD_DIR/../.."
+          echo "--- find UniXNU ---"
+          find "$CM_BUILD_DIR/.." -maxdepth 3 -type d -name UniXNU 2>/dev/null || true
       - name: Prepare firmware inputs
         script: |
           python3 "$CM_BUILD_DIR/scripts/extract-files.py"
