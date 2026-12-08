@@ -69,15 +69,10 @@ workflows:
           bash drivers/Ath12kWifi/tools/fetch-sources.sh
       - name: Verify prelink kit
         script: |
-          echo "CM_BUILD_DIR=$CM_BUILD_DIR"
-          pwd
-          ls -la
-          echo "--- parent ---"
-          ls -la "$CM_BUILD_DIR/.."
-          echo "--- grandparent ---"
-          ls -la "$CM_BUILD_DIR/../.."
-          echo "--- find UniXNU ---"
-          find "$CM_BUILD_DIR/.." -maxdepth 3 -type d -name UniXNU 2>/dev/null || true
+          cd "$CM_BUILD_DIR/../UniXNU"
+          git submodule update --init kits/XnuPrelink
+          test "$(git -C kits/XnuPrelink rev-parse HEAD)" = 34c80648e10bb08c13c44502e165fab37342049f
+          python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
       - name: Prepare firmware inputs
         script: |
           python3 "$CM_BUILD_DIR/scripts/extract-files.py"
@@ -85,12 +80,12 @@ workflows:
         script: |
           # Codemagic clones the device repo into $CM_BUILD_DIR, not device/.
           export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
-          cd "$CM_BUILD_DIR/UniXNU"
+          cd "$CM_BUILD_DIR/../UniXNU"
           git submodule update --init --recursive -- drivers/Adreno740
           python3 "$CM_BUILD_DIR/scripts/guard-adreno-pager-close.py" .
       - name: Verify selected component sources
         script: |
-          cd "$CM_BUILD_DIR/UniXNU"
+          cd "$CM_BUILD_DIR/../UniXNU"
           git submodule update --init --recursive -- drivers/RamBlock drivers/QcomGeniSpi
           git submodule status -- drivers/RamBlock drivers/QcomGeniSpi
           test -f drivers/RamBlock/NativeRamBlock.cpp
@@ -139,9 +134,9 @@ workflows:
           scripts/package.sh "${args[@]}"
       - name: List outputs
         script: |
-          find UniXNU/out/sheng -type f \( -name 'boot.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' \) 2>/dev/null || true
+          find ../UniXNU/out/sheng -type f \( -name 'boot.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' \) 2>/dev/null || true
     artifacts:
-      - UniXNU/out/sheng/*/*/boot/boot.img
-      - UniXNU/out/sheng/*/*/payload/payload.img
-      - UniXNU/out/sheng/*/*/kernel/kernel.macho
-      - UniXNU/out/sheng/*/*/package.manifest.json
+      - ../UniXNU/out/sheng/*/*/boot/boot.img
+      - ../UniXNU/out/sheng/*/*/payload/payload.img
+      - ../UniXNU/out/sheng/*/*/kernel/kernel.macho
+      - ../UniXNU/out/sheng/*/*/package.manifest.json
