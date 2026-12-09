@@ -10,12 +10,6 @@ workflows:
         # Device cpuid read from fastboot on sheng 9732b499: 0x000004378c4f0b6e
         UNIXNU_UNIQUE_CHIP_ID: "8c4f0b6e"
       xcode: "27.2"
-      cache:
-        cache_paths:
-          - $HOME/.cargo/registry
-          - $HOME/.cargo/git
-          - $HOME/.rustup
-          - $HOME/Library/Caches/Homebrew
     scripts:
       - name: Checkout UniXNU core
         script: |
