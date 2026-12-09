@@ -10,6 +10,12 @@ workflows:
         # Device cpuid read from fastboot on sheng 9732b499: 0x000004378c4f0b6e
         UNIXNU_UNIQUE_CHIP_ID: "8c4f0b6e"
       xcode: "27.2"
+      cache:
+        cache_paths:
+          - $HOME/.cargo/registry
+          - $HOME/.cargo/git
+          - $HOME/.rustup
+          - $HOME/Library/Caches/Homebrew
     scripts:
       - name: Checkout UniXNU core
         script: |
@@ -131,6 +137,12 @@ workflows:
       - name: Package
         script: |
           cd "$CM_BUILD_DIR"
+          # Every Codemagic step gets a fresh shell, so the toolchain PATH from
+          # Install tools is not inherited here; restore it before packaging.
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          rustup default 1.98.0 || { echo 'rust 1.98.0 toolchain missing'; exit 1; }
+          cargo --version
+          rustc --version
           export UNIXNU_UNIQUE_CHIP_ID
           export INIT_DATA=true
           export OS_PROFILE=27
