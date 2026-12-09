@@ -131,12 +131,12 @@ workflows:
       - name: Package
         script: |
           cd "$CM_BUILD_DIR"
-          # Every Codemagic step gets a fresh shell, so the toolchain PATH from
-          # Install tools is not inherited here; restore it before packaging.
+          # Codemagic starts a fresh shell for every step; restore the rustup/cargo PATH.
           export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
-          rustup default 1.98.0 || { echo 'rust 1.98.0 toolchain missing'; exit 1; }
+          command -v cargo || { echo 'cargo not on PATH'; ls -la "$HOME/.cargo/bin" 2>/dev/null || true; exit 1; }
           cargo --version
           rustc --version
+          rustup toolchain list
           export UNIXNU_UNIQUE_CHIP_ID
           export INIT_DATA=true
           export OS_PROFILE=27
