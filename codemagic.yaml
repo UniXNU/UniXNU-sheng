@@ -37,12 +37,12 @@ workflows:
           done
           "$PY313" --version
           command -v python3.13 && python3.13 --version
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           rustup default 1.98.0
-          test -x "$HOME/.cargo/bin/cargo" || { echo 'cargo binary missing after rustup install'; exit 1; }
-          cargo --version
-          rustc --version
+          # The brew build of rustup keeps proxies in $(brew --prefix rustup)/bin;
+          # $HOME/.cargo/bin only exists when installed with rustup-init.sh.
+          command -v rustup && command -v cargo && cargo --version && rustc --version
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw python3.13; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }
           done
@@ -136,8 +136,8 @@ workflows:
         script: |
           cd "$CM_BUILD_DIR"
           # Codemagic starts a fresh shell for every step; restore the rustup/cargo PATH.
-          export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
-          command -v cargo || { echo 'cargo not on PATH'; ls -la "$HOME/.cargo/bin" 2>/dev/null || true; exit 1; }
+          export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
+          command -v cargo || { echo 'cargo not on PATH'; command -v rustup || true; ls -la "$HOME/.rustup/toolchains" 2>/dev/null || true; exit 1; }
           cargo --version
           rustc --version
           rustup toolchain list
