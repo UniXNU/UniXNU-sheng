@@ -32,7 +32,7 @@ typedef struct {
     uint32_t magic, version;
     uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
     volatile uint32_t state;                 /* ShengAudio*Running / *Ready bits */
-    uint32_t reserved0;
+    volatile uint32_t in_lead_frames;        /* capture safety lead frames (0: plug-in fallback) */
     uint64_t ticks_per_frame_q32;            /* host ticks per frame, 32.32 fixed point */
     volatile uint64_t out_anchor_host, in_anchor_host;
     volatile uint64_t out_frames, in_frames; /* frames the service consumed / produced so far */
@@ -42,6 +42,11 @@ typedef struct {
     volatile uint64_t in_written;            /* the service: the sample time after the last captured frame in the ring */
     volatile uint64_t out_written_host;      /* the plug-in: host time of its last write */
     volatile uint32_t out_holes;             /* the service: written periods that held a run of 64 or more silent frames */
+    uint32_t reserved1;
+    volatile uint64_t out_consumed;          /* the service: timeline sample time past the last period consumed & cleared */
+    volatile int32_t base_lead, drift_min, drift_max, play_resyncs;
+    volatile int32_t base_capture, cap_resyncs, dsp_status;
+    volatile uint32_t periods_sent, periods_done, late_drops;
 } ShengAudioControl;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id

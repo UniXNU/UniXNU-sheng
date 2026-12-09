@@ -91,6 +91,7 @@ OSDefineMetaClassAndStructors(ShengAudio, IOService)
 class ShengAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengAudioUserClient)
     task_t owner = nullptr;
+    bool startedOut = false, startedIn = false;
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
         if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
@@ -103,9 +104,10 @@ public:
         return true;
     }
     IOReturn clientClose() override {
-        // The plug-in's process went away or closed: nothing plays from its rings any more.
-        sheng_audio_request(ShengAudioStopOutput);
-        sheng_audio_request(ShengAudioStopInput);
+        // Only stop streams that this client actually started, so read-only diagnostic clients never disrupt coreaudiod.
+        if (startedOut) sheng_audio_request(ShengAudioStopOutput);
+        if (startedIn) sheng_audio_request(ShengAudioStopInput);
+        startedOut = startedIn = false;
         native_audio_service[2] = native_audio_service[2] + 1;
         terminate();
         return kIOReturnSuccess;
@@ -125,6 +127,10 @@ public:
         if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
         if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}
+        if (selector == ShengAudioStartOutput) startedOut = true;
+        else if (selector == ShengAudioStopOutput) startedOut = false;
+        else if (selector == ShengAudioStartInput) startedIn = true;
+        else if (selector == ShengAudioStopInput) startedIn = false;
         return kIOReturnSuccess;
     }
 };
