@@ -16,7 +16,7 @@ workflows:
           cd "$CM_BUILD_DIR/.."
           git clone --recursive https://github.com/UniXNU/UniXNU.git UniXNU
           cd UniXNU
-          git checkout main
+          git checkout a8809a761b5286da0d5fc698b43e1ea4090cfeaf
           git submodule update --init --recursive
       - name: Checkout uefi-sheng
         script: |
