@@ -99,6 +99,14 @@ static int pick_idle_model(uint64_t map, int prime_cpu, bool wants_prime) {
     return map ? __builtin_ctzll(map) : -1;
 }
 
+static bool ep_bg_keep_active_model(int mode, bool has_gpu_render, int prime_cpu, uint32_t prime_role, uint64_t p_rec_mask) {
+    if (mode == 0 || !has_gpu_render) return false;
+    if (mode > 1) return true;
+    if (prime_cpu >= 0 && prime_cpu < 64 && prime_role >= 3u) return true;
+    const int rec_cpus = __builtin_popcountll(p_rec_mask);
+    return rec_cpus > 0 && rec_cpus <= 4 && (p_rec_mask & (1ULL << 6)) == 0;
+}
+
 static _Atomic bool g_stop = false;
 static void *reader_fn(void *arg) {
     (void)arg;
@@ -124,6 +132,20 @@ int main(void) {
     assert(pick_idle_model(gold_and_prime, 7, true) == 7);
     assert(pick_idle_model(gold_and_prime, 7, false) == 3);
     assert(pick_idle_model(1ULL << 7, 7, false) == 7);
+
+    /* ep-bg-keep gating: desktop 250 ms lease without active Prime render or Gold park allows E->P steal;
+     * active Prime render (role >= 3), Gold park (0xBF/0x9F), or strict mode 2 blocks E->P UT/BG steal. */
+    const uint64_t p_all = (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 6) | (1ULL << 7);
+    const uint64_t p_shed1 = (1ULL << 3) | (1ULL << 4) | (1ULL << 5) | (1ULL << 7);
+    const uint64_t p_shed2 = (1ULL << 3) | (1ULL << 4) | (1ULL << 7);
+    assert(!ep_bg_keep_active_model(0, true, 7, 3, p_shed1));
+    assert(!ep_bg_keep_active_model(1, false, 7, 3, p_shed1));
+    assert(!ep_bg_keep_active_model(1, true, 7, 0, p_all));
+    assert(!ep_bg_keep_active_model(1, true, 7, 2, p_all));
+    assert(ep_bg_keep_active_model(1, true, 7, 3, p_all));
+    assert(ep_bg_keep_active_model(1, true, 7, 0, p_shed1));
+    assert(ep_bg_keep_active_model(1, true, 7, 0, p_shed2));
+    assert(ep_bg_keep_active_model(2, true, 7, 0, p_all));
 
     /* Concurrent reader/writer stress under ASan/UBSan. */
     pthread_t readers[3];

@@ -718,6 +718,13 @@ static void touchIrq(void *) {
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
+// Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
+static volatile uint32_t gDisplayWakeCheckReq;
+extern "C" void sheng_touch_post_display_wake(void) {
+    __atomic_store_n(&gDisplayWakeCheckReq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
 static bool armTouchIrq(Session &s) {
     gTouchPin = reinterpret_cast<volatile uint32_t *>(s.tlmmIrq.va);
     uint32_t cfg = gTouchPin[0x8 / 4];
@@ -903,6 +910,36 @@ static void touchThread(void *, wait_result_t) {
                 seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
             }
             skipWait = false;
+            if (__atomic_exchange_n(&gDisplayWakeCheckReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                bool tddiAlive = false;
+                uint8_t wakeCheckPk[NVT_THP_PEEK_LEN];
+                for (unsigned tries = 0; tries < 10; ++tries) {
+                    if (nvt_peek_frame_header(&s->chip, wakeCheckPk) == 0 &&
+                        nvt_peek_valid(wakeCheckPk) &&
+                        nvt_peek_counter(wakeCheckPk) != lastCounter) {
+                        tddiAlive = true;
+                        break;
+                    }
+                    IOSleep(20);
+                }
+                if (!tddiAlive) {
+                    IOLog("sheng touch: THP stalled after display wake, re-kicking TDDI scanning\n");
+                    struct nvt_fw_info winfo = {};
+                    int wr = nvt_start_scanning(&s->chip, &winfo);
+                    if (wr && wr != NVT_ERR_FW && &native_touch_firmware && &native_touch_firmware_size && native_touch_firmware_size) {
+                        struct nvt_fw wfw;
+                        if (nvt_fw_parse(&wfw, native_touch_firmware, native_touch_firmware_size) == 0 &&
+                            nvt_download_firmware(&s->chip, &wfw) == 0) {
+                            wr = nvt_start_scanning(&s->chip, &winfo);
+                        }
+                    }
+                    nvt_touch_rebuild(s->core, NVT_REBUILD_LID);
+                    dozeAsked = false;
+                    lastContact = mach_absolute_time();
+                    IOLog("sheng touch: TDDI wake recovery rc=%d fw_ver=0x%x\n", wr, winfo.fw_ver);
+                }
+                skipWait = true;
+            }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             for (;;) {   // every frame that is ready now
                 native_touch_loop_step = 1;
