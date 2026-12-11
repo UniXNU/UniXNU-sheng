@@ -142,7 +142,9 @@ workflows:
           cd "$CM_BUILD_DIR/.."
           ./UniXNU/unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os "$OS_PROFILE"
           ./UniXNU/unixnu fetch --os "$OS_PROFILE" -D "$CM_BUILD_DIR"
-          python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --reuse-policies
+          sudo -n true && echo 'passwordless sudo available'
+          export UNIXNU_LAB_PASSWORD="${UNIXNU_LAB_PASSWORD:-unixnu}"
+          python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py"
           cd "$CM_BUILD_DIR"
           scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-sheng \
             --local-module RamBlock=../UniXNU/out/feeds/RamBlock-00a6e5dd \
