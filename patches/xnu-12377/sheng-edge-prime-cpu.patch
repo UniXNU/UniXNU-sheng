@@ -12,7 +12,8 @@ Prefer Prime X3 (CPU 7) for foreground/critical/active GPU render threads on PSE
 - Take over busy Prime X3 before idle-Gold fastpaths (`SCHED_STIR_POT`) and pull stranded
   GPU render threads off Gold via `sched_edge_balance` + `sched_edge_thread_avoid_processor`.
 - Keep E-preferred UT/BG threads on A510 (VDD_APC0) instead of stealing onto
-  Gold (VDD_APC1) while an active GPU render lease exists (edge-ep-bg-keep=1).
+  Gold (VDD_APC1) while an active GPU render thread is running on Prime X3 or Gold
+  core-parking (cpu6 derecommended) is active (edge-ep-bg-keep=1; 0=off, 2=strict 250ms lease).
 - Spill excess role == 0 threads from genuinely backed-up PSET_AMP_P (> p_cpus) onto idle A510
   (VDD_APC0) while A710 Gold core cpu6 (or cpu5-6) is WFI-parked (<= 4 recommended P cores with
   bit 6 cleared, edge-gold-spill-e=1, rollback 0).
@@ -278,47 +279,77 @@ index 815dfc5..a1dd133 100644
  	/* We only need to migrate threads if this is the last active or last recommended processor in the pset */
  	if (pset->online_processor_count == 0 || !pset_is_recommended(pset)) {
  		atomic_bitmap_clear(sched_edge_available_pset_bitmask, pset->pset_id, memory_order_relaxed);
-@@ -4846,6 +4988,19 @@ sched_edge_pset_peek_steal_possible(
+@@ -4816,6 +4958,31 @@ sched_edge_steal_thread_enabled(__unused processor_set_t pset)
+ 	return true;
+ }
+ 
++#if __AMP__
++/* sheng R5: keep E-preferred UT/BG threads on A510 (VDD_APC0) instead of stealing onto
++ * Gold (VDD_APC1) while Prime X3 is actively running a GPU render thread (role >= 3) or
++ * Gold WFI core-parking (cpu6 derecommended) is active. Ordinary desktop clients hold a
++ * 250 ms lease from occasional UI submits without occupying Prime X3; letting idle Gold
++ * cores drain E-cluster UT/BG backlog avoids desktop E-core choke while keeping MC120 intact. */
++static inline bool
++sheng_edge_ep_bg_keep_active(processor_set_t idle_pset)
++{
++	if (sheng_edge_ep_bg_keep == 0 || !sheng_sched_has_active_gpu_render()) {
++		return false;
++	}
++	if (sheng_edge_ep_bg_keep > 1) {
++		return true;
++	}
++	if (sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64 &&
++	    sheng_sched_cpu_running_role(sheng_edge_prime_cpu) >= 3u) {
++		return true;
++	}
++	const uint64_t rec_mask = os_atomic_load(&idle_pset->recommended_bitmask, relaxed);
++	const int rec_cpus = bit_count(rec_mask);
++	return rec_cpus > 0 && rec_cpus <= 4 && (rec_mask & (1ULL << 6)) == 0;
++}
++#endif
++
+ /*
+  * sched_edge_pset_peek_steal_possible()
+  *
+@@ -4846,6 +5013,18 @@ sched_edge_pset_peek_steal_possible(
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		int highest_populated_bucket = lsb_first(populated_queues);
  		if (highest_populated_bucket != -1) {
 +#if __AMP__
 +			/* sheng R5: keep E-preferred UT/BG threads on A510 (VDD_APC0) instead of stealing onto
-+			 * Gold (VDD_APC1) while a GPU renderer is active on Prime X3. */
-+			if (sheng_edge_ep_bg_keep != 0 &&
-+			    idle_pset->pset_type == PSET_AMP_P &&
++			 * Gold (VDD_APC1) while Prime X3 is actively rendering or Gold-shedding. */
++			if (idle_pset->pset_type == PSET_AMP_P &&
 +			    steal_from_pset->pset_type == PSET_AMP_E &&
 +			    silo_id != idle_pset->pset_id &&
 +			    highest_populated_bucket >= TH_BUCKET_SHARE_UT &&
 +			    pset_available_cpu_count(steal_from_pset) > 0 &&
-+			    sheng_sched_has_active_gpu_render()) {
++			    sheng_edge_ep_bg_keep_active(idle_pset)) {
 +				continue;
 +			}
 +#endif
  			sched_clutch_edge silo_edge =
  			    sched_edge_config_get(silo_id, idle_pset->pset_id, highest_populated_bucket);
  			if (silo_edge.sce_steal_allowed || (silo_id == idle_pset->pset_id)) {
-@@ -4917,6 +5072,19 @@ sched_edge_pset_steal_thread(
+@@ -4917,6 +5096,18 @@ sched_edge_pset_steal_thread(
  		    sched_edge_steal_silo_from_pset_id(silo_id, &steal_from_pset->pset_clutch_root);
  		bitmap_t populated_queues = os_atomic_load(steal_silo->sess_populated_steal_queues, relaxed);
  		for (int bucket = lsb_first(populated_queues); bucket >= 0; bucket = lsb_next(populated_queues, bucket)) {
 +#if __AMP__
 +			/* sheng R5: keep E-preferred UT/BG threads on A510 (VDD_APC0) instead of stealing onto
-+			 * Gold (VDD_APC1) while a GPU renderer is active on Prime X3. */
-+			if (sheng_edge_ep_bg_keep != 0 &&
-+			    idle_pset->pset_type == PSET_AMP_P &&
++			 * Gold (VDD_APC1) while Prime X3 is actively rendering or Gold-shedding. */
++			if (idle_pset->pset_type == PSET_AMP_P &&
 +			    steal_from_pset->pset_type == PSET_AMP_E &&
 +			    silo_id != idle_pset->pset_id &&
 +			    bucket >= TH_BUCKET_SHARE_UT &&
 +			    pset_available_cpu_count(steal_from_pset) > 0 &&
-+			    sheng_sched_has_active_gpu_render()) {
++			    sheng_edge_ep_bg_keep_active(idle_pset)) {
 +				break;
 +			}
 +#endif
  			sched_clutch_edge silo_edge = sched_edge_config_get(silo_id, idle_pset->pset_id, bucket);
  			if ((silo_edge.sce_steal_allowed == false) && (silo_id != idle_pset->pset_id)) {
  				/*
-@@ -5701,6 +5869,37 @@ sched_edge_run_count_incr(thread_t thread)
+@@ -5701,6 +5892,37 @@ sched_edge_run_count_incr(thread_t thread)
   * better place where it would prefer to run.
   * Called on current_processor(), for the current thread, with the pset lock held.
   */
@@ -356,7 +387,7 @@ index 815dfc5..a1dd133 100644
  static bool
  sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
  {
-@@ -5712,6 +5911,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5712,6 +5934,37 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  		return false;
  	}
  
@@ -394,7 +425,7 @@ index 815dfc5..a1dd133 100644
  	/*
  	 * On quantum expiry, check the migration bitmask if this thread should be migrated off this core.
  	 * A migration is only recommended if there's also an idle core available that needn't be avoided.
-@@ -5740,7 +5970,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
+@@ -5740,7 +5993,12 @@ sched_edge_thread_avoid_processor(processor_t processor, thread_t thread, ast_t
  	if (SCHED_CLUTCH_THREAD_PSET_BOUND(thread) == false &&
  	    preferred_pset->pset_id != processor->processor_set->pset_id &&
  	    edge.sce_migration_allowed == false &&
@@ -408,7 +439,7 @@ index 815dfc5..a1dd133 100644
  		/*
  		 * Thread isn't allowed to be here, according to the edge migration graph.
  		 * Perhaps the thread's priority or boundness or its thread group's preferred
-@@ -5889,9 +6124,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
+@@ -5889,9 +6147,59 @@ sched_edge_running_rebal_candidate_best_eligible_cpu(processor_set_t idle_pset,
   * Called with idle_pset's lock held but drops it before returning.
   */
  static bool
@@ -469,7 +500,7 @@ index 815dfc5..a1dd133 100644
  	pset_unlock(idle_pset);
  
  	/*
-@@ -6259,6 +6544,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+@@ -6259,6 +6567,34 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
  	/* Look at edge weights to decide the most ideal migration candidate for this thread */
  	selected_pset = sched_edge_migrate_edges_evaluate(preferred_pset, preferred_pset_load, thread);
  
