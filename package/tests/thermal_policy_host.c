@@ -138,6 +138,55 @@ static void test_snapshot_freshness(void)
     assert(sheng_thermal_snapshot_fresh(1, 0ull, 5000000000ull, 2000000000ull) == 0);
 }
 
+static void test_render_workload_policy(void)
+{
+    struct sheng_render_workload_state st = {0, 0};
+
+    /* Pure WindowServer desktop framing (has_gpu_render=0): NEVER triggers even with high GPU busy. */
+    for (int i = 0; i < 20; ++i) {
+        assert(sheng_render_workload_update(&st, 1, 0, 1, 500u) == 0);
+    }
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Desktop non-WS GPU client (ControlCenter/Music/Chrome): occasional 1-of-6 Prime hits (~16% duty)
+     * and low GPU busy (120 pm) MUST NOT engage sustained render mode! */
+    for (int i = 0; i < 60; ++i) {
+        const int hit = (i % 6 == 0) ? 1 : 0;
+        assert(sheng_render_workload_update(&st, 1, 1, hit, 120u) == 0);
+    }
+    assert(st.active == 0u);
+
+    /* Sustained CPU-bound 3D renderer (low GPU busy 100 pm, Prime role==3): engages after 5 ticks (40 ms). */
+    st.duty = 0u;
+    st.active = 0u;
+    for (int i = 0; i < 4; ++i) {
+        assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 0);
+    }
+    assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 1);
+    assert(st.active == 1u && st.duty == 10u);
+    /* Saturates at 16 and survives a brief 4-tick fence wait without dropping out. */
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 1, 1, 100u) == 1);
+    assert(st.duty == 16u);
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 1, 0, 50u) == 1);
+    assert(st.active == 1u && st.duty == 12u);
+
+    /* Leaving game (has_gpu_render=0) decays smoothly (-2/tick) to exit at duty <= 3. */
+    for (int i = 0; i < 4; ++i) assert(sheng_render_workload_update(&st, 1, 0, 0, 0u) == 1);
+    assert(st.duty == 4u);
+    assert(sheng_render_workload_update(&st, 1, 0, 0, 0u) == 0);
+    assert(st.active == 0u && st.duty == 2u);
+
+    /* GPU-heavy multi-threaded 3D game (gpu_busy_pm >= 250, prime_is_render=0): engages immediately on tick 1
+     * and holds hysteresis down to gpu_busy_pm >= 200. */
+    st.duty = 0u;
+    st.active = 0u;
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 249u) == 0);
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 250u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+    assert(sheng_render_workload_update(&st, 1, 1, 0, 200u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+}
+
 static void test_d0_framing_cap(void)
 {
     const uint32_t d0_max = 2016000u, e_floor = 768000u;
@@ -145,15 +194,14 @@ static void test_d0_framing_cap(void)
     assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 0, 1, 950u, 1, 1, 1, 1u) == d0_max);
     assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 0, 950u, 1, 1, 1, 0u) == d0_max);
     assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 499u, 1, 1, 1, 1u) == d0_max);
-    /* Normal unclipped framing (or latched gold_shed): 1344 MHz efficiency knee. */
-    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 0, 0, 0, 1u) == 1344000u);
-    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 0, 950u, 0, 0, 0, 1u) == 1344000u);
-    /* Active d2 clipping or p_lmh_active: immediate 1017.6 MHz shed. */
-    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 1, 0, 0, 1u) == 1017600u);
-    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 0, 0, 1, 1u) == 1017600u);
-    /* Severe d2 clip (< 92%): immediate 902.4 MHz shed, never violating spinlock-safe e_floor. */
-    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 1, 1, 1, 1u) == 902400u);
-    assert(sheng_d0_framing_cap_khz(d0_max, 960000u, 1, 1, 950u, 1, 1, 1, 1u) == 960000u);
+    /* Normal unclipped framing (or latched gold_shed): 1536.0 MHz efficiency knee (below 1785-2016 MHz cliff). */
+    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 0, 0, 0, 1u) == 1536000u);
+    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 0, 950u, 0, 0, 0, 1u) == 1536000u);
+    /* Active d2 clipping, severe clip, or p_lmh_active: floor stays >= 1344.0 MHz (never crushed to 902-1017 MHz). */
+    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 1, 0, 0, 1u) == 1344000u);
+    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 0, 0, 1, 1u) == 1344000u);
+    assert(sheng_d0_framing_cap_khz(d0_max, e_floor, 1, 1, 950u, 1, 1, 1, 1u) == 1344000u);
+    assert(sheng_d0_framing_cap_khz(d0_max, 1459200u, 1, 1, 950u, 1, 1, 1, 1u) == 1459200u);
 }
 
 static void test_d1_lmh_cap(void)
@@ -187,7 +235,7 @@ static void test_d1_lmh_cap(void)
 
 static void test_gold_shed_policy(void)
 {
-    struct sheng_gold_shed_state st = {0, 0, 0, 0, 0};
+    struct sheng_gold_shed_state st = {0};
 
     /* Disabled or not ready: never parks A710 cores. */
     assert(sheng_gold_shed_update(&st, 0u, 1, 1, 950u, 1, 1, 4u, 0u, 16000000ull) == SHENG_CPU_MASK_ALL);
@@ -281,14 +329,265 @@ static void test_gold_shed_policy(void)
     assert(st.active == 2u && st.stage2_clip_armed == 0u);
 }
 
+static void test_gold_shed_mt_release(void)
+{
+    struct sheng_gold_shed_state st = {0};
+
+    /* 1T CPU-bound 3D game (gpu_busy_pm=450 < 500): enters 0xBF and stays 0xBF even with 3 hot Gold cores. */
+    for (int i = 0; i < 20; ++i) {
+        assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 0, 0, 3u, 0u, 8000000ull, 450u, 2850u) == SHENG_CPU_MASK_SHED_A710_1);
+    }
+    assert(st.active == 1u && st.mt_sat_ns == 0ull && st.mt_hold_ns == 0ull);
+
+    /* MT AAA rendering (gpu_busy_pm=650 >= 500, 3 saturated Gold cores): accumulates 40 ms -> releases to 0xFF! */
+    for (int i = 0; i < 4; ++i) {
+        assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 1, 0, 3u, 0u, 8000000ull, 650u, 2850u) == SHENG_CPU_MASK_SHED_A710_1);
+    }
+    assert(st.mt_sat_ns == 32000000ull);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 1, 0, 3u, 0u, 8000000ull, 650u, 2850u) == SHENG_CPU_MASK_ALL);
+    assert(st.active == 0u && st.mt_sat_ns == 0ull && st.mt_hold_ns == 1500000000ull);
+
+    /* Anti-ping-pong hysteresis: spreading 2.84 cores across 4 Gold cores (710 pm each -> d1_hot_cores=0,
+     * d1_sum_busy=2840 >= 2000) with gpu_busy=480 >= 450 refreshes 1.5 s hold and stays 0xFF indefinitely. */
+    for (int i = 0; i < 100; ++i) {
+        assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 1, 0, 0u, 0u, 50000000ull, 480u, 2840u) == SHENG_CPU_MASK_ALL);
+        assert(st.mt_hold_ns == 1500000000ull && st.active == 0u);
+    }
+
+    /* Leaving MT saturation (low Gold sum 1000 < 2000): decays 1.5 s hold cleanly, then allows 1T 0xBF again. */
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 0, 0, 3u, 0u, 1499000000ull, 300u, 1000u) == SHENG_CPU_MASK_ALL);
+    assert(st.mt_hold_ns == 1000000ull);
+    assert(sheng_gold_shed_update_ex(&st, 1u, 1, 1, 950u, 0, 0, 3u, 0u, 1000000ull, 300u, 1000u) == SHENG_CPU_MASK_SHED_A710_1);
+    assert(st.mt_hold_ns == 0ull && st.active == 1u);
+
+    /* Manual forced Stage-2 (shed_mode == 2) still obeys explicit user override even under MT saturation. */
+    struct sheng_gold_shed_state st2 = {0};
+    for (int i = 0; i < 10; ++i) {
+        assert(sheng_gold_shed_update_ex(&st2, 2u, 1, 1, 950u, 1, 0, 4u, 0u, 16000000ull, 850u, 3800u) == SHENG_CPU_MASK_SHED_A710_2);
+    }
+
+    /* Overflow-safety: UINT64_MAX dt_ns during MT saturation enters mt_hold_ns cleanly without wraparound. */
+    struct sheng_gold_shed_state st3 = {0};
+    assert(sheng_gold_shed_update_ex(&st3, 1u, 1, 1, 950u, 0, 0, 3u, 0u, UINT64_MAX, 700u, 2800u) == SHENG_CPU_MASK_ALL);
+    assert(st3.mt_hold_ns == 1500000000ull && st3.active == 0u);
+}
+
+static void test_game_knee_policy(void)
+{
+    struct sheng_game_knee_state st = {0, 0};
+
+    /* Disabled resets state cleanly and never activates. */
+    assert(sheng_game_knee_update(&st, 0, 1, 900u, 500u, 500u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Desktop (!render_framing) or GPU < 800 pm: never engages. */
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 0, 950u, 500u, 500u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 1, 799u, 500u, 500u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* P-core saturated or near entry hysteresis (d1 >= 750 or d2 >= 780): NEVER enters even at gpu_busy=950. */
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 1, 950u, 750u, 600u) == 0);
+    for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 1, 950u, 600u, 780u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Truly GPU-bound (gpu_busy >= 800, d1 < 750, d2 < 780): engages on tick 5 (duty reaches 10). */
+    for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 800u, 600u, 650u) == 0);
+    assert(sheng_game_knee_update(&st, 1, 1, 800u, 600u, 650u) == 1);
+    assert(st.active == 1u && st.duty == 10u);
+
+    /* Saturates at 16 and holds down to gpu_busy >= 720 (even if d1/d2 rise moderately to 820/850 < 880/900). */
+    for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 880u, 820u, 850u) == 1);
+    assert(st.duty == 16u);
+    for (int i = 0; i < 5; ++i) assert(sheng_game_knee_update(&st, 1, 1, 720u, 879u, 899u) == 1);
+    assert(st.active == 1u && st.duty == 16u);
+
+    /* Drops below 720 while still framing: decays -1/tick and exits at duty <= 3 (13 ticks). */
+    for (int i = 0; i < 12; ++i) assert(sheng_game_knee_update(&st, 1, 1, 719u, 600u, 650u) == 1);
+    assert(st.duty == 4u);
+    assert(sheng_game_knee_update(&st, 1, 1, 719u, 600u, 650u) == 0);
+    assert(st.active == 0u && st.duty == 3u);
+
+    /* P-core saturation (d1 >= 880 or d2 >= 900) IMMEDIATELY releases active knee in 1 tick and clears duty! */
+    for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
+    assert(st.active == 1u);
+    assert(sheng_game_knee_update(&st, 1, 1, 900u, 880u, 600u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+    for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
+    assert(st.active == 1u);
+    assert(sheng_game_knee_update(&st, 1, 1, 900u, 600u, 900u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Leaving game (!render_framing) decays faster (-2/tick) to exit cleanly. */
+    for (int i = 0; i < 6; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
+    assert(st.active == 1u && st.duty == 12u);
+    for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 0, 900u, 600u, 600u) == 1);
+    assert(st.duty == 4u);
+    assert(sheng_game_knee_update(&st, 1, 0, 900u, 600u, 600u) == 0);
+    assert(st.active == 0u && st.duty == 2u);
+
+    /* Rollback disabled clears active latch immediately. */
+    for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
+    assert(st.active == 1u);
+    assert(sheng_game_knee_update(&st, 0, 1, 900u, 600u, 600u) == 0);
+    assert(st.active == 0u && st.duty == 0u);
+
+    /* Raised domain V/F efficiency-knee floors: d2 >= 2323.2 MHz, d1 >= 1920.0 MHz, d0 untouched. */
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 75000, 75000, 0, 1) == 2956800u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 75000, 75000, 1, 0) == 2956800u);
+    assert(sheng_game_knee_cap_khz(0u, 2016000u, 95000, 95000, 1, 1) == 2016000u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, THERMAL_NONE, THERMAL_NONE, 1, 1) == 2515200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 87999, 91999, 1, 1) == 2515200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 88000, 80000, 1, 1) == 2323200u);
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 80000, 92000, 1, 1) == 2323200u); /* p_hot - 4 C = 88 C */
+    assert(sheng_game_knee_cap_khz(2u, 2956800u, 96000, 96000, 1, 1) == 2323200u); /* strict floor >= 2323.2 MHz */
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 87999, 91999, 1, 1) == 2054400u);
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 88000, 80000, 1, 1) == 1920000u);
+    assert(sheng_game_knee_cap_khz(1u, 2803200u, 96000, 96000, 1, 1) == 1920000u); /* strict floor >= 1920.0 MHz */
+
+    /* Raised L3 knee floor: 0 uncapped when disabled/inactive, 1651.2 MHz < 86 C, 1536.0 MHz >= 86 C. */
+    assert(sheng_game_knee_l3_cap_khz(75000, 0, 1) == 0u);
+    assert(sheng_game_knee_l3_cap_khz(75000, 1, 0) == 0u);
+    assert(sheng_game_knee_l3_cap_khz(THERMAL_NONE, 1, 1) == 1651200u);
+    assert(sheng_game_knee_l3_cap_khz(85999, 1, 1) == 1651200u);
+    assert(sheng_game_knee_l3_cap_khz(86000, 1, 1) == 1536000u);
+    assert(sheng_game_knee_l3_cap_khz(96000, 1, 1) == 1536000u);
+
+    /* GPU-bound gaming caps CPU mem_bcm to tier 1; disabled/inactive or already <= 1 keeps policy max. */
+    assert(sheng_game_knee_mem_bcm_max_tier(0, 1, 2u) == 2u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 0, 2u) == 2u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 2u) == 1u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 1u) == 1u);
+    assert(sheng_game_knee_mem_bcm_max_tier(1, 1, 0u) == 0u);
+}
+
+static void test_battery_thermal_bypass_policy(void)
+{
+    uint8_t active = 0u;
+
+    /* Manual user charge limit always wins and clears automatic bypass state. */
+    active = 1u;
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 85u, 1, 95, 82000) == 85u);
+    assert(active == 0u);
+
+    /* Disabled, on battery, invalid SoC, or missing thermal reading stays off. */
+    assert(sheng_battery_thermal_bypass_update(&active, 0, 0u, 1, 95, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 95, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, -1, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 95, THERMAL_NONE) == 0u && active == 0u);
+
+    /* Below entry thresholds (SoC < 60% or desktop fast-charge temp < 80 C): stays off. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 59, 85000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 85, 79999) == 0u && active == 0u);
+
+    /* Entry at SoC >= 60% and temp >= 80 C returns constant 60% bypass limit. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 60, 80000) == 60u && active == 1u);
+
+    /* Hysteresis holds in 70..79.9 C and SoC 58..59%. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 58, 70000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 100, 75000) == 60u && active == 1u);
+
+    /* Exits when temp drops below 70 C. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 69999) == 0u && active == 0u);
+
+    /* Re-enters and exits cleanly when SoC drops below 58% or AC disconnects. */
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 57, 82000) == 0u && active == 0u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
+    assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 75, 82000) == 0u && active == 0u);
+}
+
+static void test_anti_lmh_soft_cap(void)
+{
+    /* Disabled, non-framing, 1T Minecraft (gpu_busy_pm < 500), unknown temp, or cool (< 86 C): uncapped. */
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 0, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 1, 0, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 95000, 1, 1, 499u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, THERMAL_NONE, 1, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 85999, 1, 1, 700u) == 2956800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 85999, 1, 1, 700u) == 2803200u);
+
+    /* d0 (A510) is always untouched by VDD_APC1 anti-LMh soft cap. */
+    assert(sheng_anti_lmh_cap_khz(0u, 2016000u, 95000, 1, 1, 900u) == 2016000u);
+
+    /* d2 (X3) smooth 3-step ladder: 86..89.9 C -> 2515.2, 90..93.9 C -> 2323.2, >= 94 C -> 2092.8 MHz. */
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 86000, 1, 1, 500u) == 2515200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 89999, 1, 1, 900u) == 2515200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 90000, 1, 1, 500u) == 2323200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 93999, 1, 1, 900u) == 2323200u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 94000, 1, 1, 500u) == 2092800u);
+    assert(sheng_anti_lmh_cap_khz(2u, 2956800u, 98000, 1, 1, 900u) == 2092800u);
+
+    /* d1 (4xGold) smooth 3-step ladder: 86..89.9 C -> 2188.8, 90..93.9 C -> 2054.4, >= 94 C -> 1920.0 MHz. */
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 86000, 1, 1, 500u) == 2188800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 89999, 1, 1, 900u) == 2188800u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 90000, 1, 1, 500u) == 2054400u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 93999, 1, 1, 900u) == 2054400u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 94000, 1, 1, 500u) == 1920000u);
+    assert(sheng_anti_lmh_cap_khz(1u, 2803200u, 98000, 1, 1, 900u) == 1920000u);
+
+    /* Never raises a lower non_turbo_max_khz (e.g. small test LUT). */
+    assert(sheng_anti_lmh_cap_khz(2u, 2400000u, 95000, 1, 1, 800u) == 2400000u);
+    assert(sheng_anti_lmh_cap_khz(1u, 1800000u, 95000, 1, 1, 800u) == 1800000u);
+}
+
+static void test_mem_bcm_effective_max_tier(void)
+{
+    struct sheng_mem_bcm_cap_state st = {0};
+
+    /* Disabled or policy_max_tier <= 1: preserve policy_max_tier verbatim. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 0, 1, 900u, 0, 95000, 1, 2u, 2u) == 2u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 900u, 0, 95000, 1, 2u, 1u) == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 900u, 0, 95000, 1, 2u, 0u) == 0u);
+
+    /* Pure CPU (!render_framing) or low-GPU 3D (< 500 pm): keep tier 2 even when hot. */
+    st.hot_latch = 0u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 0, 900u, 0, 92000, 1, 2u, 2u) == 2u);
+    assert(st.hot_latch == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 499u, 0, 92000, 1, 2u, 2u) == 2u);
+
+    /* Cold heavy 3D burst (< 88 C, !mem_thermal, tl < 2, !game_knee): keep tier 2. */
+    st.hot_latch = 0u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 850u, 0, 87999, 0, 1u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+
+    /* Hot heavy 3D (>= 88 C): caps to tier 1 even when game_knee == 0 (CPU saturated). */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 850u, 0, 88000, 0, 1u, 2u) == 1u);
+    assert(st.hot_latch == 1u);
+
+    /* Hysteresis holds in 84..87.9 C and releases cleanly below 84 C. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 500u, 0, 84000, 0, 0u, 2u) == 1u);
+    assert(st.hot_latch == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 500u, 0, 83999, 0, 0u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+
+    /* DDR mem-thermal or live_therm_level >= 2 during heavy 3D caps to tier 1 immediately. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 600u, 0, 75000, 1, 0u, 2u) == 1u);
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 600u, 0, 75000, 0, 2u, 2u) == 1u);
+
+    /* game_knee_active alone continues to cap to tier 1. */
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 820u, 1, 70000, 0, 0u, 2u) == 1u);
+
+    /* Missing temp clears hot_latch cleanly. */
+    st.hot_latch = 1u;
+    assert(sheng_mem_bcm_effective_max_tier(&st, 1, 1, 820u, 0, THERMAL_NONE, 0, 0u, 2u) == 2u);
+    assert(st.hot_latch == 0u);
+}
+
 int main(void)
 {
     test_cpu_thermal_caps();
+    test_render_workload_policy();
     test_d0_framing_cap();
     test_d1_lmh_cap();
     test_gold_shed_policy();
+    test_gold_shed_mt_release();
+    test_game_knee_policy();
+    test_anti_lmh_soft_cap();
+    test_mem_bcm_effective_max_tier();
+    test_battery_thermal_bypass_policy();
     test_gpu_thermal_and_dcvs();
     test_snapshot_freshness();
-    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed, DDR hyst, GPU DCVS & thermal ceiling)\n");
+    printf("PASS: thermal_policy_host (CPU E-first shedding, ACK P curves, gold shed + MT release, game knee, anti-LMh soft cap, mem_bcm cap, DDR hyst, GPU DCVS & thermal ceiling)\n");
     return 0;
 }

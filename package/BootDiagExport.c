@@ -89,6 +89,267 @@ static int unixnu_cpufreq_lut SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_cpufreq_lut, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_cpufreq_lut, "S",
             "Cached raw SM8550 EPSS frequency LUT snapshot, version 2");
 
+#include "ShengPowerPolicy.h"
+#define BDE_DC __attribute__((section("__DATA_CONST,__const")))
+#define BL_DC_STR BDE_DC
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
+extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
+extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_dcvs_extra[8] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
+extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
+extern int sheng_thermal_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
+
+static int unixnu_require_root(const struct sysctl_req *req) {
+  if (!req->newptr) return 0;
+  return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
+}
+
+static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_power_mode) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_mode_valid((uint32_t)value)) return EINVAL;
+  if (sheng_power_policy_set_mode) sheng_power_policy_set_mode((uint32_t)value, 1);
+  else __atomic_store_n(&sheng_power_mode, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_power_mode[] BDE_DC = "Sheng platform power mode (0=auto, 1=low, 2=high)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_power_mode, "I",
+            d_power_mode);
+
+static int unixnu_psci_idle SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_psci_idle_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_psci_idle_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return armcpu_psci_idle_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_psci_idle[] BDE_DC = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive, 3=canary, 4=parked)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_psci_idle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_psci_idle, "I", d_psci_idle);
+
+static int unixnu_panel_off_park SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_panel_off_park_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_panel_off_park_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_panel_off_park_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_off_park[] BDE_DC = "Panel-off scheduler core-parking mode (0=off, 1=0x07 E-cores, 2=0x01 CPU0)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_off_park, "I", d_panel_off_park);
+
+static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_display_standby_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_display_standby_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_display_standby_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_limit_pct) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_limit_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent (0=off, 60..95)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
+            d_charge_limit);
+
+static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_kb_backlight_level) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_kb_backlight_level, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_kb_backlight_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_kb_backlight_level, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_kb_backlight_apply) sheng_kb_backlight_apply((uint32_t)value);
+  return 0;
+}
+static const char d_kb_bl[] BDE_DC = "Keyboard cover backlight level (0..100)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_kb_backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_kb_backlight, "I",
+            d_kb_bl);
+
+static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_led_mode) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_led_mode, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_led_mode_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_led_mode, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_led_refresh) sheng_led_refresh();
+  return 0;
+}
+static const char d_led_mode[] BDE_DC = "Front privacy green LED mode (0=auto, 1=off, 2=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
+            d_led_mode);
+
+static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const uint32_t mode = sheng_power_read_mode();
+  const uint32_t mask = sheng_power_read_settings();
+  const uint32_t charge_limit = sheng_power_read_charge_limit();
+  const uint32_t kb_bl = sheng_power_read_kb_backlight();
+  const uint32_t led = sheng_power_read_led_mode();
+  const uint32_t ac = (mask & SHENG_PM_BIT_AC_CONNECTED) ? 1u : 0u;
+  const uint32_t panel_off = &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0u;
+  const uint32_t sleeping = &sheng_system_sleeping ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) : 0u;
+  const int32_t stage = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[0], __ATOMIC_RELAXED) : 0;
+  const int32_t callbacks = &sheng_power_policy_stats ? __atomic_load_n(&sheng_power_policy_stats[1], __ATOMIC_RELAXED) : 0;
+  char text[256];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_pm[] BDE_DC =
+      "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
+  const int n = snprintf(text, sizeof text, f_pm,
+                         mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
+            d_pm_settings);
+
+static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  enum { DispDiagCap = 8192 };
+  char *text = (char *)IOMallocData(DispDiagCap);
+  if (!text) return ENOMEM;
+  size_t len = 0;
+#define DD_PUT(...) do { \
+  if (len + 1 < DispDiagCap) { \
+    const int n = snprintf(text + len, DispDiagCap - len, __VA_ARGS__); \
+    if (n > 0) len += (size_t)n < DispDiagCap - len ? (size_t)n : (DispDiagCap - 1 - len); \
+  } \
+} while (0)
+  if (&native_gpu_dcvs && native_gpu_dcvs[0]) {
+    static const char f_dcvs[] BDE_DC =
+      "[gpu dcvs] level=%u changes=%u failed=%u busy=%u%% touch=%u wake=%u disp_hint=%u disp_wake=%u disp_boost=%u therm_cap=%u cool=%u\n";
+    const volatile uint32_t *ex = &native_gpu_dcvs_extra ? native_gpu_dcvs_extra : NULL;
+    DD_PUT(f_dcvs, native_gpu_dcvs[1], native_gpu_dcvs[2], native_gpu_dcvs[3], native_gpu_dcvs[4],
+           native_gpu_dcvs[13], native_gpu_dcvs[14],
+           ex ? ex[0] : 0u, ex ? ex[1] : 0u, ex ? ex[2] : 0u, ex ? ex[3] : 0u, ex ? ex[4] : 0u);
+  }
+  if (&native_gpu_llcc) {
+    static const char f_llcc[] BL_DC_STR =
+      "[gpu llcc] en=%u gpu=%u htw=%u rep=%u ver=0x%x banks=%u r0=0x%x r1=0x%x st=%x>%x/%x>%x fail=%u:0x%x:0x%x\n";
+    const volatile uint32_t *lc = native_gpu_llcc;
+    DD_PUT(f_llcc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[10], lc[11],
+           lc[6], lc[7], lc[8], lc[9], lc[12], lc[13], lc[14]);
+  }
+  if (&native_gpu_ifpc) {
+    static const char f_ifpc[] BDE_DC =
+      "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u pauses=%u resumes=%u\n";
+    const volatile uint32_t *ip = native_gpu_ifpc;
+    DD_PUT(f_ifpc, ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7], ip[8], ip[9], ip[10], ip[11]);
+  }
+  if (&sheng_edge_cross_type_steals && &sheng_edge_idle_beside_excess) {
+    static const char f_edge[] BDE_DC = "[edge] steals E=%u P=%u idle_beside_excess E=%u P=%u\n";
+    DD_PUT(f_edge, sheng_edge_cross_type_steals[0], sheng_edge_cross_type_steals[1],
+           sheng_edge_idle_beside_excess[0], sheng_edge_idle_beside_excess[1]);
+  }
+  if (&sheng_thermal_row) {
+    char trow[256];
+    static const char f_row[] BDE_DC = "%s\n";
+    for (unsigned ti = 0; ti < 2; ++ti) {
+      if (sheng_thermal_row(ti, trow, sizeof trow)) DD_PUT(f_row, trow);
+    }
+  }
+  if (&sheng_sleep_stats) {
+    static const char f_slp[] BDE_DC =
+      "[sleep] stage=%d sleeps=%d lid=%d pwr=%d will=%d woke=%d btn_stage=%d btn_irqs=%d btn_rpts=%d\n";
+    const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
+    DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
+           sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&armcpu_stats_row) {
+    char crow[256];
+    static const char f_crow[] BDE_DC = "%s\n";
+    for (unsigned ci = 0; ci < 20; ++ci) {
+      if (!armcpu_stats_row(ci, crow, sizeof crow)) break;
+      DD_PUT(f_crow, crow);
+    }
+  }
+  if (&native_backlight_bl_en) {
+    static const char f_blen[] BDE_DC =
+      "[backlight bl_en] gate=%u a=0x%x b=0x%x off=%u on=%u mask=0x%x\n";
+    const volatile uint32_t *be = native_backlight_bl_en;
+    DD_PUT(f_blen, be[0], be[1], be[2], be[3], be[4], be[5]);
+  }
+  if (&sheng_display_standby_diag_row) {
+    char drow[256];
+    static const char f_drow[] BDE_DC = "%s\n";
+    for (unsigned di = 0; di < 5; ++di) {
+      if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
+      DD_PUT(f_drow, drow);
+    }
+  }
+  if (&native_ufs_stats_text) {
+    char urow[384];
+    urow[0] = '\0';
+    native_ufs_stats_text(urow, sizeof urow);
+    if (urow[0]) {
+      static const char f_ufs[] BDE_DC = "[ufs] %s\n";
+      DD_PUT(f_ufs, urow);
+    }
+  }
+#undef DD_PUT
+  text[len] = 0;
+  const int error = SYSCTL_OUT(req, text, len);
+  IOFreeData(text, DispDiagCap);
+  return error;
+}
+static const char d_disp_diag[] BDE_DC = "Live display standby, GPU DCVS/LLCC/IFPC, sleep, PSCI, and UFS telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_disp_diag, "A",
+            d_disp_diag);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
