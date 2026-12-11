@@ -142,28 +142,39 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
-      - name: Re-pin moved Ath12kWifi source revisions
+      - name: Fetch the locked FreeBSD Wi-Fi source
         working-directory: device
         run: |
           python3 - <<'PY'
-          import json, subprocess, sys
+          import json
           from pathlib import Path
-          path = Path('drivers/Ath12kWifi/tools/source-lock.json')
-          record = json.loads(path.read_text())
-          entry = record['freebsd']
-          commit = '3eb35a58c777061124012cd868fda7e47771c022'
-          try:
-              out = subprocess.run(['git', 'ls-remote', entry['url'], 'refs/heads/' + entry['ref']],
-                                   capture_output=True, text=True, timeout=600).stdout.split()
-              found = [token for token in out if len(token) == 40]
-              if found:
-                  commit = found[0]
-          except Exception as error:
-              print('freebsd: keep fallback pin: %s' % error, file=sys.stderr)
-          if commit != entry['commit']:
-              print('freebsd: %s -> %s' % (entry['commit'], commit))
-              entry['commit'] = commit
-          path.write_text(json.dumps(record, indent=2) + chr(10))
+          import subprocess
+
+          driver = Path('drivers/Ath12kWifi')
+          source = json.loads((driver / 'tools/source-lock.json').read_text())['freebsd']
+          directory = driver / 'deps/freebsd'
+
+          def git(*args, **kwargs):
+              return subprocess.run(['git', '-C', str(directory), *args], text=True, **kwargs)
+
+          if not (directory / '.git').exists():
+              directory.mkdir(parents=True, exist_ok=True)
+              git('init', '-q', check=True)
+              git('remote', 'add', 'origin', source['url'], check=True)
+              git('config', 'remote.origin.promisor', 'true', check=True)
+              git('config', 'remote.origin.partialclonefilter', 'blob:none', check=True)
+
+          head = git('rev-parse', '--verify', 'HEAD', capture_output=True)
+          if head.returncode != 0 or head.stdout.strip() != source['commit']:
+              git('fetch', '--depth=1', '--filter=blob:none', 'origin', source['commit'], check=True)
+              paths = [path.strip('/') for path in source['paths']]
+              git('sparse-checkout', 'set', '--cone', '--', *paths, check=True)
+              git('checkout', '--detach', 'FETCH_HEAD', check=True)
+
+          revision = git('rev-parse', 'HEAD', capture_output=True, check=True).stdout.strip()
+          if revision != source['commit']:
+              raise SystemExit(f"FreeBSD source: expected {source['commit']}, found {revision}")
+          print(f'FreeBSD Wi-Fi source: {revision}')
           PY
       - name: Prepare installation
         working-directory: UniXNU
