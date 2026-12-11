@@ -121,6 +121,13 @@ revision = "f08e5c5e1449ecc0730a335e66978c52732f451b"
 command = "gh workflow run macos-lab.yml --ref fix/ci-cache-publish-after-build --field core_ref=0000000000000000000000000000000000000000 --field root_storage=false"
 result = "The deliberate unavailable-core workflow run was accepted and failed during checkout. Build-input and kernel-record cache saves both reported skipped under the successful-image publication condition."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+command = "python3 scripts/check-display-standby-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Extended owned_memory_outside_reserved from 0xd0000000:0x10000 to 0xd0000000:0x11000 to reserve the 4 KiB low-DRAM WC page at 0xd0010000 for Dual-DSI CMD DMA on all board memory sizes."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -201,6 +208,13 @@ result = "Boot da1dbd496 recorded 6,680 exact SpringBoard samples with CPU IDs, 
 kind = "source"
 reference = "package/ThermalPolicy.h"
 result = "Replaced the unconditional over_any 75% P-cluster cliff with ACK-aligned E-first shedding (d0 82/66/55% above 85/90/95 C or P LMh, never below gEFloorKHz=768 MHz) plus efficiency-knee d0 framing caps (1344/1017.6/902.4 MHz when d2_busy >= 500 or Gold-shed latched), d1 LMh anti-overvoltage clip (2323.2/2188.8/2054.4 MHz) and multi-Gold phantom d2 3187.2 MHz vote blocking on shared VDD_APC1, default edge-gold-lmh-shed=1 fixed Stage-1 1-core A710 WFI parking (0xBFu, 3 Gold + 1 Prime; optional adaptive Stage-2 0x9Fu in mode 2), smooth P/Prime thermal curves (98..106 C and 100..107 C), DDR mem-thermal 90/85 C hysteresis, PR #171 TRAPPING/SLEEPING enforcement with fail-closed stale-snapshot retention, native_adreno_submit_count() frame-floor tracking, non-sticky LMh backoff, and XNU Prime X3 (CPU 7) role-based steering/preemption. Verified by host ASan/UBSan suites check-thermal-policy-host.py, check-cpufreq-snapshot-host.py, and check-thermal-level-host.py."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/CpuFreqProbe.cpp"
+command = "python3 scripts/check-cpufreq-snapshot-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added panel-off P-core/SPI parking, bright-screen quiet L3 307 MHz scaling with SPI-burst debounce, desktop HID boost, and AAA thermal/anti-LMh controls; 23/23 host suites PASS."
 
 [[area]]
 id = "memory"
@@ -366,6 +380,13 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "The wake backlight waits for two presented frames with a 1500 ms bound, or 600 ms when frame counts are unavailable. The existing readiness host checks and target backlight compilation passed."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDisplayStandby.cpp"
+command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-backlight-curve-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added KTZ8866 BL_EN bit 6 gating (preserving LCD_BIAS), 17-step MacBook backlight curve, and opt-in display standby Stages 1B/1C/1D (Dual-DSI LP DCS 0x28/0x10, INTF_1/2 halt, DISP_CC CBCR gating); 190x2 standby and 653,246 backlight host checks PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -454,6 +475,13 @@ reference = "reports/macos-sleep-wake.md"
 revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "The touchscreen sends a release frame on cover closure and gates later frames until opening. Power-key wakes are consumed by the wake path and request a full user wake. Existing lid-gate and wake-source host checks passed."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/TouchProbe.cpp"
+command = "python3 scripts/check-display-standby-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added non-blocking sheng_touch_post_display_wake TDDI scanning verification and recovery guard after display standby wake; host contract check PASS."
 
 [[area]]
 id = "keyboard"
@@ -549,6 +577,13 @@ reference = "reports/macos-sleep-wake.md"
 revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "Cover pointer reports use their arrival timestamps; a gap above 60 ms resets contact tracking and pending motion. Immutable cover metadata remains in read-only data. Existing macOS keyboard HID and pinned WN8030 firmware-command checks passed."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/LidClamshell.h"
+command = "python3 scripts/check-lid-clamshell-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Extended lid_backlight_dark with display-off state and wired ShengPowerPolicy/ShengDisplayStandby/ShengLed build inputs; 71/71 lid clamshell host checks PASS."
 
 [[area]]
 id = "gpu"
@@ -671,6 +706,13 @@ reference = "reports/macos-unattended-desktop.md"
 revision = "fd964ee46eb855543482e2f7261bf49df3d22178"
 command = "python3 scripts/audit-gpu-desktop-comparison.py REFERENCE_CAPTURE CANDIDATE_CAPTURE --output comparison.json"
 result = "The ordered arm64e scene and both signed v0 packages compiled locally. Reference capture sc3cc5-70185657 completed all pane requests and settling with Settings in front of the animation, then returned to fastboot. Candidate sf2a4f-76733c08 restarted WindowServer during the workload; the report command rejected it with status 2."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-gpu-power-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added opt-in Adreno 740 IFPC power collapse with load-adaptive OOB keepalive, SM8550 GPU LLCC (SCID 9/11), opt-in gpu-acd, extracted GpuDcvsPolicy, and default gpu-preempt=1 / gop-timed-present=1; all host suites (incl. 216 IFPC and LLCC checks) PASS."
 
 [[area]]
 id = "bluetooth"
@@ -822,6 +864,13 @@ reference = "reports/macos-wifi-wake.md"
 revision = "c8f9e6b939c84aa6517aca8f740435fe3d98d846"
 command = "Existing driver lifecycle, cfg80211, supplicant, board scan, association and sleep checks"
 result = "Driver and board host checks passed with ASan/UBSan, including scan channels, sleep-aware ages, current scan-result timestamps and association events. The exported ABI check preserves all 24 functions. The complete macOS kernel built and prelinked successfully."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+command = "python3 scripts/check-display-standby-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Preserved existing QcomDwc3 build inputs and USB low-memory reservation while adding ShengDisplayStandby, ShengPowerPolicy, ShengLed, and GPU policy headers to the macOS display archive builder."
 
 [[area]]
 id = "network"
@@ -1032,6 +1081,12 @@ kind = "source"
 reference = "package/GpuPowerProbe.cpp"
 result = "Aligned GPU DCVS and thermal policy with ACK curves: removed unconditional display-active top-clock lock, set gpu-dcvs-active-min=3 (348 MHz) and gpu-dcvs-span=3, enforced 88/92/96 C plus #171 TRAPPING/SLEEPING ceilings with fail-closed stale-snapshot retention, and updated ThermalPolicy.h domain curves and VDD_APC1 LMh safeguards; verified under ASan/UBSan."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengPowerPolicy.cpp"
+command = "python3 scripts/check-power-policy-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-thermal-policy-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added IOPM ShengPowerPolicy controller, ShengSleep quiesce/wake hooks for display standby and governors, ShengLed privacy LED driver, and updated ThermalPolicy; 8,440+44 power policy, 467 sleep, and thermal policy host checks PASS."
 
 [[area]]
 id = "packaging"
@@ -1266,6 +1321,13 @@ revision = "c8f9e6b939c84aa6517aca8f740435fe3d98d846"
 command = "Existing driver lifecycle, cfg80211, supplicant, board scan, association and sleep checks"
 result = "Driver and board host checks passed with ASan/UBSan, including scan channels, sleep-aware ages, current scan-result timestamps and association events. The exported ABI check preserves all 24 functions. The complete macOS kernel built and prelinked successfully."
 
+[[area.evidence]]
+kind = "host"
+reference = "patches/xnu-12377/series"
+command = "python3 scripts/check-boot-watchdog-policy.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added patches/xnu-12377/sheng-psci-idle.patch, updated sheng-edge-prime-cpu.patch, and reserved 0xd0010000:0x1000 in board.toml; boot watchdog policy host suite PASS."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1448,6 +1510,12 @@ kind = "source"
 reference = "package/CpuFreqProbe.cpp"
 result = "Added decoupled native_adreno_submit_count() frame-floor tracking, efficiency-knee d0 framing caps, d1 LMh anti-overvoltage clip, multi-Gold phantom d2 3187.2 MHz vote blocking, and default edge-gold-lmh-shed=1 fixed Stage-1 0xBFu A710 WFI derecommendation; verified by check-cpufreq-snapshot-host.py and check-thermal-policy-host.py under ASan/UBSan."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+command = "python3 scripts/check-power-policy-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-gpu-power-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added root-only RW sysctls (unixnu_power_mode, unixnu_psci_idle, unixnu_panel_off_park, unixnu_disp_standby, unixnu_charge_limit, unixnu_kb_backlight, unixnu_led_mode) and RO kern.unixnu_pm_settings / kern.unixnu_disp_diag telemetry rows; all host checks PASS."
 
 [[area]]
 id = "arm64e-os"
@@ -1529,6 +1597,13 @@ reference = "reports/macos-wifi-wake.md"
 revision = "c8f9e6b939c84aa6517aca8f740435fe3d98d846"
 command = "Existing driver lifecycle, cfg80211, supplicant, board scan, association and sleep checks"
 result = "Driver and board host checks passed with ASan/UBSan, including scan channels, sleep-aware ages, current scan-result timestamps and association events. The exported ABI check preserves all 24 functions. The complete macOS kernel built and prelinked successfully."
+
+[[area.evidence]]
+kind = "host"
+reference = "patches/xnu-12377/sheng-psci-idle.patch"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-thermal-policy-host.py"
+revision = "71c246473c85d6ee83f388918c6e5de99daf5f99"
+result = "Added XNU PSCI CPU_SUSPEND idle enter/resume hooks with timer migration and PoC cache flush, and refined edge-ep-bg-keep in sheng-edge-prime-cpu.patch; all host checks PASS."
 
 [[area]]
 id = "video"
