@@ -135,6 +135,10 @@ workflows:
       - name: Package
         script: |
           cd "$CM_BUILD_DIR"
+          # Use the upstream-verified device tree (fix/wifi-wake-reconnect), not the fork main.
+          git remote add upstream https://github.com/UniXNU/UniXNU-sheng.git 2>/dev/null || true
+          git fetch upstream a8809a761b5286da0d5fc698b43e1ea4090cfeaf --depth=1
+          git checkout FETCH_HEAD
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
           command -v cargo || { echo 'cargo not on PATH'; exit 1; }
           export UNIXNU_UNIQUE_CHIP_ID
