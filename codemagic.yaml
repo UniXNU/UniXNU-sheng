@@ -135,41 +135,45 @@ workflows:
       - name: Package
         script: |
           cd "$CM_BUILD_DIR"
-          # Codemagic starts a fresh shell for every step; restore the rustup/cargo PATH.
           export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$PATH"
-          command -v cargo || { echo 'cargo not on PATH'; command -v rustup || true; ls -la "$HOME/.rustup/toolchains" 2>/dev/null || true; exit 1; }
-          cargo --version
-          rustc --version
-          rustup toolchain list
+          command -v cargo || { echo 'cargo not on PATH'; exit 1; }
           export UNIXNU_UNIQUE_CHIP_ID
-          export INIT_DATA=true
-          export OS_PROFILE=27
-          args=(--os "$OS_PROFILE" --uefi ../uefi-sheng \
+          export OS_PROFILE=macos-27
+          cd "$CM_BUILD_DIR/.."
+          ./UniXNU/unixnu defconfig sheng_macos_defconfig -D "$CM_BUILD_DIR" --os "$OS_PROFILE"
+          ./UniXNU/unixnu fetch --os "$OS_PROFILE" -D "$CM_BUILD_DIR"
+          python3 "$CM_BUILD_DIR/scripts/prepare-macos-install.py" --reuse-policies
+          cd "$CM_BUILD_DIR"
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-sheng \
             --local-module RamBlock=../UniXNU/out/feeds/RamBlock-00a6e5dd \
-            --local-module QcomGeniSpi=../UniXNU/out/feeds/QcomGeniSpi-eac47bae)
-          if [ "$INIT_DATA" = true ]; then
-            args+=(--init-data)
-          fi
-          scripts/package.sh "${args[@]}"
+            --local-module QcomGeniSpi=../UniXNU/out/feeds/QcomGeniSpi-eac47bae
       - name: Build userdata root image
         script: |
-          # The flashed iPadOS needs its OS/SystemOS volume windows in userdata.
-          # Same run, same data seed: boot.img and userdata-root.img must pair.
-          cd "$CM_BUILD_DIR"
+          cd "$CM_BUILD_DIR/.."
+          export OS_PROFILE=macos-27
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'UniXNU/scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '$CM_BUILD_DIR', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./UniXNU/unixnu', 'build', 'userdata', '--os', 'macos-27', '-D', '$CM_BUILD_DIR', *objects], check=True)
+          PY
+          target=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          test -s "$target/userdata/userdata-root.img"
+          cp "$target/userdata/userdata-root.json" "$CM_BUILD_DIR/"
           brew install zstd || true
-          ls -la .cache/firmware/target-volumes/ 2>/dev/null || {
-            echo 'target-volumes missing; extracting firmware volumes first'
-            python3 scripts/prepare-macos-install.py || true
-            ls -la .cache/firmware/target-volumes/ 2>/dev/null || exit 1
-          }
-          python3 scripts/build-userdata-root-image.py --output "$CM_BUILD_DIR/../userdata-root/userdata-root.img"
-          ls -lh "$CM_BUILD_DIR/../userdata-root/"
-          zstd -T0 -3 --sparse -f "$CM_BUILD_DIR/../userdata-root/userdata-root.img" -o "$CM_BUILD_DIR/userdata-root.img.zst"
-          ls -lh userdata-root.img.zst
+          zstd -T0 -3 --sparse -f "$target/userdata/userdata-root.img" -o "$CM_BUILD_DIR/userdata-root.img.zst"
+          cp "$target/boot/boot.img" "$target/payload/payload.img" "$target/kernel/kernel.macho" "$target/package.manifest.json" "$CM_BUILD_DIR/"
+          cp "$target/runtime/data.dbr" "$CM_BUILD_DIR/"
+          ls -lh "$CM_BUILD_DIR/userdata-root.img.zst" "$CM_BUILD_DIR/boot.img" "$CM_BUILD_DIR/payload.img"
       - name: List outputs
         script: |
-          find ../UniXNU/out/sheng -type f \( -name 'boot.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' \) 2>/dev/null || true
-          ls -lh "$CM_BUILD_DIR/userdata-root.img.zst" 2>/dev/null || true
+          ls -lh "$CM_BUILD_DIR/"{boot.img,payload.img,kernel.macho,package.manifest.json,userdata-root.img.zst,data.dbr,userdata-root.json}
     artifacts:
       - ../UniXNU/out/sheng/*/*/boot/boot.img
       - ../UniXNU/out/sheng/*/*/payload/payload.img
