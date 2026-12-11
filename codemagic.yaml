@@ -151,11 +151,28 @@ workflows:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+      - name: Build userdata root image
+        script: |
+          # The flashed iPadOS needs its OS/SystemOS volume windows in userdata.
+          # Same run, same data seed: boot.img and userdata-root.img must pair.
+          cd "$CM_BUILD_DIR"
+          brew install zstd || true
+          ls -la .cache/firmware/target-volumes/ 2>/dev/null || {
+            echo 'target-volumes missing; extracting firmware volumes first'
+            python3 scripts/prepare-macos-install.py || true
+            ls -la .cache/firmware/target-volumes/ 2>/dev/null || exit 1
+          }
+          python3 scripts/build-userdata-root-image.py --output "$CM_BUILD_DIR/../userdata-root/userdata-root.img"
+          ls -lh "$CM_BUILD_DIR/../userdata-root/"
+          zstd -T0 -3 --sparse -f "$CM_BUILD_DIR/../userdata-root/userdata-root.img" -o "$CM_BUILD_DIR/userdata-root.img.zst"
+          ls -lh userdata-root.img.zst
       - name: List outputs
         script: |
           find ../UniXNU/out/sheng -type f \( -name 'boot.img' -o -name 'payload.img' -o -name 'kernel.macho' -o -name 'package.manifest.json' \) 2>/dev/null || true
+          ls -lh "$CM_BUILD_DIR/userdata-root.img.zst" 2>/dev/null || true
     artifacts:
       - ../UniXNU/out/sheng/*/*/boot/boot.img
       - ../UniXNU/out/sheng/*/*/payload/payload.img
       - ../UniXNU/out/sheng/*/*/kernel/kernel.macho
       - ../UniXNU/out/sheng/*/*/package.manifest.json
+      - userdata-root.img.zst
