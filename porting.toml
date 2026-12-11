@@ -121,6 +121,13 @@ revision = "f08e5c5e1449ecc0730a335e66978c52732f451b"
 command = "gh workflow run macos-lab.yml --ref fix/ci-cache-publish-after-build --field core_ref=0000000000000000000000000000000000000000 --field root_storage=false"
 result = "The deliberate unavailable-core workflow run was accepted and failed during checkout. Build-input and kernel-record cache saves both reported skipped under the successful-image publication condition."
 
+[[area.evidence]]
+kind = "host"
+reference = ".github/workflows/macos-lab.yml"
+revision = "6e8cf279a9b9ac66e07ec82e1d6b6ea34c64de65"
+command = "actionlint .github/workflows/macos-lab.yml"
+result = "macOS lab fetches the FreeBSD Wi-Fi commit from the source lock. Host checks verified the locked revision and required header with no cache, a matching cache and a cache at the moved branch tip."
+
 [[area]]
 id = "firmware"
 status = "implemented"
