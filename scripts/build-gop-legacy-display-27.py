@@ -529,6 +529,7 @@ BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
 require((BLUETOOTH / 'include/qbt.h').exists(), 'QcaBluetooth module directory')
 board_objects = []
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
+                    *([('WifiAwdl', ('-I', str(WIFI / 'include')))] if MACOS else []),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('AudioProbe', ()),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('BatteryProbe', ()), ('KeyboardProbe', ()), ('QcomDevAuth', ()), ('ShengSleep', ()),
@@ -910,7 +911,10 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'QcomDevAuth.cpp', 'QcomTeeWire.h', 'TouchLid.h', 'LidClamshell.h', 'ShengSleep.cpp', 'ShengSleep.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if MACOS:
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-                KITS / 'SoftwareAesProbe.cpp', Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+                KITS / 'SoftwareAesProbe.cpp',
+                KITS / 'WifiAwdl.cpp', KITS / 'WifiAwdl.h', KITS / 'WifiAwdlCore.h',
+                KITS / 'WifiAwdlIoucRing.h', KITS / 'WifiLogExport.h',
+                Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
 sources += [keyboard_firmware]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 

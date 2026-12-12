@@ -14,14 +14,25 @@
 #include <string.h>
 
 #define SHENG_WIFI_CAPS_BYTES 12u
-// AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval at 20 MHz, scans that name networks, and
-// the end of a scan reported by the scan-done event.
+// TKIP, AES, AES-CCM, power management, short slot and preamble, WPA1, WPA2, WME, short guard interval at 20 MHz, scans that name
+// networks, the end of a scan reported by the scan-done event, 802.11w MFP and WPA3-SAE (WEP bit 0 stays off).
+#define SHENG_WIFI_CAP_TKIP 1u
+#define SHENG_WIFI_CAP_WPA1 13u
 #define SHENG_WIFI_CAP_NAMED_SCAN 22u
 #define SHENG_WIFI_CAP_SCAN_DONE_EVENT 46u
+#define SHENG_WIFI_CAP_MFP_CAPABLE 48u
+#define SHENG_WIFI_CAP_MFP_REQUIRED 49u
+#define SHENG_WIFI_CAP_SAE 75u
+#define SHENG_WIFI_CAP_SAE_SHA256 76u
 
 static inline void sheng_wifi_caps_fill(uint8_t caps[SHENG_WIFI_CAPS_BYTES])
 {
-    static const uint8_t has[] = {2, 3, 6, 9, 10, 14, 17, 19, SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT};
+    static const uint8_t has[] = {
+        SHENG_WIFI_CAP_TKIP, 2, 3, 6, 9, 10, SHENG_WIFI_CAP_WPA1, 14, 17, 19,
+        SHENG_WIFI_CAP_NAMED_SCAN, SHENG_WIFI_CAP_SCAN_DONE_EVENT,
+        SHENG_WIFI_CAP_MFP_CAPABLE, SHENG_WIFI_CAP_MFP_REQUIRED,
+        SHENG_WIFI_CAP_SAE, SHENG_WIFI_CAP_SAE_SHA256,
+    };
     memset(caps, 0, SHENG_WIFI_CAPS_BYTES);
     for (size_t i = 0; i < sizeof has; ++i) caps[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 }
@@ -78,15 +89,16 @@ static inline void sheng_wifi_scan_multiple_target(const struct sheng_wifi_scan_
 
 // The channels a scan asks for (both requests, as __getScanData fills them): request 10 has their count at 0x44 and the list from
 // 0x48, request 86 at 0x210 and from 0x214; 12 bytes each {version, channel, flags}, flags 0x8 2.4 GHz and 0x10 5 GHz (WifiNet.cpp
-// fill_channel). They go to the radio as MHz (Ath12kWifi nw_wifi_scan_frequencies, at most 32): airportd's auto-join scans name two to
-// eighteen, and a scan of every band instead took about 15.7 s on WCN7850, past the 12 s it is waited for, so each one ended empty.
+// fill_channel). They go to the radio as MHz (Ath12kWifi nw_wifi_scan_frequencies, at most 64): airportd's auto-join and dual-band
+// scans name two to forty-two 2.4/5 GHz channels (often alongside 6 GHz entries in the raw request), and a scan of every band instead
+// took about 15.7 s on WCN7850, past the 12 s it is waited for, so each one ended empty.
 #define SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT 0x44u
 #define SHENG_WIFI_SCAN_ONE_CHANNELS 0x48u
 #define SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT 0x210u
 #define SHENG_WIFI_SCAN_MULTIPLE_CHANNELS 0x214u
 #define SHENG_WIFI_SCAN_CHANNEL_ENTRY 12u
-#define SHENG_WIFI_SCAN_CHANNELS_READ 64u   // entries read; a longer list is every band anyway
-#define SHENG_WIFI_SCAN_FREQUENCIES 32u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
+#define SHENG_WIFI_SCAN_CHANNELS_READ 128u  // entries read (including filtered 6 GHz entries); a longer list is every band anyway
+#define SHENG_WIFI_SCAN_FREQUENCIES 64u     // Ath12kWifi NW_WIFI_SCAN_FREQUENCIES_MAX
 #define SHENG_WIFI_CHANNEL_2GHZ 0x8u
 #define SHENG_WIFI_CHANNEL_5GHZ 0x10u
 

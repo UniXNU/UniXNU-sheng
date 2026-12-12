@@ -20,14 +20,16 @@ static void caps_allow_named_scans(void)
     sheng_wifi_caps_fill(caps);
     CHECK(has_bit(caps, SHENG_WIFI_CAP_NAMED_SCAN));
     CHECK(caps[2] & 0x40);
-    // the scan-done event the framework waits for (byte 5 bit 6), and the rest as before
+    // the scan-done event the framework waits for (byte 5 bit 6), plus TKIP, WPA1, 802.11w MFP and WPA3-SAE (WEP bit 0 stays off)
     CHECK(has_bit(caps, SHENG_WIFI_CAP_SCAN_DONE_EVENT));
     CHECK(caps[5] & 0x40);
-    static const unsigned before[] = {2, 3, 6, 9, 10, 14, 17, 19, 46};
+    CHECK(!has_bit(caps, 0));
+    CHECK((caps[0] & 0x02) && (caps[1] & 0x20) && (caps[6] & 0x03) == 0x03 && (caps[9] & 0x18) == 0x18);
+    static const unsigned expected[] = {1, 2, 3, 6, 9, 10, 13, 14, 17, 19, 22, 46, 48, 49, 75, 76};
     unsigned set = 0;
     for (unsigned b = 0; b < SHENG_WIFI_CAPS_BYTES * 8; ++b) set += (unsigned)has_bit(caps, b);
-    for (unsigned i = 0; i < sizeof before / sizeof before[0]; ++i) CHECK(has_bit(caps, before[i]));
-    CHECK(set == sizeof before / sizeof before[0] + 1);
+    for (unsigned i = 0; i < sizeof expected / sizeof expected[0]; ++i) CHECK(has_bit(caps, expected[i]));
+    CHECK(set == sizeof expected / sizeof expected[0]);
 }
 
 // The request __getScanData fills: 0x8 the number of SSID entries, one more than the names given (the last, zeroed, is the wildcard);
@@ -137,7 +139,7 @@ static void named_scan_channels_become_frequencies(void)
 
 static void single_scan_channels_become_frequencies(void)
 {
-    static uint8_t req[0x80 + 64 * 12];
+    static uint8_t req[0x80 + (SHENG_WIFI_SCAN_CHANNELS_READ + 2) * 12];
     memset(req, 0, sizeof req);
     static const uint32_t nine[][2] = {{36, 0x10}, {40, 0x10}, {44, 0x10}, {48, 0x10}, {149, 0x10}, {153, 0x10}, {157, 0x10}, {161, 0x10}, {165, 0x10}};
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, nine, 9);
@@ -148,18 +150,36 @@ static void single_scan_channels_become_frequencies(void)
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, edge, 3);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 3);
     CHECK(mhz[0] == 2412 && mhz[1] == 2472 && mhz[2] == 2484);
+    // Full 42-channel 2.4+5 GHz sweep (>32, <=64) mixed with 50 6 GHz entries (92 <= 128) keeps all 42 2.4/5 GHz channels.
+    uint32_t dual_and_six[92][2];
+    for (unsigned i = 0; i < 14; ++i) {dual_and_six[i][0] = 1 + i; dual_and_six[i][1] = 0x8;}
+    for (unsigned i = 0; i < 28; ++i) {dual_and_six[14 + i][0] = 36 + 4 * i; dual_and_six[14 + i][1] = 0x10;}
+    for (unsigned i = 0; i < 50; ++i) {dual_and_six[42 + i][0] = 1 + 4 * i; dual_and_six[42 + i][1] = 0x2000;}
+    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, (const uint32_t (*)[2])dual_and_six, 92);
+    CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 42);
+    CHECK(mhz[0] == 2412 && mhz[13] == 2484 && mhz[14] == 5180 && mhz[41] == 5720);
 }
 
 // Repeated channels once; a band this driver does not report (6 GHz) left out; none left, or a list that does not fit, is every band.
 static void channel_lists_are_cleaned(void)
 {
-    static uint8_t req[0x80 + 64 * 12];
+    static uint8_t req[0x80 + (SHENG_WIFI_SCAN_CHANNELS_READ + 2) * 12];
     uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES];
     memset(req, 0, sizeof req);
     static const uint32_t repeated[][2] = {{6, 0x8}, {6, 0x8}, {36, 0x10}, {37, 0x2000}};
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, repeated, 4);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 2);
     CHECK(mhz[0] == 2437 && mhz[1] == 5180);
+    // 38 channels (13x 2.4 GHz + 25x 5 GHz including UNII-3 149-165) must fit without falling back to 0
+    static const uint32_t full38[38][2] = {
+        {1,0x8},{2,0x8},{3,0x8},{4,0x8},{5,0x8},{6,0x8},{7,0x8},{8,0x8},{9,0x8},{10,0x8},{11,0x8},{12,0x8},{13,0x8},
+        {36,0x10},{40,0x10},{44,0x10},{48,0x10},{52,0x10},{56,0x10},{60,0x10},{64,0x10},
+        {100,0x10},{104,0x10},{108,0x10},{112,0x10},{116,0x10},{120,0x10},{124,0x10},{128,0x10},{132,0x10},{136,0x10},{140,0x10},{144,0x10},
+        {149,0x10},{153,0x10},{157,0x10},{161,0x10},{165,0x10}
+    };
+    put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, full38, 38);
+    CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 38);
+    CHECK(mhz[33] == 5745 && mhz[37] == 5825);
     static const uint32_t six[][2] = {{37, 0x2000}};
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, six, 1);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
@@ -173,7 +193,7 @@ static void channel_lists_are_cleaned(void)
     CHECK(sheng_wifi_scan_frequencies(req, SHENG_WIFI_SCAN_ONE_CHANNELS + 12, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
     CHECK(sheng_wifi_scan_frequencies(NULL, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
     uint32_t many[SHENG_WIFI_SCAN_FREQUENCIES + 1][2];
-    for (unsigned i = 0; i < SHENG_WIFI_SCAN_FREQUENCIES + 1; ++i) {many[i][0] = 36 + 4 * i; many[i][1] = 0x10;}
+    for (unsigned i = 0; i < SHENG_WIFI_SCAN_FREQUENCIES + 1; ++i) {many[i][0] = 1 + i; many[i][1] = 0x10;}
     put_channels(req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, (const uint32_t (*)[2])many, SHENG_WIFI_SCAN_FREQUENCIES + 1);
     CHECK(sheng_wifi_scan_frequencies(req, sizeof req, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT, SHENG_WIFI_SCAN_ONE_CHANNELS, mhz) == 0);
 }
