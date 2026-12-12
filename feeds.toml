@@ -3,3 +3,15 @@ kind = "soc"
 name = "sm8550"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
 commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+
+[[source]]
+kind = "driver"
+name = "RamBlock"
+git = "https://github.com/UniXNU/RamBlock.git"
+commit = "00a6e5dd6bb1709e817e13daec7986308cfb6d0f"
+
+[[source]]
+kind = "driver"
+name = "QcomGeniSpi"
+git = "https://github.com/UniXNU/QcomGeniSpi.git"
+commit = "eac47baefe6a5d2368a70351e6ad1b6361bedbe2"

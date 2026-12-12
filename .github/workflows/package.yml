@@ -6,6 +6,16 @@ name: package
 # artifacts belong to one device alone: download them, then delete the run.
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/package.yml'
+      - 'board.toml'
+      - 'configs/**'
+      - 'feeds.toml'
+      - 'package/**'
+      - 'patches/**'
+      - 'scripts/**'
+      - 'drivers/**'
   workflow_dispatch:
     inputs:
       os:
@@ -33,22 +43,26 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    # macos-26 arm64 sat in the queue for 15 minutes and was cancelled four times
+    # on 2026-12-03; macos-15 arm64 is a separate pool and still carries the
+    # iphoneos SDK this build needs.
+    runs-on: macos-15
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: device
           submodules: recursive
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: UniXNU/UniXNU
           ref: 47657585ad2b357de7d544e7bd94057d0cef6c13 # merged UniXNU #332 GPU/memory/display fixes and docs
           path: UniXNU
           submodules: recursive
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: UniXNU/uefi-sheng
+          ref: e0dcc1144a02979a356271fa620bddb945475460 # PR #11 merged: dynamic 8-16 GiB RAM + Demura/rmtfs + 15 MiB DBI Dump reclaim
           path: uefi-sheng
           submodules: recursive
       - name: tools
@@ -89,7 +103,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('key=data-seed-v1-' + hashlib.sha256(os.environ['SEED'].encode()).hexdigest()[:16] + '\n')
           PY
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         id: data-cache
         if: inputs.os == '27'
         with:
@@ -122,6 +136,84 @@ jobs:
           if not path.is_file() and os.environ['INIT_DATA'] != 'true':
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
+      - name: fetch Wi-Fi sources
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          root = pathlib.Path('drivers/Ath12kWifi')
+          lock = json.loads((root / 'tools/source-lock.json').read_text())
+          for name in ('linux', 'freebsd'):
+              source = lock[name]
+              target = root / 'deps' / name
+              if not target.is_dir():
+                  subprocess.run(['git', 'init', '-q', str(target)], check=True)
+                  subprocess.run(['git', '-C', str(target), 'remote', 'add', 'origin', source['url']], check=True)
+              for attempt in range(3):
+                  result = subprocess.run(['git', '-C', str(target), 'fetch', '--depth', '1', '--filter=blob:none', 'origin', source['commit']])
+                  if result.returncode == 0:
+                      break
+                  if attempt == 2:
+                      result.check_returncode()
+                  print('Locked source fetch retry', attempt + 1, flush=True)
+              subprocess.run(['git', '-C', str(target), 'checkout', '-q', '--detach', source['commit']], check=True)
+              subprocess.run(['git', '-C', str(target), 'sparse-checkout', 'set', '--no-cone', *source['paths']], check=True)
+          PY
+          bash drivers/Ath12kWifi/tools/fetch-sources.sh
+      - name: verify prelink kit
+        working-directory: UniXNU
+        run: |
+          # The qualified path needs no layout patch: -Os keeps native code inside
+          # the collection's reserved space (issue #143). Applying the expanded-layout
+          # patch relocates __DATA and fails with 'Root mappings overlap'.
+          git submodule update --init kits/XnuPrelink
+          test "$(git -C kits/XnuPrelink rev-parse HEAD)" = 34c80648e10bb08c13c44502e165fab37342049f
+          python3 -m unittest discover -s kits/XnuPrelink -p 'test_*.py'
+      - name: prepare firmware inputs
+        working-directory: device
+        run: python3 scripts/extract-files.py
+      - name: guard macOS-only pager close hook
+        working-directory: UniXNU
+        run: |
+          git submodule update --init --recursive -- drivers/Adreno740
+          python3 ../device/scripts/guard-adreno-pager-close.py .
+      - name: verify selected component sources
+        working-directory: UniXNU
+        run: |
+          git submodule update --init --recursive -- drivers/RamBlock drivers/QcomGeniSpi
+          git submodule status -- drivers/RamBlock drivers/QcomGeniSpi
+          test -f drivers/RamBlock/NativeRamBlock.cpp
+          test -f drivers/QcomGeniSpi/GeniSpi.h
+          python3 unixnu fetch -D ../device sm8550 IOStorageFamily IOHIDFamily
+          python3 - <<'PY'
+          import json, pathlib, subprocess
+          device = pathlib.Path('../device')
+          specs = {
+              'RamBlock': ('https://github.com/UniXNU/RamBlock.git', '00a6e5dd6bb1709e817e13daec7986308cfb6d0f'),
+              'QcomGeniSpi': ('https://github.com/UniXNU/QcomGeniSpi.git', 'eac47baefe6a5d2368a70351e6ad1b6361bedbe2'),
+          }
+          for name, (url, commit) in specs.items():
+              target = pathlib.Path('out/feeds') / (name + '-' + commit[:8])
+              if not (target / '.git').is_dir():
+                  subprocess.run(['git', 'clone', '--filter=blob:none', '--no-checkout', url, str(target)], check=True)
+              subprocess.run(['git', '-C', str(target), 'fetch', '--depth', '1', 'origin', commit], check=True)
+              subprocess.run(['git', '-C', str(target), 'checkout', '-q', '--detach', commit], check=True)
+              print(name, target, commit, flush=True)
+          PY
+          python3 unixnu status --json -D ../device
+          python3 - <<'PY'
+          import pathlib
+          required = {
+              'RamBlock': 'build modules must contain RamBlock/NativeRamBlock.cpp',
+              'QcomGeniSpi': 'build modules must contain QcomGeniSpi/GeniSpi.h',
+          }
+          roots = [pathlib.Path('out/feeds')]
+          for name, why in required.items():
+              matches = [p for root in roots if root.exists() for p in root.rglob(name + '*') if p.is_dir()]
+              print(name, [str(p) for p in matches])
+              if not any((p / ('NativeRamBlock.cpp' if name == 'RamBlock' else 'GeniSpi.h')).is_file() for p in matches):
+                  raise SystemExit(why)
+          PY
       - name: package
         working-directory: device
         env:
@@ -130,12 +222,29 @@ jobs:
           INIT_DATA: ${{ inputs.init_data }}
           OS_PROFILE: ${{ inputs.os }}
         run: |
-          args=(--os "$OS_PROFILE" --uefi ../uefi-sheng)
+          args=(--os "$OS_PROFILE" --uefi ../uefi-sheng \
+            --local-module RamBlock=../UniXNU/out/feeds/RamBlock-00a6e5dd \
+            --local-module QcomGeniSpi=../UniXNU/out/feeds/QcomGeniSpi-eac47bae)
           if [ "$OS_PROFILE" = 27 ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
-          scripts/package.sh "${args[@]}"
-      - uses: actions/cache/save@v4
+          if ! scripts/package.sh "${args[@]}"; then
+            out=../UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27
+            if [ -f "$out/tree/kits/XnuPrelink/kc_image.py" ]; then
+              echo '===== exact prelink layout'
+              PYTHONPATH="$out/tree/kits/XnuPrelink" python3 scripts/diagnose-prelink-layout.py ../UniXNU || true
+            fi
+            [ -d "$out/tree" ] || true
+            find "$out" -maxdepth 3 -name 'kc_image.py' -o -maxdepth 3 -name 'kernelcache.decompressed' 2>/dev/null | head -5
+            for f in "$out"/logs/component-RamBlock.log "$out"/logs/archive-08-build-sheng-source-storage.log "$out"/logs/archive-19-build-gop-legacy-display-27.log; do
+              if [ -f "$f" ]; then echo "===== $f"; tail -160 "$f"; fi
+            done
+            for f in "$out"/tree/build/ram-block/libRamBlock.a "$out"/tree/build/sheng-source-storage/libShengSourceStorage.a; do
+              if [ -f "$f" ]; then echo "===== symbols $f"; xcrun nm -gU "$f" | grep -E 'native_ram_block|native_source_storage|native_verified_block' || true; fi
+            done
+            exit 1
+          fi
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: always() && inputs.os == '27' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles('UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr') != ''
         with:
           path: |
@@ -144,7 +253,7 @@ jobs:
           key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}
       - name: installation seed backup
         if: always() && inputs.os == '27' && hashFiles('UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/runtime/data.dbr') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: installation-seed-${{ inputs.os }}
           retention-days: 1
@@ -152,7 +261,7 @@ jobs:
             UniXNU/out/sheng/*/*/runtime/data.dbr
             UniXNU/out/sheng/*/*/runtime/inputs.json
       - name: images
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: images-${{ inputs.os }}
           retention-days: 1

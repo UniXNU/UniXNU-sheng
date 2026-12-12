@@ -1,4 +1,7 @@
 CONFIG_XNU_BUILD_ARCHIVES=y
+# Nothing reads CONFIG_XNU_OPTIMIZE_FOR_SIZE; the size build reaches the kernel
+# only through XNU_EXTRA_CFLAGS (see UniXNU-sheng issue #143).
+CONFIG_XNU_EXTRA_CFLAGS="-Os -Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
 CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
 CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_ARMVIRT_PLATFORM=n
