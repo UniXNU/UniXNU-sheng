@@ -178,6 +178,7 @@ static int gGameKneeBootArg = -1;
 static int gAntiLmhBootArg = -1;
 static int gIdleL3SaveBootArg = -1;
 static int gPanelOffParkBootArg = -1;
+static int gBrightSaveBootArg = -1;
 
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
@@ -265,6 +266,12 @@ extern "C" int PE_parse_boot_argn(const char *name, void *out, int size) {
     if (std::strcmp(name, "cpufreq-idle-l3-save") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
         if (gIdleL3SaveBootArg < 0) return 0;
         const uint32_t v = static_cast<uint32_t>(gIdleL3SaveBootArg);
+        std::memcpy(out, &v, sizeof v);
+        return 1;
+    }
+    if (std::strcmp(name, "cpufreq-bright-save") == 0 && size >= static_cast<int>(sizeof(uint32_t))) {
+        if (gBrightSaveBootArg < 0) return 0;
+        const uint32_t v = static_cast<uint32_t>(gBrightSaveBootArg);
         std::memcpy(out, &v, sizeof v);
         return 1;
     }
@@ -2280,15 +2287,15 @@ static int d0HidBoostTest() {
     };
 
     // 1. Desktop touchpad/keyboard click (!active_gpu_render, AUTO, nominal):
-    //    d0 settles to 768 MHz at idle, lifts to >= 75% of 2016 MHz (1536 MHz) during 1 s HID boost,
-    //    and returns cleanly to 768 MHz after boost expires (> 1.0 s + 64 ms downHold).
+    //    d0 sits at 768 MHz before the 200 ms bright_quiet hold, lifts to >= 75% of 2016 MHz (1536 MHz)
+    //    during 1 s HID boost, and settles to 307.2 MHz under Wave B1 bright_save after boost expires.
     setup();
     auto r = runIdleWithClick(true, 10, 150);
     CHECK(r[0] == 768000);
     CHECK(r[3] == 1u);
     CHECK(r[1] == 1536000); // lowest LUT step >= 75% of 2016 MHz (1512 MHz)
     CHECK(r[2] == 2803200);
-    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 307200);
 
     // 2. Desktop touchscreen tap also lifts d0 to 1536 MHz.
     setup();
@@ -2731,6 +2738,57 @@ static int panelOffParkTest() {
     return 0;
 }
 
+static int brightSavePolicyTest() {
+    // 1. Pure-C Wave B1 helpers: bright_quiet hold, E-floor drop, P-domain quiet_floor unlock, DDR debounce.
+    uint64_t qNs = 0;
+    uint8_t bursts = 0;
+    // Requires >= 200 ms quiet before entering bright_quiet.
+    for (unsigned i = 0; i < 12; ++i) {
+        CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u, 40u, 120u) == 0);
+    }
+    CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u, 40u, 120u) == 1);
+    CHECK(sheng_cpufreq_effective_e_floor_khz_ex(768000u, 0u, 1u, 1u, 1) == 0u);
+    CHECK(sheng_cpufreq_effective_e_floor_khz_ex(768000u, 0u, 1u, 0u, 1) == 768000u);
+    // Single peripheral burst (300 pm) tolerated without dropping out of bright_quiet; 2nd resets.
+    CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u, 300u, 350u) == 1);
+    CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 0, 0u, 300u, 350u) == 0);
+    CHECK(qNs == 0ull);
+    // HID boost or active GPU render immediately resets bright_quiet.
+    qNs = 200000000ull; bursts = 0;
+    CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 1, 0, 0, 0u, 10u, 20u) == 0);
+    qNs = 200000000ull; bursts = 0;
+    CHECK(sheng_cpufreq_bright_quiet_step(&qNs, &bursts, 16000000ull, 1u, 0u, SHENG_CPUFREQ_PM_AUTO, 0, 0, 1, 0u, 10u, 20u) == 0);
+
+    // 2. P-domain 50% quiet_floor suppressed on light bright desktop (busy < 150 pm), kept during load/framing/boost.
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 0, 0, 45ull, 32000000ull) == 0);
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 0u, 0, 0, 0, 45ull, 32000000ull) == 1);
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 1, 0, 0, 45ull, 32000000ull) == 1);
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 1, 0, 45ull, 32000000ull) == 1);
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 0, 1, 45ull, 32000000ull) == 1);
+    CHECK(sheng_cpufreq_use_p_quiet_floor(1u, 1u, 0, 0, 0, 150ull, 32000000ull) == 1);
+
+    // 3. DDR mem_bcm desktop debounce: single 16 ms spike caps at tier=1 with 240 ms hold; 2nd consecutive enters tier=2;
+    //    gaming/framing keeps instant tier=2 + 960 ms hold.
+    uint8_t hi = 0; uint64_t holdNs = 0;
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 1u, 0, 0, 750ull, 10ull, 800u, &holdNs) == 1u && holdNs == 240000000ull);
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 1u, 0, 0, 750ull, 10ull, 800u, &holdNs) == 2u && holdNs == 240000000ull);
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 1u, 0, 0, 40ull, 10ull, 80u, &holdNs) == 0u && hi == 0u);
+    // Gaming / framing: immediate tier=2 + 960 ms hold.
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 1u, 1, 0, 40ull, 10ull, 80u, &holdNs) == 2u && holdNs == 960000000ull);
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 1u, 0, 1, 750ull, 10ull, 800u, &holdNs) == 2u && holdNs == 960000000ull);
+    // Rollback bright_save=0: immediate tier=2 + 960 ms hold.
+    hi = 0;
+    CHECK(sheng_mem_bcm_want_tier_ex(&hi, 0u, 0, 0, 750ull, 10ull, 800u, &holdNs) == 2u && holdNs == 960000000ull);
+
+    // 4. Runtime control API bounds check.
+    gMode = 4;
+    CHECK(sheng_cpufreq_bright_save_control(1, 0) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 0);
+    CHECK(sheng_cpufreq_bright_save_control(1, 1) == 0 && sheng_cpufreq_bright_save_control(0, 0) == 1);
+    CHECK(sheng_cpufreq_bright_save_control(1, 2) == -2 && sheng_cpufreq_bright_save_control(1, -1) == -2);
+    gMode = 0;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::string scenario(argv[1]);
@@ -2758,6 +2816,7 @@ int main(int argc, char **argv) {
     else if (scenario == "game-knee-policy") result = gameKneePolicyTest();
     else if (scenario == "bright-idle-l3") result = brightIdleL3Test();
     else if (scenario == "panel-off-park") result = panelOffParkTest();
+    else if (scenario == "bright-save-policy") result = brightSavePolicyTest();
     else { std::fprintf(stderr, "unknown scenario: %s\n", argv[1]); return 2; }
     std::printf("PASS cpufreq snapshot %s: %u checks\n", scenario.c_str(), checks.load(std::memory_order_relaxed));
     return result;

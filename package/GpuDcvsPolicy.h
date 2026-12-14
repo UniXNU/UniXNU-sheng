@@ -216,6 +216,20 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config(
     return sheng_gpu_dcvs_effective_config_ex(base, power_mode, panel_off, thermal_level, false);
 }
 
+/* Wave B1 bright-screen desktop idle floor: allows quiet bright desktops to rest at L1 (220 MHz)
+ * instead of L3 (348 MHz) when no non-WindowServer GPU renderer is active, keeping active_floor/boosts intact. */
+static inline void sheng_gpu_dcvs_apply_bright_save(
+    ShengGpuDcvsConfig *cfg,
+    uint32_t power_mode,
+    bool panel_off,
+    bool active_gpu_render,
+    bool bright_save)
+{
+    if (!cfg || !bright_save || panel_off || active_gpu_render || power_mode != SHENG_GPU_PM_AUTO) return;
+    if (cfg->floor > 1u) cfg->floor = 1u;
+    if (cfg->thermal_floor > cfg->floor) cfg->thermal_floor = cfg->floor;
+}
+
 static inline unsigned sheng_gpu_dcvs_poll_ms(bool panel_off, bool idle_at_floor, bool trace_perf)
 {
     if (panel_off) return idle_at_floor ? 250u : 100u;

@@ -76,6 +76,107 @@ static inline uint32_t sheng_cpufreq_effective_e_floor_khz(
     return (panel_off && panel_off_save) ? 0u : base_e_floor_khz;
 }
 
+static inline uint32_t sheng_cpufreq_effective_e_floor_khz_ex(
+    uint32_t base_e_floor_khz,
+    uint32_t panel_off,
+    uint32_t panel_off_save,
+    uint32_t bright_save,
+    int bright_quiet)
+{
+    if (panel_off && panel_off_save) return 0u;
+    if (!panel_off && bright_save && bright_quiet) return 0u;
+    return base_e_floor_khz;
+}
+
+/* Wave B1 bright-screen quiet tracker: enters quiet after 200 ms of light bright-screen idle
+ * (max_busy_pm < 300, sum_busy_pm < 450, no HID boost, no framing, no active GPU render, gpu < 50 pm).
+ * Tolerates a single-window spike (< 500 pm) without thrashing; resets immediately on HID/GPU/sustained load. */
+static inline int sheng_cpufreq_bright_quiet_step(
+    uint64_t *quiet_ns,
+    uint8_t *burst_count,
+    uint64_t dt_ns,
+    uint32_t bright_save,
+    uint32_t panel_off,
+    uint32_t power_mode,
+    int boost,
+    int framing,
+    int has_gpu_render,
+    uint32_t gpu_busy_pm,
+    uint32_t max_busy_pm,
+    uint32_t sum_busy_pm)
+{
+    if (!quiet_ns || !burst_count) return 0;
+    if (!bright_save || panel_off || power_mode != SHENG_CPUFREQ_PM_AUTO ||
+        boost || framing || has_gpu_render || gpu_busy_pm >= 50u ||
+        max_busy_pm >= 500u || sum_busy_pm >= 550u) {
+        *quiet_ns = 0ull;
+        *burst_count = 0u;
+        return 0;
+    }
+    if (max_busy_pm >= 250u || sum_busy_pm >= 400u) {
+        if (*burst_count == 0u) {
+            *burst_count = 1u;
+            return *quiet_ns >= 200000000ull ? 1 : 0;
+        }
+        *quiet_ns = 0ull;
+        *burst_count = 0u;
+        return 0;
+    }
+    *burst_count = 0u;
+    if (*quiet_ns < 200000000ull) *quiet_ns += dt_ns;
+    return *quiet_ns >= 200000000ull ? 1 : 0;
+}
+
+/* Under bright_save, suppress the 50% P-domain quiet_floor on light idle (busy < 150 pm) so d1
+ * drops to 499 MHz and releases the shared SM8550 VDD_APC1 rail (letting d2 drop from 1708 to 595 MHz). */
+static inline int sheng_cpufreq_use_p_quiet_floor(
+    uint8_t allow_quiet_floor,
+    uint32_t bright_save,
+    int framing,
+    int boost,
+    int has_gpu_render,
+    uint64_t domain_busy_pm,
+    uint64_t quiet_ns)
+{
+    if (!allow_quiet_floor || quiet_ns >= 192000000ull) return 0;
+    if (!bright_save) return 1;
+    return (framing || boost || has_gpu_render || domain_busy_pm >= 150ull) ? 1 : 0;
+}
+
+/* Wave B1 DDR mem_bcm desktop debounce: preserves instant tier=2 + 960 ms hold during gaming/framing,
+ * while requiring 2 consecutive heavy windows (>= 32 ms) to enter tier=2 on non-framing bright desktop
+ * and shortening desktop release hold from 960 ms to 240 ms. */
+static inline uint32_t sheng_mem_bcm_want_tier_ex(
+    uint8_t *hi_streak,
+    uint32_t bright_save,
+    int framing,
+    int has_gpu_render,
+    uint64_t busy1,
+    uint64_t busy2,
+    uint32_t sum_busy_pm,
+    uint64_t *down_hold_ns_out)
+{
+    const bool game = (framing != 0) || (has_gpu_render != 0);
+    if (down_hold_ns_out) {
+        *down_hold_ns_out = (!game && bright_save) ? 240000000ull : 960000000ull;
+    }
+    const bool high = (busy2 >= 700ull) || (busy1 >= 700ull) || (sum_busy_pm >= 2400u);
+    const bool mid = (busy2 >= 500ull) || (busy1 >= 500ull) || (sum_busy_pm >= 1200u);
+    if (game || !bright_save) {
+        if (hi_streak) *hi_streak = high ? 2u : 0u;
+        if (framing || high) return 2u;
+        return mid ? 1u : 0u;
+    }
+    if (high) {
+        uint8_t s = hi_streak ? *hi_streak : 0u;
+        if (s < 4u) ++s;
+        if (hi_streak) *hi_streak = s;
+        return s >= 2u ? 2u : 1u;
+    }
+    if (hi_streak) *hi_streak = 0u;
+    return mid ? 1u : 0u;
+}
+
 static inline sheng_cpufreq_policy sheng_cpufreq_compute_policy_ex(
     uint32_t power_mode,
     uint32_t panel_off,
@@ -359,6 +460,7 @@ extern "C" {
 size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity);
 // Copies only the cached LUT under the sampler lock. Returns 0 for a short buffer.
 size_t sheng_cpufreq_lut_snapshot_copy(void *out, size_t capacity);
+int sheng_cpufreq_bright_save_control(int set, int value);
 int sheng_cpufreq_panel_off_park_control(int set, int value);
 #ifdef __cplusplus
 }

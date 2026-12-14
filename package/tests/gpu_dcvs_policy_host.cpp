@@ -207,6 +207,24 @@ void testThermalHeadroomAndCoolingHysteresis() {
     d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
     CHECK(d.want == 1 && d.cooling_sample && st.cooling);
 }
+
+void testBrightSaveDesktopFloor() {
+    const auto base = sheng_gpu_dcvs_make_config(3, 6, 400, true, 95, 5);
+    auto cfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+    CHECK(cfg.floor == 3 && cfg.active_floor == 6 && cfg.allow_boost);
+    sheng_gpu_dcvs_apply_bright_save(&cfg, SHENG_GPU_PM_AUTO, false, false, true);
+    CHECK(cfg.floor == 1 && cfg.thermal_floor == 1 && cfg.active_floor == 6 && cfg.allow_boost);
+
+    // Active GPU render (gaming) preserves floor=3 intact.
+    auto gameCfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
+    sheng_gpu_dcvs_apply_bright_save(&gameCfg, SHENG_GPU_PM_AUTO, false, true, true);
+    CHECK(gameCfg.floor == 3 && gameCfg.active_floor == 6);
+
+    // bright_save=false keeps legacy floor=3.
+    auto offCfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+    sheng_gpu_dcvs_apply_bright_save(&offCfg, SHENG_GPU_PM_AUTO, false, false, false);
+    CHECK(offCfg.floor == 3);
+}
 } // namespace
 
 int main() {
@@ -215,6 +233,7 @@ int main() {
     testDisplayBoundBoostAndExpiry();
     testActiveFloorAndAntiSawtoothHysteresis();
     testThermalHeadroomAndCoolingHysteresis();
+    testBrightSaveDesktopFloor();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_host: %d failures\n", gFails);
         return 1;

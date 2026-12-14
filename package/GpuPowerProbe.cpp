@@ -363,6 +363,7 @@ uint32_t native_gpu_gx[8];   // vote status, fw error, oob ack polls, gx before,
 // [6] fenced write retries, [7] fenced write failures, [8] IRQ fence timeouts, [9] IFPC pwrup reg count,
 // [10] load-pause transitions, [11] load-resume transitions.
 volatile uint32_t native_gpu_ifpc[12];
+extern volatile uint32_t sheng_bright_save __attribute__((weak_import));
 }
 bool gIfpcWanted = false;
 bool gIfpcEnabled = false;
@@ -2510,6 +2511,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
             sheng_sched_has_active_gpu_render();
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
+        const bool brightSaveOn = (&sheng_bright_save != nullptr &&
+            __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
+        sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;

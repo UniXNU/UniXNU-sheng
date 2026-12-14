@@ -72,6 +72,7 @@ volatile uint32_t native_cpufreq_ramp[9];
 struct native_cpufreq_rec {uint64_t abs; uint16_t vote_mhz[3], state_mhz[3], busy_pm[3]; uint16_t flags; uint32_t reserved;};
 struct native_cpufreq_rec *native_cpufreq_ring;
 volatile uint32_t native_cpufreq_count;
+volatile uint32_t sheng_bright_save = 1u;
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
@@ -938,6 +939,10 @@ void governorThread(void *, wait_result_t) {
     uint32_t curRecMask = SHENG_CPU_MASK_ALL;
     uint64_t panelOffQuietNs = 0;
     uint32_t curPsciParkedMask = 0u;
+    uint64_t brightQuietNs = 0;
+    uint8_t brightBurstCount = 0;
+    uint8_t memHiStreak = 0;
+    bool brightQuiet = false;
     bool spiParked = false;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
@@ -946,6 +951,10 @@ void governorThread(void *, wait_result_t) {
                 curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
                 curPsciParkedMask = 0u;
                 panelOffQuietNs = 0ull;
+                brightQuietNs = 0ull;
+                brightBurstCount = 0u;
+                memHiStreak = 0u;
+                brightQuiet = false;
                 l3IdleSt = {};
                 goldShedSt = {};
                 renderWorkloadSt = {};
@@ -980,6 +989,10 @@ void governorThread(void *, wait_result_t) {
             memBcmCapSt = {};
             curRecMask = __atomic_load_n(&gAppliedRecMask, __ATOMIC_ACQUIRE);
             curPsciParkedMask = 0u;
+            brightQuietNs = 0ull;
+            brightBurstCount = 0u;
+            memHiStreak = 0u;
+            brightQuiet = false;
             panelOffQuietNs = 0ull;
             haveSubmit = false;
             submits = gpuSubmitCount();
@@ -987,7 +1000,9 @@ void governorThread(void *, wait_result_t) {
             for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
-        IOSleep(active ? prePolicy.poll_active_ms : prePolicy.poll_idle_ms);
+        const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
+            ? 32u : prePolicy.poll_idle_ms;
+        IOSleep(active ? prePolicy.poll_active_ms : idleSleepMs);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -1132,8 +1147,12 @@ void governorThread(void *, wait_result_t) {
             d2Clipped ? 1 : 0, d2Stage2Clip ? 1 : 0, d1HotCores,
             effPressure, ns, gpuBusyPm, d1SumBusy);
         const uint8_t effPolicyThermPct = gThermalLegacy ? policy.thermal_pct : 100u;
-        const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz(
-            gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u);
+        const uint32_t brightSave = __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE);
+        brightQuiet = sheng_cpufreq_bright_quiet_step(
+            &brightQuietNs, &brightBurstCount, ns, brightSave, panelOff ? 1u : 0u, powerMode,
+            boost ? 1 : 0, framing ? 1 : 0, hasGpuRender ? 1 : 0, gpuBusyPm, maxBusyPm, sumBusyPm) != 0;
+        const uint32_t effEFloorKHz = sheng_cpufreq_effective_e_floor_khz_ex(
+            gEFloorKHz, panelOff, gPanelOffSave ? 1u : 0u, brightSave, brightQuiet ? 1 : 0);
         for (unsigned d = 0; d < 3; ++d) {
             Window &w = gDomain[d];
             if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {
@@ -1187,7 +1206,9 @@ void governorThread(void *, wait_result_t) {
                     want = effMax;
                 } else if (boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_GENTLE) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100 < (uint64_t)l.khz[effMax] * SHENG_CPUFREQ_LPM_HID_PCT) ++want;
-                } else if (policy.allow_quiet_floor && quietNs[d] < 192000000ull) {
+                } else if (sheng_cpufreq_use_p_quiet_floor(
+                               policy.allow_quiet_floor, brightSave, framing ? 1 : 0, boost ? 1 : 0,
+                               hasGpuRender ? 1 : 0, busy[d], quietNs[d])) {
                     while (want < effMax && l.khz[want] * 2 < l.khz[effMax]) ++want;
                 }
             } else {
@@ -1413,9 +1434,10 @@ void governorThread(void *, wait_result_t) {
             lockMemBcm();
             reclaimMemBcmInFlight();
             memTier = gMemBcm.tier;
-            uint32_t wantTier = 0;
-            if (framing || busy[2] >= 700 || busy[1] >= 700 || sumBusyPm >= 2400) wantTier = 2;
-            else if (busy[2] >= 500 || busy[1] >= 500 || sumBusyPm >= 1200) wantTier = 1;
+            uint64_t memDownHoldNs = 960000000ull;
+            uint32_t wantTier = sheng_mem_bcm_want_tier_ex(
+                &memHiStreak, brightSave, framing ? 1 : 0, hasGpuRender ? 1 : 0,
+                busy[1], busy[2], sumBusyPm, &memDownHoldNs);
             const uint32_t maxMemTier = gMemBcmGameCapEnabled
                 ? sheng_mem_bcm_effective_max_tier(
                       &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
@@ -1430,7 +1452,7 @@ void governorThread(void *, wait_result_t) {
                 if (applyMemBcmTier(wantTier)) memTier = wantTier;
             } else if (wantTier < memTier) {
                 memDownNs += ns;
-                if (memTier > maxMemTier || memDownNs >= 960000000ull) {
+                if (memTier > maxMemTier || memDownNs >= memDownHoldNs) {
                     if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }
                 }
             } else {
@@ -1475,7 +1497,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     const uint32_t goldShed = (recMask == SHENG_CPU_MASK_SHED_A710_2) ? 2u :
         ((recMask == SHENG_CPU_MASK_SHED_A710_1) ? 1u : 0u);
     static const char kFmtVer[] CF_RO_CONST =
-        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u\n";
+        "version=1 available=%u sequence=%llu sample_ns=%llu age_ns=%llu interval_ns=%llu mode=%u busy_valid=%u touch_boost=%u frame_floor=%u boost_enabled=%u power_mode=%u panel_off=%u thermal_level=%u gold_shed=%u rec_mask=0x%x panel_park=%u bright_save=%u\n";
     static const char kFmtDom[] CF_RO_CONST =
         "d%u cpus=%s cores=%s mapped=%u enabled=%u ready=%u state_khz=%u vote_khz=%u vote_valid=%u busy_pm=%u lut_min_khz=%u lut_max_khz=%u min_khz=%u max_khz=%u boost_khz=%u boost_active=%u\n";
     static const char kFmtL3[] CF_RO_CONST =
@@ -1489,7 +1511,7 @@ extern "C" size_t sheng_cpufreq_snapshot_text(char *out, size_t capacity) {
     size_t n = (size_t)snprintf(out, capacity, kFmtVer,
         s.sequence != 0, (unsigned long long)s.sequence, (unsigned long long)s.sampleNs,
         (unsigned long long)ageNs, (unsigned long long)s.intervalNs, s.mode, s.busyValid, s.flags & 1, (s.flags >> 1) & 1, gBoostEnabled ? 1u : 0u,
-        s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE));
+        s.powerMode, s.panelOff, s.thermalLevel, goldShed, recMask, __atomic_load_n(&gPanelOffParkMode, __ATOMIC_ACQUIRE), __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE));
     const char *const cpus[] = {kCpus0, kCpus1, kCpus2}, *const cores[] = {kCore0, kCore1, kCore2};
     for (unsigned d = 0; d < 3 && n < capacity; ++d) {
         const DomainSnapshot &v = s.domain[d];
@@ -1560,6 +1582,14 @@ extern "C" int sheng_cpufreq_panel_off_park_control(int set, int value) {
     return 0;
 }
 
+extern "C" int sheng_cpufreq_bright_save_control(int set, int value) {
+    if (gMode < 4) return -1;
+    if (!set) return (int)__atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE);
+    if (value < 0 || value > 1) return -2;
+    __atomic_store_n(&sheng_bright_save, (uint32_t)value, __ATOMIC_RELEASE);
+    return 0;
+}
+
 extern "C" void sheng_cpufreq_probe(void) {
     unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 1000, frameMs = 300, framePct = 60, primeFramePct = 100, hidBoost = 1;
     unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
@@ -1594,6 +1624,10 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgIdleL3Save[] CF_RO_CONST = "cpufreq-idle-l3-save";
     PE_parse_boot_argn(kArgIdleL3Save, &idleL3Save, sizeof(idleL3Save));
     gIdleL3Save = (idleL3Save != 0);
+    unsigned brightSave = 1;
+    static const char kArgBrightSave[] CF_RO_CONST = "cpufreq-bright-save";
+    PE_parse_boot_argn(kArgBrightSave, &brightSave, sizeof(brightSave));
+    __atomic_store_n(&sheng_bright_save, brightSave != 0 ? 1u : 0u, __ATOMIC_RELEASE);
     unsigned panelOffPark = SHENG_CPUFREQ_PANEL_PARK_ECORES;
     static const char kArgPanelOffPark[] CF_RO_CONST = "cpufreq-panel-off-park";
     PE_parse_boot_argn(kArgPanelOffPark, &panelOffPark, sizeof(panelOffPark));
