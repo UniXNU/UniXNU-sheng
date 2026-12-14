@@ -441,7 +441,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            ex ? ex[0] : 0u, ex ? ex[1] : 0u, ex ? ex[2] : 0u, ex ? ex[3] : 0u, ex ? ex[4] : 0u);
   }
   if (&native_gpu_llcc) {
-    static const char f_llcc[] BL_DC_STR =
+    static const char f_llcc[] BDE_DC =
       "[gpu llcc] en=%u gpu=%u htw=%u rep=%u ver=0x%x banks=%u r0=0x%x r1=0x%x st=%x>%x/%x>%x fail=%u:0x%x:0x%x\n";
     const volatile uint32_t *lc = native_gpu_llcc;
     DD_PUT(f_llcc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[10], lc[11],
