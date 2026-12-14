@@ -148,6 +148,7 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
 extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
 extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
@@ -220,6 +221,71 @@ static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
+static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_cpufreq_bright_save_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_cpufreq_bright_save_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_cpufreq_bright_save_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
+static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_ufs_ah8_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = native_ufs_ah8_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return native_ufs_ah8_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_ufs_ah8[] BDE_DC = "UFS Auto-Hibern8 idle timer in ms (0=off, 1..1000)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_ah8, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_ah8, "I", d_ufs_ah8);
+
+extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&native_ufs_readv_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&native_ufs_readv_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&native_ufs_readv_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_ufs_readv[] BDE_DC = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
+extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_import));
+static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_aspm_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_wifi_aspm_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_wifi_aspm_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control (0=off, 1=L1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
 
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -373,6 +439,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }
+  }
+  if (&native_wifi_aspm && native_wifi_aspm[0]) {
+    static const char f_waspm[] BL_DC_STR =
+      "[wifi aspm] rdy=%u sup=%u en=%u rc_cap=0x%x ep_cap=0x%x ctl=0x%x\n";
+    const volatile uint32_t *wa = native_wifi_aspm;
+    DD_PUT(f_waspm, wa[0], wa[1], wa[2], wa[3], wa[4], wa[5]);
   }
   if (&native_ufs_stats_text) {
     char urow[384];
