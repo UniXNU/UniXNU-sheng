@@ -762,6 +762,11 @@ void standbyWaitAwakeSlow() {
     st->wantOff = false;
     st->inSystemSleep = false;
     st->offRequestedAt = 0;
+    if (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED) {
+        __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(st->lock);
+        return;
+    }
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_AWAKE && st->state != SHENG_DISP_STATE_FAULTED) {
         if (mach_absolute_time() >= deadline) {
@@ -878,6 +883,9 @@ extern "C" int sheng_display_standby_control(int set, int value) {
     if (value < static_cast<int>(SHENG_DISP_MODE_SOFT)) {
         st->wantOff = false;
         st->offRequestedAt = 0;
+        if (st->state == SHENG_DISP_STATE_AWAKE && !st->inSystemSleep) {
+            __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+        }
     } else if (st->state == SHENG_DISP_STATE_FAULTED) {
         // Explicit root sysctl write resets faulted state for a fresh test.
         st->audit.consec_timeouts = 0u;
@@ -896,12 +904,17 @@ extern "C" void sheng_display_standby_notify(bool off) {
         if (!st->wantOff) {
             st->wantOff = true;
             st->offRequestedAt = mach_absolute_time();
+            if (st->mode >= SHENG_DISP_MODE_SOFT && st->state != SHENG_DISP_STATE_FAULTED) {
+                __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
+            }
             thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
         }
     } else {
         st->wantOff = false;
         st->offRequestedAt = 0;
-        if (st->state != SHENG_DISP_STATE_AWAKE) {
+        if (st->state == SHENG_DISP_STATE_AWAKE && !st->inSystemSleep) {
+            __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+        } else if (st->state != SHENG_DISP_STATE_AWAKE) {
             thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
         }
     }
