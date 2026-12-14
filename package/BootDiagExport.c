@@ -148,6 +148,11 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
+extern volatile uint32_t native_touch_frames __attribute__((weak_import));
+extern volatile int native_touch_error __attribute__((weak_import));
+extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
+extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -377,6 +382,21 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       static const char f_ufs[] BDE_DC = "[ufs] %s\n";
       DD_PUT(f_ufs, urow);
     }
+  }
+  if (&native_touch_stage_done) {
+    static const char f_touch[] BL_DC_STR =
+      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x\n";
+    const uint32_t i0 = &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u;
+    const uint32_t i1 = &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u;
+    const uint32_t i2 = &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u;
+    const uint32_t w0 = &native_touch_wake_diag ? native_touch_wake_diag[0] : 0u;
+    const uint32_t w1 = &native_touch_wake_diag ? native_touch_wake_diag[1] : 0u;
+    const uint32_t w2 = &native_touch_wake_diag ? native_touch_wake_diag[2] : 0u;
+    const uint32_t w3 = &native_touch_wake_diag ? native_touch_wake_diag[3] : 0u;
+    const int32_t w4 = &native_touch_wake_diag ? (int32_t)native_touch_wake_diag[4] : 0;
+    const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
+    DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
+           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
   }
 #undef DD_PUT
   text[len] = 0;
