@@ -19,6 +19,9 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "ShengDisplayStandby.h"
+extern "C" {
+int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
+}
 
 static inline void cleanDmaLine(const void *va) {
     __asm__ volatile("dc civac, %0\n\tdsb sy" :: "r"(va) : "memory");
@@ -32,6 +35,7 @@ struct Region {
 
 struct StandbyState {
     Region dispCc;
+    Region mdss;
     Region mdp;
     Region dsi[2];
     Region dmaRegion;
@@ -59,6 +63,17 @@ struct StandbyState {
     uint32_t awakeEvent;
     bool active;
     bool workerStarted;
+
+    // Hardware DPU VBlank IRQ (GIC_SPI 83 -> MDSS -> MDP INTF_1 VSYNC bit 27)
+    bool vblankEnabled;
+    volatile uint32_t vblankWanted;
+    volatile uint32_t vblankSuspended;
+    volatile uint32_t vblankFaulted;
+    volatile uint32_t vblankSpurious;
+    volatile uint64_t vblankIrqs;
+    volatile uint64_t lastVblankAbs;
+    void (*volatile vblankCb)(void *);
+    void *volatile vblankCtx;
 
     sheng_disp_standby_audit audit;
     sheng_disp_standby_audit cachedRow;
@@ -197,6 +212,12 @@ void sampleAuditLocked(StandbyState *st) {
             d.intr_ctrl = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
         }
     }
+    a.vblank_enabled = st->vblankEnabled ? 1u : 0u;
+    a.vblank_armed = __atomic_load_n(&st->vblankWanted, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_suspended = __atomic_load_n(&st->vblankSuspended, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_faulted = __atomic_load_n(&st->vblankFaulted, __ATOMIC_RELAXED) ? 1u : 0u;
+    a.vblank_spurious = __atomic_load_n(&st->vblankSpurious, __ATOMIC_RELAXED);
+    a.vblank_irqs = __atomic_load_n(&st->vblankIrqs, __ATOMIC_RELAXED);
     ++a.samples;
     if (a.stage == 1) a.stage = 2;
 }
@@ -378,15 +399,87 @@ bool ungateDispCcClocks(StandbyState *st) {
     return allOk;
 }
 
+void mdssVblankIrq(void *ctx) {
+    StandbyState *st = static_cast<StandbyState *>(ctx);
+    if (!st || !st->mdss.va || !st->mdp.va) return;
+    if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    const uint32_t mdssSt = rd32(st->mdss.va, SHENG_DISP_MDSS_HW_INTR_STATUS);
+    if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
+        if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+            __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
+            wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
+                 rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        }
+        return;
+    }
+    const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
+    if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
+        void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
+        void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
+        if (cb) cb(cbCtx);
+    } else if (__atomic_fetch_add(&st->vblankSpurious, 1u, __ATOMIC_RELAXED) > 50000u) {
+        __atomic_store_n(&st->vblankFaulted, 1u, __ATOMIC_RELEASE);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN,
+             rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    }
+}
+
+void vblankApplyHw(StandbyState *st, bool enable) {
+    if (!st || !st->vblankEnabled || !st->mdp.va) return;
+    if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+    const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+    if (enable) {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur | SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    } else {
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+    }
+}
+
+void vblankSuspend(StandbyState *st) {
+    if (!st || !st->vblankEnabled) return;
+    __atomic_store_n(&st->vblankSuspended, 1u, __ATOMIC_RELEASE);
+    if (!st->clocksGated && st->mdp.va) {
+        vblankApplyHw(st, false);
+    }
+}
+
+void vblankResume(StandbyState *st) {
+    if (!st || !st->vblankEnabled) return;
+    __atomic_store_n(&st->vblankSuspended, 0u, __ATOMIC_RELEASE);
+    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+        vblankApplyHw(st, true);
+    }
+}
+
+void restoreDsiVideoRegs(StandbyState *st) {
+    if (!st || !st->baselineSaved) return;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!st->dsi[i].va) continue;
+        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
+        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
+    }
+}
+
 // Executes Stage 1C (and Stage 1D if gateClocks) sleep entry without holding st->lock across sleeps.
 bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     if (!captureBaselineIfNeeded(st)) {
         st->audit.last_err = -20;
         return false;
     }
+    vblankSuspend(st);
 
     // 1. Send Dual-DSI LP DCS 0x28 (DISPLAY_OFF) in BLLP -> 50 ms.
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_OFF, true)) {
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
     IOSleep(50);
@@ -395,6 +488,8 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
     if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_ENTER_SLEEP_MODE, true)) {
         // Recover panel visibility before returning failure.
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
     IOSleep(120);
@@ -421,6 +516,8 @@ bool executeEnterStandby(StandbyState *st, bool gateClocks) {
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, true);
         IOSleep(120);
         (void)sendDualDsiDcsShort(st, SHENG_MIPI_DCS_SET_DISPLAY_ON, true);
+        restoreDsiVideoRegs(st);
+        vblankResume(st);
         return false;
     }
 
@@ -513,6 +610,7 @@ bool executeExitStandby(StandbyState *st) {
         IOLog("sheng disp standby: INTF restart frame count stalled (fc=%u)\n", fcBefore);
     }
 
+    vblankResume(st);
     // 6. Notify TouchProbe TDDI guard to confirm THP scanning is live.
     if (&sheng_touch_post_display_wake) {
         sheng_touch_post_display_wake();
@@ -650,8 +748,10 @@ void standbyWaitAwakeSlow() {
 
 extern "C" void sheng_display_standby_probe(void) {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
-    unsigned mode = 0;
-    if (!PE_parse_boot_argn("disp-standby", &mode, sizeof mode) || mode == 0u) return;
+    unsigned mode = 0, vblankEn = 0;
+    (void)PE_parse_boot_argn("disp-standby", &mode, sizeof mode);
+    (void)PE_parse_boot_argn("dpu-vblank", &vblankEn, sizeof vblankEn);
+    if (mode == 0u && vblankEn == 0u) return;
     if (mode > SHENG_DISP_MODE_MAX) mode = SHENG_DISP_MODE_MAX;
 
     StandbyState *st = static_cast<StandbyState *>(IOMallocData(sizeof(StandbyState)));
@@ -667,6 +767,11 @@ extern "C" void sheng_display_standby_probe(void) {
         return;
     }
     if (!mapRegion(st->dispCc, SHENG_DISP_CC_BASE, SHENG_DISP_CC_SIZE)) {
+        st->audit.stage = -2;
+        __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
+        return;
+    }
+    if (!mapRegion(st->mdss, SHENG_DISP_MDSS_BASE, SHENG_DISP_MDSS_SIZE)) {
         st->audit.stage = -2;
         __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
         return;
@@ -706,6 +811,18 @@ extern "C" void sheng_display_standby_probe(void) {
         st->mode = SHENG_DISP_MODE_AUDIT;
         st->audit.last_err = -5;
         IOLog("sheng disp standby: 32-bit MDSS DMA buffer unavailable, falling back to audit mode=1\n");
+    }
+
+    if (vblankEn != 0u && &armcpu_spi_attach && st->mdss.va && st->mdp.va) {
+        // Mask and clear INTF_1 VSYNC before attaching GIC SPI 83 so no IRQ fires until armed.
+        const uint32_t curEn = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, curEn & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
+        if (armcpu_spi_attach(SHENG_DISP_MDSS_GIC_INTID, false, mdssVblankIrq, st, nullptr, nullptr) == 0) {
+            st->vblankEnabled = true;
+            st->audit.vblank_enabled = 1u;
+            IOLog("sheng disp vblank: attached GIC SPI %u (INTF_1 VSYNC)\n", SHENG_DISP_MDSS_GIC_INTID);
+        }
     }
 
     __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
@@ -795,6 +912,30 @@ extern "C" void sheng_display_standby_wake_async(void) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
+}
+
+extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->vblankEnabled) return -1;
+    __atomic_store_n(&st->vblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->vblankCb, cb, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" void sheng_dpu_vblank_arm(bool enable) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->vblankEnabled) return;
+    const uint32_t want = enable ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
+    if (prev == want) return;
+    if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
+        vblankApplyHw(st, enable);
+    }
+}
+
+extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st ? __atomic_load_n(&st->lastVblankAbs, __ATOMIC_ACQUIRE) : 0ull;
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

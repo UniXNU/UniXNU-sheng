@@ -435,7 +435,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&sheng_display_standby_diag_row) {
     char drow[256];
     static const char f_drow[] BDE_DC = "%s\n";
-    for (unsigned di = 0; di < 5; ++di) {
+    for (unsigned di = 0; di < 6; ++di) {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }

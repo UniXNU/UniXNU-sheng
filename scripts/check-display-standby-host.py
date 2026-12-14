@@ -56,6 +56,30 @@ for forbidden in ('TLMM_BASE', '0x09', 'LCD_BIAS'):
     if forbidden in standby_src:
         raise SystemExit(f'FAIL: ShengDisplayStandby.cpp must NOT touch TDDI reset/bias ({forbidden!r})')
 
+# Every error return in executeEnterStandby() after vblankSuspend(st) must restore DSI video regs and call vblankResume(st),
+# otherwise a failed DCS 0x28/0x10 or INTF stop leaves [disp vblank] permanently stuck at susp=1.
+enter_start = standby_src.index('bool executeEnterStandby(')
+enter_end = standby_src.index('bool executeExitStandby(', enter_start)
+enter_body = standby_src[enter_start:enter_end]
+suspend_at = enter_body.index('vblankSuspend(st);')
+after_suspend = enter_body[suspend_at:]
+ret_positions = []
+pos = 0
+while True:
+    idx = after_suspend.find('return false;', pos)
+    if idx < 0:
+        break
+    ret_positions.append(idx)
+    pos = idx + 1
+if len(ret_positions) < 3:
+    raise SystemExit(f'FAIL: expected >= 3 error returns after vblankSuspend(st), found {len(ret_positions)}')
+for idx in ret_positions:
+    window = after_suspend[max(0, idx - 260):idx]
+    if 'vblankResume(st);' not in window:
+        raise SystemExit(f'FAIL: executeEnterStandby() error return missing vblankResume(st): {window!r}')
+    if 'restoreDsiVideoRegs(st);' not in window:
+        raise SystemExit(f'FAIL: executeEnterStandby() error return missing restoreDsiVideoRegs(st): {window!r}')
+
 # Verify BootDiagExport.c, LegacyDisplayProbe.cpp, ShengSleep.cpp, TouchProbe.cpp, and builder wiring.
 export_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_panel_off_park', 'sheng_cpufreq_panel_off_park_control',

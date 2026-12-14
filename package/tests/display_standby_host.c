@@ -188,7 +188,9 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(sheng_disp_standby_format_row(&a, 4u, buf, sizeof buf) > 0u);
     CHECK(strstr(buf, "[disp pm] fsm=2 gated=1 slp=3 wk=2 dcs=10/0") != NULL);
     CHECK(strstr(buf, "dma=0xbab01000 cbcr=0x5ff") != NULL);
-    CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) == 0u);
+    CHECK(sheng_disp_standby_format_row(&a, 5u, buf, sizeof buf) > 0u);
+    CHECK(strstr(buf, "[disp vblank]") != NULL);
+    CHECK(sheng_disp_standby_format_row(&a, 6u, buf, sizeof buf) == 0u);
 
     // Tiny buffer must stay NUL-terminated and never overflow.
     char tiny[12];
@@ -197,12 +199,19 @@ static void test_standby_fsm_and_formatter(void)
     CHECK(n == 7u && tiny[0] == 0x5a && tiny[8] == '\0' && tiny[9] == 0x5a);
 }
 
+static void test_vblank_constants(void)
+{
+    CHECK(SHENG_DISP_MDSS_GIC_INTID == 115u);
+    CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
+}
+
 int main(void)
 {
     test_ktz8866_bl_en();
     test_dsi_6g_offsets_and_dcs_packing();
     test_disp_cc_order_and_clock_guard();
     test_standby_fsm_and_formatter();
+    test_vblank_constants();
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }
