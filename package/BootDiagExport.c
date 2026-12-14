@@ -145,6 +145,8 @@ extern int sheng_thermal_row(unsigned idx, char *buf, size_t cap) __attribute__(
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
+extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
@@ -255,6 +257,23 @@ static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
 static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
+
+extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
+static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&armcpu_sleep_psci_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = armcpu_sleep_psci_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0) return EINVAL;
+  return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
+}
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
@@ -435,6 +454,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+  }
+  if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
+    static const char f_sdp[] BL_DC_STR =
+      "[sleep psci] state=0x%x att=%u pd=%u inl=%u err=%u rc=%d tick_refused=%u src=%u wdt_off=%d wdt_on=%d wdt_rc=%d\n";
+    const volatile int32_t *ws = &boot_reset_wdt_sleep ? boot_reset_wdt_sleep : NULL;
+    DD_PUT(f_sdp, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
+           (int32_t)armcpu_sleep_deep[5], armcpu_sleep_deep[6], armcpu_sleep_deep[7], ws ? ws[0] : 0, ws ? ws[1] : 0, ws ? ws[2] : 0);
   }
   if (&armcpu_stats_row) {
     char crow[256];

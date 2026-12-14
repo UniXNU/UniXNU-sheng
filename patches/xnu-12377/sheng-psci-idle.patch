@@ -99,7 +99,18 @@ diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
  	}
  
  #if CONFIG_CPU_COUNTERS
-@@ -1320,6 +1381,9 @@
+@@ -1149,6 +1210,10 @@
+ 		mt_sleep();
+ #endif /* CONFIG_CPU_COUNTERS */
+ 		if (arm64_platform_sleep_hook != NULL) {
++			sheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));
++			sheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));
++			sheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));
++			sheng_clean_poc(&wake_abstime, sizeof(wake_abstime));
+ 			arm64_platform_sleep_hook(TRUE);
+ 			arm_init_cpu(cpu_data_ptr, 0);
+ 		}
+@@ -1320,6 +1385,9 @@
  	cpu_data_ptr->cpu_reset_handler = resume_idle_cpu_paddr;
  #endif
  	clean_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);

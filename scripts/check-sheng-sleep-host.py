@@ -17,4 +17,11 @@ sys.stderr.write(result.stderr)
 if result.returncode != 0:
     raise SystemExit('FAIL: sheng sleep host tests')
 print(result.stdout.strip())
+psci_patch = (ROOT / 'patches/xnu-12377/sheng-psci-idle.patch').read_text()
+for marker in ('+\t\t\tsheng_clean_poc(cpu_data_ptr, sizeof(cpu_data_t));',
+               '+\t\t\tsheng_clean_poc(CpuDataEntries, sizeof(CpuDataEntries));',
+               '+\t\t\tsheng_clean_poc(&cpu_ttep, sizeof(cpu_ttep));',
+               '+\t\t\tsheng_clean_poc(&wake_abstime, sizeof(wake_abstime));'):
+    if marker not in psci_patch:
+        raise SystemExit(f'FAIL: sheng-psci-idle.patch missing sleep-hook PoC clean: {marker!r}')
 print('PASS: sheng sleep host tests')
