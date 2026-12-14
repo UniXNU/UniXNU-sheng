@@ -129,7 +129,6 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 
 #include "ShengPowerPolicy.h"
 #define BDE_DC __attribute__((section("__DATA_CONST,__const")))
-#define BL_DC_STR BDE_DC
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
@@ -474,7 +473,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
-    static const char f_sdp[] BL_DC_STR =
+    static const char f_sdp[] BDE_DC =
       "[sleep psci] state=0x%x att=%u pd=%u inl=%u err=%u rc=%d tick_refused=%u src=%u wdt_off=%d wdt_on=%d wdt_rc=%d\n";
     const volatile int32_t *ws = &boot_reset_wdt_sleep ? boot_reset_wdt_sleep : NULL;
     DD_PUT(f_sdp, armcpu_sleep_deep[0], armcpu_sleep_deep[1], armcpu_sleep_deep[2], armcpu_sleep_deep[3], armcpu_sleep_deep[4],
@@ -505,20 +504,20 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];
     if (sheng_panel_power_stats(pp)) {
-      static const char f_pp[] BL_DC_STR =
+      static const char f_pp[] BDE_DC =
         "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
       DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
     }
   }
   if (&native_wifi_aspm && native_wifi_aspm[0]) {
-    static const char f_waspm[] BL_DC_STR =
+    static const char f_waspm[] BDE_DC =
       "[wifi aspm] rdy=%u sup=%u en=%u rc_cap=0x%x ep_cap=0x%x ctl=0x%x\n";
     const volatile uint32_t *wa = native_wifi_aspm;
     DD_PUT(f_waspm, wa[0], wa[1], wa[2], wa[3], wa[4], wa[5]);
   }
   if (&sheng_wifi_sleep_stats && &sheng_wifi_sleep_off_enabled &&
       (sheng_wifi_sleep_off_enabled != 0u || sheng_wifi_sleep_stats[0] != 0u)) {
-    static const char f_wsl[] BL_DC_STR =
+    static const char f_wsl[] BDE_DC =
       "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u m3=%u m3_last=%d\n";
     DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1],
            sheng_wifi_sleep_stats[2], sheng_wifi_sleep_stats[3], sheng_wifi_sleep_stats[4],
@@ -534,7 +533,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     }
   }
   if (&native_touch_stage_done) {
-    static const char f_touch[] BL_DC_STR =
+    static const char f_touch[] BDE_DC =
       "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x\n";
     const uint32_t i0 = &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u;
     const uint32_t i1 = &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u;
