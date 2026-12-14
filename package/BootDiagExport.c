@@ -324,6 +324,24 @@ static const char d_wifi_aspm[] BDE_DC = "WCN7850 PCIe ASPM L1 post-load control
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_aspm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_aspm, "I", d_wifi_aspm);
 
+extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
+extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
+static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_wifi_sleep_off_enabled) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || value > 2) return EINVAL;
+  __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
+
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_charge_limit_pct) return ENOTSUP;
@@ -497,6 +515,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       "[wifi aspm] rdy=%u sup=%u en=%u rc_cap=0x%x ep_cap=0x%x ctl=0x%x\n";
     const volatile uint32_t *wa = native_wifi_aspm;
     DD_PUT(f_waspm, wa[0], wa[1], wa[2], wa[3], wa[4], wa[5]);
+  }
+  if (&sheng_wifi_sleep_stats && &sheng_wifi_sleep_off_enabled &&
+      (sheng_wifi_sleep_off_enabled != 0u || sheng_wifi_sleep_stats[0] != 0u)) {
+    static const char f_wsl[] BL_DC_STR =
+      "[wifi sleep] en=%u off=%u on=%u already_off=%u now_off=%u m3=%u m3_last=%d\n";
+    DD_PUT(f_wsl, sheng_wifi_sleep_off_enabled, sheng_wifi_sleep_stats[0], sheng_wifi_sleep_stats[1],
+           sheng_wifi_sleep_stats[2], sheng_wifi_sleep_stats[3], sheng_wifi_sleep_stats[4],
+           (int32_t)sheng_wifi_sleep_stats[5]);
   }
   if (&native_ufs_stats_text) {
     char urow[384];

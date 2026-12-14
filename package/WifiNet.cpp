@@ -947,6 +947,67 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
 
 // ---- registry entries (see the top of the file in the build: the classes are registered late) ----
 }  // namespace
+
+#ifdef NW_M3_BUSY
+static inline bool wifiM3Available() { return true; }
+#else
+#define NW_M3_AWAKE 0
+#define NW_M3_SUSPENDED 1
+#define NW_M3_BUSY 2
+extern "C" int nw_wifi_m3_request(int enter) __attribute__((weak_import));
+extern "C" int nw_wifi_m3_state(void) __attribute__((weak_import));
+static inline bool wifiM3Available() { return &nw_wifi_m3_request != nullptr && &nw_wifi_m3_state != nullptr; }
+#endif
+
+// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 0):
+//   1: turn radio off on will-sleep (explicit link down to BSD/Apple80211, then nw_wifi_power(0)) and back on at wake,
+//      leaving gPower untouched so the wireless daemon rejoins automatically after wake.
+//   2: after radio teardown drains, queue MHI M3 (WMI WoW handshake + ath12k_hif_suspend, no firmware reload) and leave
+//      back to M0 before radio on at wake.
+// sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state.
+extern "C" {
+volatile uint32_t sheng_wifi_sleep_off_enabled;
+volatile uint32_t sheng_wifi_sleep_stats[6];
+}
+static bool gSleepRadioOff;
+static bool gSleepM3;
+extern "C" void sheng_wifi_sleep_radio(int sleeping) {
+  if (sleeping) {
+    const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+    if (!level || gSleepRadioOff) return;
+    if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+    log(6, "wifi-net: radio off for sleep");
+    disconnect_user();
+    nw_wifi_power(0);
+    if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
+    sheng_wifi_wake();
+    gSleepRadioOff = true;
+    gSleepM3 = false;
+    sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
+    sheng_wifi_sleep_stats[3] = 1;
+    if (level < 2u || !wifiM3Available()) return;
+    for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending(); ms += 10) { sheng_wifi_wake(); IOSleep(10); }
+    nw_wifi_m3_request(1);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) { sheng_wifi_wake(); IOSleep(10); }
+    sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+    if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
+    gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
+    log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepM3 ? "M3" : "on", state);
+    return;
+  }
+  if (!gSleepRadioOff) return;
+  gSleepRadioOff = false;
+  sheng_wifi_sleep_stats[3] = 0;
+  if (gSleepM3 && wifiM3Available()) { nw_wifi_m3_request(0); sheng_wifi_wake(); }
+  gSleepM3 = false;
+  if (!gPower) return;
+  log(6, "wifi-net: radio on after sleep");
+  nw_wifi_power(1);
+  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
+  sheng_wifi_wake();
+  sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
+}
 #if !SHENG_WIFI_ETHERNET
 
 class IO80211Controller : public IOService { OSDeclareDefaultStructors(IO80211Controller); };
