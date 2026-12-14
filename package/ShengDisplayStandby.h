@@ -25,6 +25,8 @@ extern "C" {
 // ---- KTZ8866A/B WLED backlight driver (I2C 0x11) ----
 // LCD_BIAS_CFG1 (0x09, +/-5.8 V AVDD/AVEE) is intentionally NEVER touched in Stages 1A-1D
 // so the Novatek NT36532E TDDI SRAM and panel registers survive screen-off / SLEEP_IN.
+// The opt-in bias-off standby (TODO-3.3, kern.unixnu_panel_bias_sleep) is ShengPanelPower.cpp's: it cuts the panel's AVDD/AVEE
+// enables after SLEEP_IN and re-initializes the panel from cold on the wake; nothing here or in AppleARMBacklight.cpp changes.
 #define SHENG_KTZ8866_REG_BRT_LSB       0x04u
 #define SHENG_KTZ8866_REG_BRT_MSB       0x05u
 #define SHENG_KTZ8866_REG_BL_EN         0x08u

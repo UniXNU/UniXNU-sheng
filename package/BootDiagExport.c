@@ -222,6 +222,24 @@ static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mod
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
 
+extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
+extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
+static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_power_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_power_control(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_panel_power_control(1, value);
+  return rc == -2 ? EINVAL : rc == -1 ? ENOMEM : rc ? ENODEV : 0;
+}
+static const char d_panel_bias_sleep[] BDE_DC =
+    "Panel bias off in standby (0=keep, 1=only for platform sleep, 2=every screen-off); the wake powers the panel up from cold";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_bias_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_bias_sleep, "I", d_panel_bias_sleep);
+
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
 static int unixnu_bright_save SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -438,6 +456,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned di = 0; di < 6; ++di) {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
+    }
+  }
+  if (&sheng_panel_power_stats && &sheng_panel_power_control) {
+    uint32_t pp[8];
+    if (sheng_panel_power_stats(pp)) {
+      static const char f_pp[] BL_DC_STR =
+        "[panel power] en=%d cuts=%u cold_ups=%u inits=%u init_fail=%u fail_at=%u refused=%u up_ms=%u pps=%d\n";
+      DD_PUT(f_pp, sheng_panel_power_control(0, 0), pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], (int32_t)pp[7]);
     }
   }
   if (&native_wifi_aspm && native_wifi_aspm[0]) {
