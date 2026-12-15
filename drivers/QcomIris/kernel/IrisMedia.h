@@ -1,14 +1,26 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* The iris decoder as a stateful V4L2 decoder device, for the VideoToolbox host: sessions, the handful of ioctls a decoder client
- * uses (64-bit Linux layouts and numbers) and the dequeued buffers and events through a sink, as iris_vidc.c, iris_vdec.c and
- * iris_vb2.c give them to user space. Buffers are the client's memory (USERPTR): a queued buffer is mapped for the VPU from its
- * memory descriptor and stays mapped while the client queues the same memory at that index. The VPU writes pictures past the
- * CPU's caches: a client that reads one from memory it read before drops its cache lines over it first. */
+/* The iris decoder and encoder as stateful V4L2 codec devices, for the VideoToolbox host: sessions, the V4L2 ioctls a decoder or
+ * encoder client uses (64-bit Linux layouts and numbers) and the dequeued buffers and events through a per-device sink, as
+ * iris_vidc.c, iris_vdec.c, iris_venc.c and iris_vb2.c give them to user space. Buffers are the client's memory (USERPTR): a queued
+ * buffer is mapped for the VPU from its memory descriptor and stays mapped while the client queues the same memory at that index.
+ * The VPU reads and writes memory past the CPU's caches: input bytes are flushed before QBUF, and a client that reads a returned
+ * picture or coded bitstream drops its own cache lines over it first. */
 #ifndef QCOM_IRIS_MEDIA_H
 #define QCOM_IRIS_MEDIA_H
 #include <stdint.h>
 class IOMemoryDescriptor;
-enum : unsigned { IrisMediaDecoder = 0, IrisMediaDevices = 1 };
+enum : unsigned { IrisMediaDecoder = 0, IrisMediaEncoder = 1, IrisMediaDevices = 2 };
+enum : uint32_t {
+    IrisCidGopSize = 0x009909cb,
+    IrisCidBitrateMode = 0x009909ce,
+    IrisCidBitrate = 0x009909cf,
+    IrisCidBitratePeak = 0x009909d0,
+    IrisCidHeaderMode = 0x009909d8,
+    IrisCidTimeDeltaBasedRc = 0x009909d9,
+    IrisCidForceKeyFrame = 0x009909e5,
+    IrisCidPrependSpsPpsToIdr = 0x00990a67,
+    IrisCidEncFrameRate = 0x00991001,
+};
 unsigned iris_media_devices(void);
 /* True once the VPU platform is ready. */
 bool iris_media_is_up(unsigned device);
