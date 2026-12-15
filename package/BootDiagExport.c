@@ -63,6 +63,39 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             "SoftwareAES selector counters and vmm-hide telemetry");
 
+// BLE Continuity multi-slot extended advertising & software RPA ah(IRK, prand) mode and privacy-safe diagnostics.
+extern int sheng_bt_rpa_ctl(int set, int value) __attribute__((weak_import));
+extern size_t sheng_bt_adv_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_bt_rpa SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!&sheng_bt_rpa_ctl) return ENOTSUP;
+  int value = sheng_bt_rpa_ctl(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_bt_rpa_ctl(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_bt_rpa[] __attribute__((section("__DATA_CONST,__const"))) =
+    "BLE Continuity software RPA mode (0=off, 1=auto 0x2027 Local_IRK, 2=seeded fallback)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_rpa, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_rpa, "I", d_bt_rpa);
+
+static int unixnu_bt_adv_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!&sheng_bt_adv_diag) return ENOTSUP;
+  char text[256];
+  const size_t length = sheng_bt_adv_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_bt_adv_diag[] __attribute__((section("__DATA_CONST,__const"))) =
+    "BLE Continuity multi-slot extended advertising and software RPA counters";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_adv_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_adv_diag, "A", d_bt_adv_diag);
+
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
 extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));

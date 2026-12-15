@@ -227,6 +227,7 @@ extern volatile int32_t native_touch_strokes[16][7] __attribute__((weak_import))
 extern volatile uint32_t native_touch_stroke_count __attribute__((weak_import));
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
+extern size_t sheng_bt_adv_diag(char *, size_t) __attribute__((weak_import));
 extern uint8_t native_bluetooth_boot_rx[512] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_boot_rx_length __attribute__((weak_import));
 extern uint8_t native_bluetooth_boot_tail[256] __attribute__((weak_import));
@@ -1813,6 +1814,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row,sizeof row,boot_log_bluetooth_scan_format,
           d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7],d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15],d[16],d[17]);
       at=put(out,at,cap,row,sizeof row);
+    }
+    if(&sheng_bt_adv_diag) {
+      char adv[240];
+      if(sheng_bt_adv_diag(adv,sizeof adv)) {
+        snprintf(row,sizeof row,"[bluetooth adv] %s",adv);
+        at=put(out,at,cap,row,sizeof row);
+      }
     }
     if(&native_bluetooth_processes) {
       snprintf(row,sizeof row,"[bluetooth proc] bluetoothd=%u/%u BlueTool=%u/%u",
