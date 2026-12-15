@@ -1462,6 +1462,13 @@ command = "python3 -I scripts/check-wifi-log-export-host.py && python3 -I script
 revision = "d789c90e0dd31a41afa6ddfac4d96cd92a7ce0ee"
 result = "Exported kern.unixnu_wifi_log bounded 512-line Wi-Fi ring buffer in BootDiagExport.c / WifiLogExport.h and added host ASan/UBSan tests for Wi-Fi log export, AWDL, association, RX, scan and TX paths. Not run on hardware from this standalone PR branch."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-vt-encoder-host.py"
+command = "CC=clang CXX=clang++ python3 -I scripts/check-vt-encoder-host.py && CC=gcc CXX=g++ python3 -I scripts/check-vt-encoder-host.py"
+revision = "815d4b0ec2445854f4252b459186ad35a3863e5d"
+result = "Separate-TU extracted BootDiagExport.c (kern.unixnu_vt_encode RW 0..2 and kern.unixnu_video_diag NUL-terminated telemetry) and BootLog.c ([video enc] format row) pass both linked and weak-unlinked ENOTSUP checks under Clang and GCC 13 ASan/UBSan alongside check-fairplay-diag-export-host.py and check-wifi-log-export-host.py. Not yet run on hardware."
+
 
 [[area]]
 id = "arm64e-os"
@@ -1580,3 +1587,9 @@ revision = "9a2ef561f225a440695f4304f608b62f90f208a3"
 command = "video-probe video-probe.mp4 --require-hardware; video-probe video-probe-10bit.mp4 --require-hardware; python3 scripts/compare-video-probe.py FIXTURE VIDEO_LOG --sample INDEX"
 result = "On Apple M1 Pro, hardware decoding returns all 120 8-bit frames and all 12 3840x2160 10-bit frames without drops. Explicit NV12 and P010 outputs match FFmpeg at all 1880 and 1920 sampled components respectively."
 
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomIris/kernel/VtEncoderPolicy.h"
+command = "CC=clang CXX=clang++ python3 -I scripts/check-vt-encoder-host.py && CC=gcc CXX=g++ python3 -I scripts/check-vt-encoder-host.py && python3 -I scripts/check-video-platform.py"
+revision = "815d4b0ec2445854f4252b459186ad35a3863e5d"
+result = "All 6 verification phases pass under both Clang and GCC 13 ASan/UBSan/LSan: 10 QcomIris unit suites including IrisMediaEncoder dual-sink/128x32/drain/controls, freestanding no-FPU VtEncoderPolicy.h NV12/P010 edge-clamping and pure-integer bplist00 tests, multi-threaded VtHost+IrisMedia+IrisSession+SM8550 HFI Gen2 simulation (1080x1920 HEVC P010 XPC Mach-port lookup, >20 KiB fragmented Eemt, dynamic bitrate, ForceKeyFrame, ecfr drain/resume, and 1080p H.264 CBR concurrent with 4 decoders under makeRoom() pressure with 0 errors and 0 leaks), check-vt-parameters-host.py, and freestanding arm64-apple-macos27.0 / arm64-apple-ios27.0 -mgeneral-regs-only Mach-O compiles of IrisSession.o, IrisMedia.o, VtHost.o and VtParavirt.o. Not yet run on hardware."
