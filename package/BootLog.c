@@ -236,6 +236,7 @@ extern volatile uint32_t native_bluetooth_processes[4] __attribute__((weak_impor
 extern volatile uint64_t native_bluetooth_ibs[8] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_discovery[18] __attribute__((weak_import));
 extern size_t sheng_bluetooth_hci_dump(char *, size_t, uint64_t *) __attribute__((weak_import));
+extern size_t sheng_bt_coex_diag(char *, size_t) __attribute__((weak_import));
 extern char *volatile native_bluetooth_boot_text __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_boot_text_length __attribute__((weak_import));
 extern volatile uint32_t qbt_transport_activity[4] __attribute__((weak_import));
@@ -1818,6 +1819,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row,sizeof row,"[bluetooth proc] bluetoothd=%u/%u BlueTool=%u/%u",
           native_bluetooth_processes[0],native_bluetooth_processes[1],native_bluetooth_processes[2],native_bluetooth_processes[3]);
       at=put(out,at,cap,row,sizeof row);
+    }
+    if(&sheng_bt_coex_diag) {
+      char coex[220];
+      if(sheng_bt_coex_diag(coex,sizeof coex)) {
+        snprintf(row,sizeof row,"[bluetooth coex] %s",coex);
+        at=put(out,at,cap,row,sizeof row);
+      }
     }
     if(&native_bluetooth_boot_state && native_bluetooth_boot_state[0]) {
       volatile uint32_t *s=native_bluetooth_boot_state;
