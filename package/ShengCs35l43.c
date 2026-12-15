@@ -7,8 +7,9 @@ static void u(P *p, uint32_t reg, uint32_t mask, uint32_t value) {if (p->n < CS3
 static void r(P *p, uint32_t reg) {if (p->n < CS35_MAX_STEPS) p->p[p->n++] = (Cs35Step){Cs35Read, reg, 0, 0};}
 static void d(P *p, uint32_t ms) {if (p->n < CS35_MAX_STEPS) p->p[p->n++] = (Cs35Step){Cs35DelayMs, 0, 0, ms};}
 
-unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+unsigned cs35_init_program_gain(Cs35Step *out, unsigned slot, unsigned gain_db)
 {
+    const unsigned g = cs35_clamp_gain_db(gain_db);
     P p = {out, 0};
     r(&p, CS35_DEVID);
     r(&p, CS35_REVID);
@@ -43,9 +44,31 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     /* The amplifier plays ASP RX1 directly; this amplifier's slot; gain; 4 ms soft ramp. */
     u(&p, CS35_DACPCM1_INPUT, 0x3fu, 0x08u);
     u(&p, CS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
-    u(&p, CS35_AMP_GAIN, 0x3e0u, CS35_GAIN_DB << 5);
+    u(&p, CS35_AMP_GAIN, 0x3e0u, g << 5);
     u(&p, CS35_AMP_CTRL, 0x7u, 4u);
     return p.n;
+}
+
+unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+{
+    return cs35_init_program_gain(out, slot, CS35_GAIN_DB);
+}
+
+unsigned cs35_gain_program(Cs35Step *out, unsigned gain_db)
+{
+    const unsigned g = cs35_clamp_gain_db(gain_db);
+    P p = {out, 0};
+    u(&p, CS35_AMP_GAIN, 0x3e0u, g << 5);
+    return p.n;
+}
+
+unsigned cs35_protect_stepdown_db(unsigned current_gain_db, uint32_t eint1)
+{
+    const unsigned g = cs35_clamp_gain_db(current_gain_db);
+    if (!(eint1 & CS35_EINT1_ERRORS)) return g;
+    if (g <= CS35_GAIN_MIN_PROTECT_DB) return g;
+    const unsigned next = g > CS35_PROTECT_STEP_DB ? g - CS35_PROTECT_STEP_DB : 0u;
+    return next < CS35_GAIN_MIN_PROTECT_DB ? CS35_GAIN_MIN_PROTECT_DB : next;
 }
 
 unsigned cs35_power_up_program(Cs35Step *out)

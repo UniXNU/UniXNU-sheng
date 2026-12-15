@@ -28,6 +28,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengGpr.h"
 #include "ShengAudioReach.h"
+#include "ShengAudioDsp.h"
 #include "ShengCs35l43.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
@@ -167,6 +168,13 @@ struct Audio {
     bool micReady, capturing;
     uint64_t capNext, capDone, capPos;   // capture periods asked and returned; the timeline frame the next captured sample goes to
     uint32_t capInFlight;
+    uint32_t wooferGainDb, tweeterGainDb;
+    volatile uint32_t eqMode, eqReady;
+    ShengAudioDsp dsp;
+    uint8_t ampGainDb[CS35_AMPS];
+    volatile uint32_t ampStepdowns;
+    uint8_t nextPollAmp;
+    uint64_t lastPollDone;
 };
 Audio gAudio;
 
@@ -392,7 +400,9 @@ bool setupAmps() {
     Cs35Run run;
     int32_t found = 0;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
-        const unsigned n = cs35_init_program(steps, cs35_slot(amp));
+        const unsigned gain = cs35_clamp_gain_db(cs35_is_tweeter(amp) ? gAudio.tweeterGainDb : gAudio.wooferGainDb);
+        __atomic_store_n(&gAudio.ampGainDb[amp], (uint8_t)gain, __ATOMIC_RELAXED);
+        const unsigned n = cs35_init_program_gain(steps, cs35_slot(amp), gain);
         if (!runProgram(amp, steps, n, run)) continue;
         native_audio_amps[amp][0] = run.reads[0];
         native_audio_amps[amp][1] = run.reads[1];
@@ -400,6 +410,19 @@ bool setupAmps() {
     }
     native_audio_stats[6] = found;
     return found != 0;
+}
+
+void applyAmpFaultProtection(unsigned amp, uint32_t eint1) {
+    const unsigned cur = __atomic_load_n(&gAudio.ampGainDb[amp], __ATOMIC_RELAXED);
+    const unsigned next = cs35_protect_stepdown_db(cur, eint1);
+    if (next < cur) {
+        Cs35Step steps[CS35_MAX_STEPS];
+        Cs35Run run;
+        if (runProgram(amp, steps, cs35_gain_program(steps, next), run)) {
+            __atomic_store_n(&gAudio.ampGainDb[amp], (uint8_t)next, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gAudio.ampStepdowns, 1u, __ATOMIC_RELAXED);
+        }
+    }
 }
 
 void readAmpStatus() {
@@ -413,10 +436,32 @@ void readAmpStatus() {
         native_audio_amps[amp][2] = run.reads[0];
         native_audio_amps[amp][3] = run.reads[1];
         if (run.reads[1] & CS35_EINT2_PLL_LOCK) locked |= 1 << amp;
-        if (run.reads[0] & CS35_EINT1_ERRORS) errors |= 1 << amp;
+        if (run.reads[0] & CS35_EINT1_ERRORS) {
+            errors |= 1 << amp;
+            applyAmpFaultProtection(amp, run.reads[0]);
+        }
     }
     native_audio_stats[7] = locked;
-    native_audio_stats[8] = errors;
+    native_audio_stats[8] |= errors;
+}
+
+void pollOneAmpStatus() {
+    for (unsigned tried = 0; tried < CS35_AMPS; ++tried) {
+        const unsigned amp = gAudio.nextPollAmp % CS35_AMPS;
+        gAudio.nextPollAmp = (uint8_t)((amp + 1u) % CS35_AMPS);
+        if (!(native_audio_stats[6] & (1 << amp))) continue;
+        Cs35Step steps[CS35_MAX_STEPS];
+        Cs35Run run;
+        if (!runProgram(amp, steps, cs35_status_program(steps), run)) return;
+        native_audio_amps[amp][2] = run.reads[0];
+        native_audio_amps[amp][3] = run.reads[1];
+        if (run.reads[1] & CS35_EINT2_PLL_LOCK) native_audio_stats[7] |= 1 << amp;
+        if (run.reads[0] & CS35_EINT1_ERRORS) {
+            native_audio_stats[8] |= 1 << amp;
+            applyAmpFaultProtection(amp, run.reads[0]);
+        }
+        return;
+    }
 }
 
 void powerDownAmps() {
@@ -489,12 +534,18 @@ bool setupShared() {
 // [audio-service] peak=: the largest sample magnitude the plug-in's playback (low half) and capture (high half) carried; the boot's test
 // tone is not counted.
 extern "C" volatile int32_t native_audio_service[8];
-void notePeak(const int16_t *p, uint32_t count, unsigned shift) {
+void recordPeak(const int16_t *p, uint32_t count, unsigned shift) {
     int32_t peak = 0;
     for (uint32_t i = 0; i < count; ++i) {const int32_t v = p[i] < 0 ? -p[i] : p[i]; if (v > peak) peak = v;}
     if (peak > 0x7fff) peak = 0x7fff;
     const uint32_t now = (uint32_t)native_audio_service[7], mine = (now >> shift) & 0xffffu;
     if ((uint32_t)peak > mine) native_audio_service[7] = (int32_t)((now & ~(0xffffu << shift)) | (uint32_t)peak << shift);
+}
+void notePeak(const int16_t *p, uint32_t count, unsigned shift) {recordPeak(p, count, shift);}
+void notePeak(int16_t *p, uint32_t count, unsigned shift) {
+    if (shift == 0 && count >= kChannels)
+        sheng_audio_dsp_process(&gAudio.dsp, __atomic_load_n(&gAudio.eqMode, __ATOMIC_ACQUIRE), p, count / kChannels);
+    recordPeak(p, count, shift);
 }
 
 // The frame of the shared timeline that plays now.
@@ -601,6 +652,7 @@ void powerUpAmps() {
 
 void startOutput() {
     if (gAudio.running) return;
+    if (!gAudio.tone) sheng_audio_dsp_reset(&gAudio.dsp);
     powerUpAmps();
     if (!graphs(AR_OP_GRAPH_PREPARE) || !graphs(AR_OP_GRAPH_START)) {powerDownAmps(); return;}
     // The DSP plays the first period at once, so it is the period of the timeline that plays now; the ones queued behind it follow in
@@ -621,6 +673,7 @@ void startOutput() {
 void stopOutput() {
     if (!gAudio.running) return;
     gAudio.running = false;
+    readAmpStatus();
     graphs(AR_OP_GRAPH_STOP);
     powerDownAmps();
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
@@ -720,7 +773,14 @@ void serve(uint32_t ms) {
             if (!(want & ShengAudioInputRunning) && gAudio.capturing) stopInput();
         }
         ArAnswer a;
-        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) handle(a);
+        if (nextAnswer(a, gAudio.running || gAudio.capturing ? 100 : 1000)) {
+            handle(a);
+            if (gAudio.running && gAudio.statusRead && gAudio.inFlight >= 2 && gAudio.done != gAudio.lastPollDone &&
+                ((gAudio.done - gAudio.first) & 255ULL) == 0ULL) {
+                gAudio.lastPollDone = gAudio.done;
+                pollOneAmpStatus();
+            }
+        }
         if (end && nowMs() >= end) return;
     }
 }
@@ -1079,8 +1139,26 @@ bool publishService() {
     return true;
 }
 
+void initAudioProtection() {
+    gAudio.wooferGainDb = CS35_GAIN_DB;
+    gAudio.tweeterGainDb = CS35_TWEETER_GAIN_DB;
+    uint32_t eqMode = SHENG_AUDIO_EQ_BALANCED;
+    PE_parse_boot_argn("audio-eq", &eqMode, sizeof eqMode);
+    PE_parse_boot_argn("audio-gain", &gAudio.wooferGainDb, sizeof gAudio.wooferGainDb);
+    PE_parse_boot_argn("audio-tweeter-gain", &gAudio.tweeterGainDb, sizeof gAudio.tweeterGainDb);
+    if (!sheng_audio_dsp_valid_mode((int)eqMode)) eqMode = SHENG_AUDIO_EQ_BALANCED;
+    gAudio.wooferGainDb = cs35_clamp_gain_db(gAudio.wooferGainDb);
+    gAudio.tweeterGainDb = cs35_clamp_gain_db(gAudio.tweeterGainDb);
+    for (unsigned i = 0; i < CS35_AMPS; ++i)
+        __atomic_store_n(&gAudio.ampGainDb[i], (uint8_t)(cs35_is_tweeter(i) ? gAudio.tweeterGainDb : gAudio.wooferGainDb), __ATOMIC_RELAXED);
+    sheng_audio_dsp_init(&gAudio.dsp, eqMode);
+    __atomic_store_n(&gAudio.eqMode, eqMode, __ATOMIC_RELEASE);
+    __atomic_store_n(&gAudio.eqReady, 1u, __ATOMIC_RELEASE);
+}
+
 void audioThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "audio");
+    initAudioProtection();
     const uint64_t start = nowMs();
     stage(10);
     if (!setupBuffer() || !setupShared()) {fail(10); return;}
@@ -1145,6 +1223,25 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     }
     IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
     return 0;
+}
+
+extern "C" int sheng_audio_eq_ctl(int set, int value) {
+    if (!__atomic_load_n(&gAudio.eqReady, __ATOMIC_ACQUIRE)) return -1;
+    if (!set) return (int)__atomic_load_n(&gAudio.eqMode, __ATOMIC_ACQUIRE);
+    if (!sheng_audio_dsp_valid_mode(value)) return -1;
+    __atomic_store_n(&gAudio.eqMode, (uint32_t)value, __ATOMIC_RELEASE);
+    return value;
+}
+
+extern "C" size_t sheng_audio_eq_diag(char *out, size_t capacity) {
+    if (!__atomic_load_n(&gAudio.eqReady, __ATOMIC_ACQUIRE)) return 0;
+    ShengAudioDspStats stats;
+    sheng_audio_dsp_snapshot(&gAudio.dsp, &stats);
+    stats.mode = __atomic_load_n(&gAudio.eqMode, __ATOMIC_ACQUIRE);
+    uint8_t gains[CS35_AMPS];
+    for (unsigned i = 0; i < CS35_AMPS; ++i) gains[i] = __atomic_load_n(&gAudio.ampGainDb[i], __ATOMIC_RELAXED);
+    const uint32_t stepdowns = __atomic_load_n(&gAudio.ampStepdowns, __ATOMIC_RELAXED);
+    return sheng_audio_dsp_diag_text(&stats, gains, stepdowns, out, capacity);
 }
 
 extern "C" void sheng_audio_probe(void) {

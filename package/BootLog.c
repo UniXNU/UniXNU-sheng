@@ -298,6 +298,7 @@ extern volatile uint32_t native_mic_regs[16] __attribute__((weak_import));
 extern volatile int32_t native_mic_capture[8] __attribute__((weak_import));
 #include "ShengAudioAbi.h"
 extern const ShengAudioDiag *sheng_audio_diag(void) __attribute__((weak_import));
+extern size_t sheng_audio_eq_diag(char *out, size_t capacity) __attribute__((weak_import));
 extern volatile uint64_t native_audio_pa __attribute__((weak_import));
 extern char native_adsp_text[96] __attribute__((weak_import));
 extern char native_iokit_busy_text[4][192] __attribute__((weak_import));
@@ -2343,6 +2344,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     if (&native_audio_pa) {
       snprintf(row, sizeof row, "[audio-buffer] pa=%llx", (unsigned long long)native_audio_pa);
       at = put(out, at, cap, row, sizeof row);
+    }
+    if (&sheng_audio_eq_diag) {
+      char eq[192];
+      if (sheng_audio_eq_diag(eq, sizeof eq)) {
+        snprintf(row, sizeof row, "[audio-eq] %s", eq);
+        at = put(out, at, cap, row, sizeof row);
+      }
     }
   }
   // The microphone path (AudioProbe.cpp micBringUp): stage, PRM status, rail, TX SoundWire version, link, device status, device id,

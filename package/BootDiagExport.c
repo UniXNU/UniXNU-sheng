@@ -127,6 +127,45 @@ static const char d_awdl_rxcfg[] __attribute__((section("__DATA_CONST,__const"))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+// Runtime speaker equalization & excursion/clipping protection mode (0=bypass, 1=balanced EQ+HPF+limiter, 2=HPF+limiter) and telemetry.
+extern int sheng_audio_eq_ctl(int set, int value) __attribute__((weak_import));
+extern size_t sheng_audio_eq_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_audio_eq SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_audio_eq_ctl) return ENOTSUP;
+  int value = sheng_audio_eq_ctl(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_audio_eq_ctl(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_audio_eq[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Speaker EQ and protection mode (0=bypass, 1=balanced EQ+HPF+limiter, 2=HPF+limiter)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_audio_eq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_audio_eq, "I", d_audio_eq);
+
+static int unixnu_audio_eq_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_audio_eq_diag) return ENOTSUP;
+  char text[256];
+  const size_t length = sheng_audio_eq_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_audio_eq_diag[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Speaker EQ, peak limiter and CS35L43 gain protection telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_audio_eq_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_audio_eq_diag, "A", d_audio_eq_diag);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
