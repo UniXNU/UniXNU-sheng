@@ -19,6 +19,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -35,6 +36,7 @@ extern "C" {
 #include "QcomRpmh.h"
 #include "TouchBoard.h"
 #include "KeyboardTrace.h"
+#include "KeyboardControl.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include "LidClamshell.h"
@@ -53,6 +55,10 @@ extern "C" int sheng_devauth_offline_token(const uint8_t uid[16], const uint8_t 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern "C" void sheng_keyboard_sleep(int sleeping);
+extern "C" int sheng_keyboard_backlight_ctl(int set, int value);
+extern "C" int sheng_keyboard_mic_mute_ctl(int set, int value);
 // The controller's RAM image, generated at build time from .cache/firmware/nanosic/MCU_Upgrade.bin.
 extern "C" const uint8_t native_keyboard_firmware[];
 extern "C" const uint32_t native_keyboard_firmware_size;
@@ -88,6 +94,8 @@ static const char kKeepAwakeFailureLog[] KEYBOARD_CONST = "sheng keyboard: keep-
 static const char kControllerReloadLog[] KEYBOARD_CONST = "sheng keyboard: controller reload %u (read failures %u, command failures %u, i2c failures %d, last i2c error 0x%x, "
               "frames %d)\n";
 static const char kControllerReloadResultLog[] KEYBOARD_CONST = "sheng keyboard: controller reload %u %s (stage %d, detail %d)\n";
+static const char kSuspendLog[] KEYBOARD_CONST = "sheng keyboard: controller suspended (attached %d)\n";
+static const char kResumeLog[] KEYBOARD_CONST = "sheng keyboard: controller resumed (%s, attached %d)\n";
 #undef KEYBOARD_CONST
 
 constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;
@@ -137,9 +145,15 @@ struct Keyboard {
     volatile int busResult;
     volatile uint32_t mcuIrqs, hallIrqs;
     volatile uint32_t capsWanted, capsRequests;
+    volatile uint32_t backlightWanted, micMutedWanted, ctlRequests;
+    volatile uint32_t sleepWanted, sleepRequests, sleepApplied;
     // Thread state.
-    uint32_t hallSeen, capsSeen;
-    bool attached, inputEnabled, lid, tablet, caps, hallPending;
+    uint32_t hallSeen, capsSeen, ctlSeen, sleepSeen;
+    bool attached, inputEnabled, lid, tablet, caps, micMuted, hallPending;
+    sheng_kb_control control;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    IONotifier *sleepNotifier;
+#endif
     uint64_t hallDue, hallPoll;   // milliseconds
     KeyboardService service;
     IOService *hid;
@@ -528,9 +542,9 @@ bool applyInputState() {
     if (!kb->attached) return true;
     const bool on = kb->inputEnabled;
     bool ok = control(WN8030_CMD_TOUCHPAD, on ? 1 : 0);
-    ok = control(WN8030_CMD_INDICATOR, on && kb->caps ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF) && ok;
-    ok = control(WN8030_CMD_INDICATOR, WN8030_LED_MIC_OFF) && ok;
-    ok = control(WN8030_CMD_BACKLIGHT, on ? kb->backlight : 0) && ok;
+    ok = control(WN8030_CMD_INDICATOR, sheng_kb_caps_led_byte(on, kb->caps)) && ok;
+    ok = control(WN8030_CMD_INDICATOR, sheng_kb_mic_led_byte(on, kb->micMuted)) && ok;
+    ok = control(WN8030_CMD_BACKLIGHT, sheng_kb_backlight_byte(on, kb->backlight)) && ok;
     return ok;
 }
 
@@ -538,6 +552,7 @@ void attachCover() {
     Keyboard *kb = gKb;
     kb->attached = true;
     kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
+    kb->control.last_consumer_usage = 0;
     kb->service.statePending = true;
     kb->hid = createHid();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
@@ -550,6 +565,7 @@ void attachCover() {
 void detachCover() {
     Keyboard *kb = gKb;
     kb->attached = false;
+    kb->control.last_consumer_usage = 0;
     kb->service.statePending = false;
     kb->authUidValid = false;
     ++kb->authEpoch;
@@ -576,7 +592,8 @@ void publishLid(bool closed, bool changed) {
     if (changed) IOLog(kLidLog, closed ? "closed" : "open");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS's power manager follows the lid (LidClamshell.h): closed, WindowServer turns the built-in display off. The root domain
-    // queues the message, so this thread does not wait on it.
+    // queues the message, so this thread does not wait on it. Skip the 1 Hz root-domain lookup once the current state was delivered.
+    if (!sheng_kb_clamshell_needs_pm(&gClamshell, closed ? 1 : 0)) return;
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root) return;
     const lid_clamshell_message message = lid_clamshell_step(&gClamshell, closed);
@@ -651,6 +668,11 @@ bool handleFrame() {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
         if (kb->hid && kb->inputEnabled) {
             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
+            if (f.kind == Wn8030Consumer &&
+                sheng_kb_consumer_backlight(&kb->control, f.report, f.length, &kb->backlight)) {
+                __atomic_store_n(&kb->backlightWanted, kb->backlight, __ATOMIC_RELEASE);
+                kb->service.statePending = kb->attached;
+            }
             if (f.kind == Wn8030Touchpad) {
                 for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
                     const uint8_t *finger = f.report + 2 + 6 * i;
@@ -763,6 +785,27 @@ struct KeyboardIO {
         setOutput(PinSleep, false); IOSleep(10);
         setOutput(PinSleep, true); IOSleep(25);
     }
+    void suspend() const {
+        Keyboard *kb = gKb;
+        kb->control.last_consumer_usage = 0;
+        if (kb->attached) {
+            (void)control(WN8030_CMD_TOUCHPAD, 0);
+            (void)control(WN8030_CMD_INDICATOR, WN8030_LED_CAPS_OFF);
+            (void)control(WN8030_CMD_INDICATOR, WN8030_LED_MIC_OFF);
+            (void)control(WN8030_CMD_BACKLIGHT, 0);
+            (void)control(WN8030_CMD_KEYBOARD_POWER, 0);
+        }
+        setOutput(PinSleep, false);
+        IOLog(kSuspendLog, kb->attached ? 1 : 0);
+    }
+    bool resume() const {
+        Keyboard *kb = gKb;
+        setOutput(PinSleep, true);
+        IOSleep(25);
+        const bool ok = kb->attached ? control(WN8030_CMD_KEYBOARD_POWER, 1) : handleFrame();
+        IOLog(kResumeLog, ok ? "awake" : "reload", kb->attached ? 1 : 0);
+        return ok;
+    }
     // A reload is the service's answer to three failed reads or commands in a row: the controller side stopped answering.
     bool recover() const {
         Keyboard *kb = gKb;
@@ -776,12 +819,42 @@ struct KeyboardIO {
     }
 };
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+IOReturn keyboardSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+    Keyboard *kb = gKb;
+    if (!kb) return kIOReturnSuccess;
+    if (message == kIOMessageSystemWillSleep) {
+        sheng_keyboard_sleep(1);
+        for (unsigned i = 0; i < 30 && !__atomic_load_n(&kb->sleepApplied, __ATOMIC_ACQUIRE); ++i)
+            IOSleep(5);
+    } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+        sheng_keyboard_sleep(0);
+    }
+    return kIOReturnSuccess;
+}
+#endif
+
 void serve() {
     Keyboard *kb = gKb;
     KeyboardIO io;
     kb->hallPoll = nowMs() + kHallPollMs;
     kb->service.keepalive = nowMs() + KeyboardService::keepaliveMs;
     for (;;) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (!kb->sleepNotifier && IOService::getPMRootDomain())
+            kb->sleepNotifier = registerSleepWakeInterest(keyboardSleepWake, nullptr, nullptr);
+#endif
+        kb->sleepSeen = __atomic_load_n(&kb->sleepRequests, __ATOMIC_ACQUIRE);
+        const bool sysSleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0);
+        const bool wantSleep = (__atomic_load_n(&kb->sleepWanted, __ATOMIC_ACQUIRE) != 0) || sysSleeping;
+        const bool wasSuspended = kb->service.suspended;
+        kb->service.setSuspended(wantSleep, io);
+        __atomic_store_n(&kb->sleepApplied, kb->service.suspended ? 1u : 0u, __ATOMIC_RELEASE);
+        if (wasSuspended && !kb->service.suspended) {
+            kb->hallPending = false;
+            readHall();
+            kb->hallPoll = nowMs() + kHallPollMs;
+        }
         const uint32_t hall = __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE);
         if (hall != kb->hallSeen) {
             kb->hallSeen = hall;
@@ -790,7 +863,8 @@ void serve() {
             native_keyboard_stats[9] = (native_keyboard_stats[9] & 3) | (int32_t)(hall << 8);
         }
         const uint64_t now = nowMs();
-        if ((kb->hallPending && now >= kb->hallDue) || (!kb->hallPending && now >= kb->hallPoll)) {
+        if (!kb->service.suspended &&
+            ((kb->hallPending && now >= kb->hallDue) || (!kb->hallPending && now >= kb->hallPoll))) {
             kb->hallPending = false;
             readHall();
             kb->hallPoll = nowMs() + kHallPollMs;
@@ -801,22 +875,41 @@ void serve() {
             kb->caps = __atomic_load_n(&kb->capsWanted, __ATOMIC_ACQUIRE) != 0;
             kb->service.statePending = kb->attached;
         }
+        const uint32_t ctlRequests = __atomic_load_n(&kb->ctlRequests, __ATOMIC_ACQUIRE);
+        if (ctlRequests != kb->ctlSeen) {
+            kb->ctlSeen = ctlRequests;
+            const uint8_t nextBacklight = static_cast<uint8_t>(__atomic_load_n(&kb->backlightWanted, __ATOMIC_ACQUIRE));
+            const bool nextMicMuted = __atomic_load_n(&kb->micMutedWanted, __ATOMIC_ACQUIRE) != 0;
+            if (nextBacklight != kb->backlight || nextMicMuted != kb->micMuted) {
+                kb->backlight = nextBacklight;
+                kb->micMuted = nextMicMuted;
+                kb->service.statePending = kb->attached;
+            }
+        }
         const uint32_t readyEpoch = __atomic_exchange_n(&kb->authTokenReady, 0, __ATOMIC_ACQ_REL);
-        if (readyEpoch && readyEpoch == kb->authEpoch) {
+        if (!kb->service.suspended && readyEpoch && readyEpoch == kb->authEpoch) {
             uint8_t out[1 + WN8030_COMMAND_BYTES];
             const uint32_t n = wn8030_auth_s5t1(out, kb->authToken);
             sendAuthCmd(out, n);
         }
         kb->service.step(io);
         const uint64_t next = kb->service.deadline(nowMs(), io.irqs());
-        const uint64_t hallDeadline = kb->hallPending ? kb->hallDue : kb->hallPoll;
+        const uint64_t hallDeadline = kb->service.suspended ? ~uint64_t(0) : (kb->hallPending ? kb->hallDue : kb->hallPoll);
         const uint64_t due = next < hallDeadline ? next : hallDeadline;
         const uint64_t current = nowMs();
-        assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(due > current ? (uint32_t)(due - current) : 1));
+        const uint32_t waitMs = due == ~uint64_t(0)
+            ? 60000u
+            : (due > current ? (due - current > 60000ULL ? 60000u : static_cast<uint32_t>(due - current)) : 1u);
+        assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(waitMs));
+        const bool sleepNow = (__atomic_load_n(&kb->sleepWanted, __ATOMIC_ACQUIRE) != 0) ||
+            (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0);
         if (kb->service.deadline(nowMs(), io.irqs()) <= nowMs() ||
-            kb->hallSeen != __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE) ||
+            sleepNow != kb->service.suspended ||
+            kb->sleepSeen != __atomic_load_n(&kb->sleepRequests, __ATOMIC_ACQUIRE) ||
+            (!kb->service.suspended && kb->hallSeen != __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE)) ||
             kb->capsSeen != __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&kb->authTokenReady, __ATOMIC_ACQUIRE) != 0)
+            kb->ctlSeen != __atomic_load_n(&kb->ctlRequests, __ATOMIC_ACQUIRE) ||
+            (!kb->service.suspended && __atomic_load_n(&kb->authTokenReady, __ATOMIC_ACQUIRE) != 0))
             clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
     }
@@ -865,9 +958,40 @@ extern "C" void sheng_keyboard_probe(void) {
     PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
     kb->khz = khz == 100 || khz == 400 ? khz : 1000;
     kb->backlight = static_cast<uint8_t>(backlight > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : backlight);
+    kb->backlightWanted = kb->backlight;
     kb->authEpoch = 1;
     gKb = kb;
     thread_t thread = nullptr;
     if (kernel_thread_start(keyboardThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(8, -12);
+}
+
+extern "C" void sheng_keyboard_sleep(int sleeping) {
+    Keyboard *kb = gKb;
+    if (!kb) return;
+    __atomic_store_n(&kb->sleepWanted, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&kb->sleepRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+}
+
+extern "C" int sheng_keyboard_backlight_ctl(int set, int value) {
+    Keyboard *kb = gKb;
+    if (!kb || native_keyboard_stats[0] < 7) return -2;
+    if (!set) return static_cast<int>(__atomic_load_n(&kb->backlightWanted, __ATOMIC_ACQUIRE));
+    if (!sheng_kb_backlight_valid(value)) return -1;
+    __atomic_store_n(&kb->backlightWanted, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    __atomic_fetch_add(&kb->ctlRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+    return value;
+}
+
+extern "C" int sheng_keyboard_mic_mute_ctl(int set, int value) {
+    Keyboard *kb = gKb;
+    if (!kb || native_keyboard_stats[0] < 7) return -2;
+    if (!set) return __atomic_load_n(&kb->micMutedWanted, __ATOMIC_ACQUIRE) ? 1 : 0;
+    if (!sheng_kb_mic_mute_valid(value)) return -1;
+    __atomic_store_n(&kb->micMutedWanted, value ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&kb->ctlRequests, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gWake);
+    return value;
 }
