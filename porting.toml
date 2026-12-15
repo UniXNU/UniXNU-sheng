@@ -765,6 +765,13 @@ revision = "6866eae8f573e2be6db12b94d326ddb14646d8ec"
 command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/bluetooth_hci_trace.c; python3 tools/test-runtime.py; python3 tools/test-geni.py"
 result = "The HCI recorder, QcaBluetooth runtime and GENI model checks pass ASan/UBSan, including full packets, retry cursors, overwrite accounting, fragmented writes and bounded callbacks. The selected kernel sources compile for macOS arm64e."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/BluetoothCoexSleep.h"
+command = "CC=gcc CXX=g++ python3 -I scripts/check-bluetooth-coex-sleep-host.py && CC=clang CXX=clang++ python3 -I scripts/check-bluetooth-coex-sleep-host.py && python3 -I drivers/QcaBluetooth/tools/test-geni.py && python3 -I drivers/QcaBluetooth/tools/test-runtime.py && python3 -I scripts/check-wcn-power.py && python3 -I scripts/check-bluetooth-platform.py"
+revision = "ddef5093697ffcbd329e433de98a26dab6adca75"
+result = "PASS bluetooth_coex_sleep: 97 checks + PASS bluetooth_integration: 12 checks + PASS qbt coex_test: 39 checks under both GCC and Clang ASan/UBSan + strict no-FPU C11/C++17 and arm64-apple-macos27.0 freestanding -mgeneral-regs-only compile (2.4 GHz 2412..2484 MHz band detection, 5/6 GHz immunity, AWDL ch-6 instant trigger, 3.0 s release hysteresis, sleep quiesce, post-wake GPIO 79 RX-wake recovery and 2.0 s closeAt teardown grace); test-geni, test-runtime, check-wcn-power, check-bluetooth-platform, bluetooth_hci_trace and check-wifi-awdl-host (1657 checks) all pass. Not yet run on hardware."
+
 
 [[area]]
 id = "usb"
@@ -1461,6 +1468,13 @@ reference = "package/BootDiagExport.c"
 command = "python3 -I scripts/check-wifi-log-export-host.py && python3 -I scripts/check-wifi-awdl-host.py"
 revision = "d789c90e0dd31a41afa6ddfac4d96cd92a7ce0ee"
 result = "Exported kern.unixnu_wifi_log bounded 512-line Wi-Fi ring buffer in BootDiagExport.c / WifiLogExport.h and added host ASan/UBSan tests for Wi-Fi log export, AWDL, association, RX, scan and TX paths. Not run on hardware from this standalone PR branch."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+command = "CC=gcc CXX=g++ python3 -I scripts/check-bluetooth-coex-sleep-host.py && CC=clang CXX=clang++ python3 -I scripts/check-bluetooth-coex-sleep-host.py"
+revision = "ddef5093697ffcbd329e433de98a26dab6adca75"
+result = "Extracted production BootDiagExport.c unixnu_bt_coex and unixnu_bt_coex_diag sysctl TU (weak-symbol ENOTSUP when absent, ENOENT before init, EINVAL bounds, RW -1/0/1 mode control and NUL-terminated CTLTYPE_STRING) plus BootLog.c [bluetooth coex] formatting verified under GCC and Clang ASan/UBSan. Not yet run on hardware."
 
 
 [[area]]
