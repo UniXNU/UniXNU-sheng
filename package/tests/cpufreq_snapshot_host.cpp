@@ -958,6 +958,7 @@ static int memBcmCompletionTest() {
     CHECK(gMemBcm.inFlight && gMemBcm.inFlightCmds == 2);
     CHECK(hostSharedHeld && !sm8550_apps_smmu_lock());
     CHECK(gMemBcm.tier == 0 && gMemBcm.sends == 0);
+    CHECK(gMemBcm.fails == 1);
     CHECK(rsc[cmdEnableIdx] == 3u);
 
     // 2. Controller idle bit set, but only 1 of 2 commands has CMD_STATUS_COMPL -> still incomplete.
@@ -967,13 +968,13 @@ static int memBcmCompletionTest() {
     reclaimMemBcmInFlight();
     CHECK(gMemBcm.inFlight && rsc[cmdEnableIdx] == 3u);
     CHECK(!applyMemBcmTier(2));
-    CHECK(gMemBcm.inFlight && gMemBcm.sends == 0);
+    CHECK(gMemBcm.inFlight && gMemBcm.sends == 0 && gMemBcm.fails == 2);
 
     // 3. Both commands report CMD_STATUS_COMPL with irq_status still 0 (IRQ_ENABLE bit 2 off on SM8550) -> reclaim succeeds.
     rsc[cmd1StatusIdx] = 1u << 16;
     reclaimMemBcmInFlight();
     CHECK(!gMemBcm.inFlight && gMemBcm.inFlightCmds == 0);
-    CHECK(!hostSharedHeld && gMemBcm.tier == 2 && gMemBcm.sends == 1);
+    CHECK(!hostSharedHeld && gMemBcm.tier == 2 && gMemBcm.sends == 1 && gMemBcm.fails == 2);
     CHECK(rsc[cmdEnableIdx] == 0u && rsc[ctrlIdx] == 0u);
 
     // 4. Subsequent tier 2 vote completes via status + CMD_STATUS_COMPL (irq_status=0) with 0 sleeps.
@@ -1295,12 +1296,21 @@ static int thermalDeratingTest() {
     // Nominal (0): full turbo & Tier 2.
     std::string text = runFull();
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 3187200 && gMemBcm.tier == 2);
+    snapshotMemBcm(); // the governor publishes a window's votes with the next window
+    std::string mem = lineFor(snapshot(), "mem_bcm ");
+    CHECK(field(mem, "tier") == 2 && field(mem, "want") == 2 && field(mem, "cap") == 2);
+    CHECK(field(mem, "clamps") == 0 && field(mem, "fails") == 0);
 
     // Moderate (1): 85% of nonTurboMax (d2 <= 2545.9 -> 2400 MHz), turbo off, MemBCM <= Tier 1.
     sheng_thermal_pressure_level = 1;
     text = runFull();
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 2400000 && field(lineFor(text, "d2 "), "boost_active") == 0);
     CHECK(field(lineFor(text, "d1 "), "vote_khz") <= 2400000 && gMemBcm.tier == 1 && gMemBcm.acvVote == 0);
+    // The load still asks for tier 2: the line tells the request from the cap and from the tier in force.
+    snapshotMemBcm();
+    mem = lineFor(snapshot(), "mem_bcm ");
+    CHECK(field(mem, "tier") == 1 && field(mem, "want") == 2 && field(mem, "cap") == 1);
+    CHECK(field(mem, "clamps") > 0 && field(mem, "fails") == 0);
 
     // Heavy (2): 70% of nonTurboMax (d2 <= 2096.6 -> 1785.6 MHz, d1 <= 1962.2 -> 1804.8 MHz), MemBCM <= Tier 1.
     sheng_thermal_pressure_level = 2;
