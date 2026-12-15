@@ -20,6 +20,7 @@
 #include "WcnPower.h"
 #include "BluetoothFirmware.h"
 #include "BluetoothHciTrace.h"
+#include "BluetoothContinuityRpa.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
 extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
@@ -67,6 +68,11 @@ struct Bluetooth {
     uint8_t address[6];
     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
     uint8_t loop_rx[16];unsigned loop_length;
+    uint8_t seed_irk[16];
+    bool has_seed_irk;
+    volatile uint32_t rpa_ready;
+    volatile int32_t rpa_mode_req,rpa_mode_applied;
+    struct sheng_bt_adv_seqlock adv_lock;
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
 constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
@@ -248,6 +254,9 @@ bool address() {
     for(unsigned i=0;i<id->getLength();i++){nonzero|=seed[i]!=0;hash=(hash^seed[i])*0x100000001b3ULL;}
     bool published=false;
     if(nonzero) {
+        if(!bt.has_seed_irk) {
+            bt.has_seed_irk=qbt_rpa_derive_seed_irk_le(seed,id->getLength(),bt.seed_irk);
+        }
         for(unsigned i=0;i<6;i++)bt.address[i]=(uint8_t)(hash>>(i*8));
         bt.address[0]=(bt.address[0]&0xfe)|2;
         IORegistryEntry *node=IORegistryEntry::fromPath("/arm-io/bluetooth",gIODTPlane);
@@ -446,6 +455,19 @@ void worker(void *,wait_result_t) {
         else printf("[bluetooth hci] allocation failed\n");
     }
     bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
+    unsigned bootRpaRaw=0;
+    bool hasBootRpa=PE_parse_boot_argn("bt-rpa",&bootRpaRaw,sizeof(bootRpaRaw));
+    unsigned initRpaMode=sheng_bt_clamp_boot_rpa_mode(bootRpaRaw,hasBootRpa);
+    sheng_bt_adv_seqlock_init(&bt.adv_lock);
+    if(bt.has_seed_irk)(void)qbt_set_local_irk(bt.core,bt.seed_irk,true);
+    (void)qbt_set_rpa_mode(bt.core,initRpaMode);
+    __atomic_store_n(&bt.rpa_mode_req,(int32_t)initRpaMode,__ATOMIC_RELAXED);
+    __atomic_store_n(&bt.rpa_mode_applied,(int32_t)initRpaMode,__ATOMIC_RELAXED);
+    {
+        struct qbt_stats initStats;qbt_get_stats(bt.core,&initStats);
+        sheng_bt_adv_seqlock_write(&bt.adv_lock,&initStats.adv);
+    }
+    __atomic_store_n(&bt.rpa_ready,1u,__ATOMIC_RELEASE);
     struct qbt_transport_ops transport={nullptr,wake,requestPower};
     int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;return;}
     while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
@@ -462,6 +484,14 @@ void worker(void *,wait_result_t) {
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
     for(;;) {
+        int32_t wantRpa=__atomic_load_n(&bt.rpa_mode_req,__ATOMIC_ACQUIRE);
+        if(wantRpa!=__atomic_load_n(&bt.rpa_mode_applied,__ATOMIC_RELAXED) && sheng_bt_valid_rpa_mode(wantRpa)) {
+            if(qbt_set_rpa_mode(bt.core,(unsigned)wantRpa)) {
+                __atomic_store_n(&bt.rpa_mode_applied,wantRpa,__ATOMIC_RELEASE);
+                struct qbt_stats snapStats;qbt_get_stats(bt.core,&snapStats);
+                sheng_bt_adv_seqlock_write(&bt.adv_lock,&snapStats.adv);
+            }
+        }
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
         if(bt.powered) {
@@ -469,7 +499,14 @@ void worker(void *,wait_result_t) {
             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
-            if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
+            if(room){
+                uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);
+                if(n) {
+                    if(qbt_transmit(bt.core,tx,n))e=-EIO;
+                    struct qbt_stats txStats;qbt_get_stats(bt.core,&txStats);
+                    sheng_bt_adv_seqlock_write(&bt.adv_lock,&txStats.adv);
+                }
+            }
             qbt_step(bt.core);
             struct qbt_info info;qbt_get_info(bt.core,&info);
             if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
@@ -501,6 +538,7 @@ void worker(void *,wait_result_t) {
             native_bluetooth_discovery[15]=stats.discovery.inquiry_results;
             native_bluetooth_discovery[16]=stats.discovery.le_reports;
             native_bluetooth_discovery[17]=stats.discovery.le_extended_reports;
+            sheng_bt_adv_seqlock_write(&bt.adv_lock,&stats.adv);
             health=t+1000000000ULL;
         }
         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
@@ -513,6 +551,24 @@ void worker(void *,wait_result_t) {
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);
+}
+extern "C" int sheng_bt_rpa_ctl(int set, int value) {
+    if (!__atomic_load_n(&bt.rpa_ready, __ATOMIC_ACQUIRE)) return -99;
+    if (!set) return (int)__atomic_load_n(&bt.rpa_mode_req, __ATOMIC_ACQUIRE);
+    if (!sheng_bt_valid_rpa_mode(value)) return -22;
+    if (__atomic_exchange_n(&bt.rpa_mode_req, (int32_t)value, __ATOMIC_ACQ_REL) != (int32_t)value) {
+        wake(nullptr);
+    }
+    return value;
+}
+extern "C" size_t sheng_bt_adv_diag(char *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    out[0] = '\0';
+    if (!__atomic_load_n(&bt.rpa_ready, __ATOMIC_ACQUIRE)) return 0;
+    struct qbt_adv_stats snap;
+    sheng_bt_adv_seqlock_read(&bt.adv_lock, &snap);
+    snap.rpa_mode = (uint32_t)__atomic_load_n(&bt.rpa_mode_req, __ATOMIC_ACQUIRE);
+    return sheng_bt_adv_format_diag(out, capacity, &snap);
 }
 struct proc;
 extern "C" {
