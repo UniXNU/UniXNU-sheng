@@ -823,6 +823,13 @@ revision = "c8f9e6b939c84aa6517aca8f740435fe3d98d846"
 command = "Existing driver lifecycle, cfg80211, supplicant, board scan, association and sleep checks"
 result = "Driver and board host checks passed with ASan/UBSan, including scan channels, sleep-aware ages, current scan-result timestamps and association events. The exported ABI check preserves all 24 functions. The complete macOS kernel built and prelinked successfully."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-usb-typec-host.py"
+command = "CC=gcc CXX=g++ python3 -I scripts/check-usb-typec-host.py && CC=clang CXX=clang++ python3 -I scripts/check-usb-typec-host.py && python3 -I scripts/check-geni-i2c-host.py && python3 -I scripts/check-battery-host.py && python3 -I scripts/check-sheng-sleep-host.py"
+revision = "697d859186ca006f9e3f36e015cdb6177900df2e"
+result = "PASS ucsi_host + PASS usb_typec_host (674 C11 no-FPU + 674 C++17 checks) + PASS usb_dwc3_sim_host (42 SM8550 MMIO/LSan checks of unmodified QcomDwc3.cpp + UsbProbe.cpp + GeniI2c.c + QcomRpmh.c: XO-parked QMP BCR resets, PHYSoftRst framing, PS5169 0xc0/0xd0 & QMP 0x2/0x3 180-degree cable flips, same-role GCTL soft-reset resync, I2C NACK UTMI fallback and 10 Gbps PIPE3 self-recovery, 4-lane DP Alt-Mode dock xHCI preservation, MiPPS SET_UOR wall-brick immunity, IOPMrootDomain sleep quiesce and asleep flip rebounce, zero IOMemoryMap leaks) + PASS legacy weak-import + PASS arm64-apple-macos27.0 and arm64-apple-ios27.0 freestanding -mgeneral-regs-only Mach-O compile under GCC 13 and Clang ASan/UBSan/LSan; GENI I2C (3185), battery (7220) and sleep (467) regressions pass. Not yet run on hardware."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1461,6 +1468,13 @@ reference = "package/BootDiagExport.c"
 command = "python3 -I scripts/check-wifi-log-export-host.py && python3 -I scripts/check-wifi-awdl-host.py"
 revision = "d789c90e0dd31a41afa6ddfac4d96cd92a7ce0ee"
 result = "Exported kern.unixnu_wifi_log bounded 512-line Wi-Fi ring buffer in BootDiagExport.c / WifiLogExport.h and added host ASan/UBSan tests for Wi-Fi log export, AWDL, association, RX, scan and TX paths. Not run on hardware from this standalone PR branch."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+command = "CC=gcc CXX=g++ python3 -I scripts/check-usb-typec-host.py && CC=clang CXX=clang++ python3 -I scripts/check-usb-typec-host.py"
+revision = "697d859186ca006f9e3f36e015cdb6177900df2e"
+result = "Extracted production BootDiagExport.c unixnu_usb_role and unixnu_usb_diag sysctl TU (weak-symbol ENOTSUP when absent, ENOENT before bring-up, EINVAL bounds, RW -1..2 mode transitions and NUL-terminated CTLTYPE_STRING) plus BootLog.c [usb policy] formatting verified under GCC 13 and Clang ASan/UBSan. Not yet run on hardware."
 
 
 [[area]]
