@@ -127,6 +127,37 @@ static const char d_awdl_rxcfg[] __attribute__((section("__DATA_CONST,__const"))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+// Runtime keyboard cover backlight (0..100) and microphone-mute indicator LED (0..1) synchronization.
+extern int sheng_keyboard_backlight_ctl(int set, int value) __attribute__((weak_import));
+extern int sheng_keyboard_mic_mute_ctl(int set, int value) __attribute__((weak_import));
+static int unixnu_keyboard_backlight SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  unsigned kb = 0;
+  if (!&sheng_keyboard_backlight_ctl || !PE_parse_boot_argn("keyboard", &kb, sizeof kb) || kb != 1) return ENOTSUP;
+  int value = sheng_keyboard_backlight_ctl(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_keyboard_backlight_ctl(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_kb_backlight[] __attribute__((section("__DATA_CONST,__const"))) = "WN8030 keyboard cover backlight level (0..100)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_keyboard_backlight, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_keyboard_backlight, "I", d_kb_backlight);
+
+static int unixnu_keyboard_mic_mute SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  unsigned kb = 0;
+  if (!&sheng_keyboard_mic_mute_ctl || !PE_parse_boot_argn("keyboard", &kb, sizeof kb) || kb != 1) return ENOTSUP;
+  int value = sheng_keyboard_mic_mute_ctl(0, 0);
+  if (value < 0) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_keyboard_mic_mute_ctl(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_kb_mic_mute[] __attribute__((section("__DATA_CONST,__const"))) = "WN8030 keyboard cover microphone-mute indicator LED (0..1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_keyboard_mic_mute, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_keyboard_mic_mute, "I", d_kb_mic_mute);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */

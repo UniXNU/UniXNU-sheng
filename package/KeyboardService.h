@@ -8,9 +8,37 @@ struct KeyboardService {
     static constexpr uint32_t keepaliveMs = 12000, retryMs = 100, drainBudget = 16;
     uint32_t seen = 0, readFailures = 0, controlFailures = 0, recoveryTries = 0;
     uint64_t keepalive = 0, retryDue = 0, recoveryDue = 0;
-    bool statePending = false, recovering = false;
+    bool statePending = false, recovering = false, suspended = false;
+
+    template <typename IO> void setSuspended(bool asleep, IO &io) {
+        if (asleep == suspended) return;
+        if (asleep) {
+            suspended = true;
+            retryDue = 0;
+            recovering = false;
+            recoveryTries = readFailures = controlFailures = 0;
+            io.release();
+            io.suspend();
+            return;
+        }
+        suspended = false;
+        retryDue = 0;
+        readFailures = controlFailures = 0;
+        if (io.resume()) {
+            recovering = false;
+            recoveryTries = 0;
+            statePending = io.attached();
+            keepalive = io.now();
+        } else {
+            io.release();
+            recovering = true;
+            recoveryTries = 0;
+            recoveryDue = io.now();
+        }
+    }
 
     template <typename IO> void step(IO &io) {
+        if (suspended) return;
         if (recovering) {
             if (io.now() < recoveryDue) return;
             if (!io.recover()) {
@@ -58,6 +86,7 @@ struct KeyboardService {
     }
 
     uint64_t deadline(uint64_t now, uint32_t irqs) const {
+        if (suspended) return ~uint64_t(0);
         if (recovering) return recoveryDue;
         if (retryDue) return retryDue;
         if (seen != irqs || statePending) return now;
