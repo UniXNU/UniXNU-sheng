@@ -455,6 +455,13 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "The touchscreen sends a release frame on cover closure and gates later frames until opening. Power-key wakes are consumed by the wake path and request a full user wake. Existing lid-gate and wake-source host checks passed."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-touch-stylus-host.py"
+command = "python3 -I scripts/check-touch-stylus-host.py"
+revision = "1eff16ed492a69253a8c17b110ccc83bc1190dc2"
+result = "PASS stylus protocol & HID (iPadOS 783 checks / macOS 783 checks) under GCC and Clang ASan/UBSan (-Wall -Wextra -Werror): verifies HID report 4 descriptor layout and centimetre/degree units, BLE M80p (0x0022:0x4d80) and P81c (0x0022:0x5081) identification, NT36532E 0x7b host switch commands, THP 0x1d 4-plane tip/ring decoding with per-model tilt curves and palm ring-interference rejection, 4-frame mutual-block assembly, 14-bit pressure FIFO freshness expiry, P81c GATT 0xfe11 commands, and ShengStylusDigitizer IOCommandGate serialization. Not run on hardware from this branch."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
@@ -549,6 +556,13 @@ reference = "reports/macos-sleep-wake.md"
 revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "existing sleep, input, backlight, WN8030, previous-log and target XNU compile checks"
 result = "Cover pointer reports use their arrival timestamps; a gap above 60 ms resets contact tracking and pending motion. Immutable cover metadata remains in read-only data. Existing macOS keyboard HID and pinned WN8030 firmware-command checks passed."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-keyboard-service-host.py"
+command = "python3 -I scripts/check-keyboard-service-host.py"
+revision = "1eff16ed492a69253a8c17b110ccc83bc1190dc2"
+result = "PASS keyboard service: 178 checks under GCC and Clang ASan/UBSan (-Wall -Wextra -Werror), adding WN8030 controller suspend/resume quiescence, pending-edge drain and state re-application on wake, immediate firmware reload on failed resume, consumer keyboard brightness stepping (0x0079/0x007a/0x007c), mic-mute and Caps Lock LED command bytes, and 1 Hz clamshell root-domain lookup deduplication. Not run on hardware from this branch."
 
 [[area]]
 id = "gpu"
@@ -1461,6 +1475,13 @@ reference = "package/BootDiagExport.c"
 command = "python3 -I scripts/check-wifi-log-export-host.py && python3 -I scripts/check-wifi-awdl-host.py"
 revision = "d789c90e0dd31a41afa6ddfac4d96cd92a7ce0ee"
 result = "Exported kern.unixnu_wifi_log bounded 512-line Wi-Fi ring buffer in BootDiagExport.c / WifiLogExport.h and added host ASan/UBSan tests for Wi-Fi log export, AWDL, association, RX, scan and TX paths. Not run on hardware from this standalone PR branch."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+command = "python3 -I scripts/check-keyboard-service-host.py && python3 -I scripts/check-touch-stylus-host.py"
+revision = "1eff16ed492a69253a8c17b110ccc83bc1190dc2"
+result = "Added kern.unixnu_keyboard_backlight and kern.unixnu_keyboard_mic_mute runtime sysctls in BootDiagExport.c and host ASan/UBSan suites for keyboard suspend/control (178 checks) and dual-model OEM stylus THP/BLE/HID decoding (1566 checks across iPadOS and macOS profiles). Not run on hardware from this branch."
 
 
 [[area]]
