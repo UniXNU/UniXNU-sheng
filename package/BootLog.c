@@ -365,6 +365,11 @@ extern volatile uint32_t native_touch_edge_install[3] __attribute__((weak_import
 extern volatile uint32_t native_touch_hid_multi[3] __attribute__((weak_import));
 extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
+#if defined(__APPLE__)
+extern unsigned qcom_dwc3_format_diag(char *, unsigned) __attribute__((weak_import));
+#else
+extern unsigned qcom_dwc3_format_diag(char *, unsigned) __attribute__((weak));
+#endif
 extern volatile uint64_t native_adreno_reassert_ticks __attribute__((weak_import));
 extern volatile uint64_t native_adreno_cache_stats[5] __attribute__((weak_import));
 // NativeAdrenoPublish.cpp: per process name that opened the GPU, and the processes that asked the Metal discovery for its plugin.
@@ -2173,6 +2178,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
       snprintf(row, sizeof row, "[usb host] role=%x n=%u xhci=%x cmd=%x sts=%x port=%x/%x hcs=%x dev=%u last=%x", native_usb_stats[44], native_usb_stats[45], native_usb_stats[46], native_usb_stats[47], native_usb_stats[48], native_usb_stats[49], native_usb_stats[50], native_usb_stats[51], native_usb_stats[52], native_usb_stats[53]);
       at = put(out, at, cap, row, sizeof row);
+      if (qcom_dwc3_format_diag) {
+        char usb_pol[184];
+        if (qcom_dwc3_format_diag(usb_pol, sizeof usb_pol)) {
+          snprintf(row, sizeof row, "[usb policy] %s", usb_pol);
+          at = put(out, at, cap, row, sizeof row);
+        }
+      }
     }
     snprintf(row, sizeof row, boot_log_battery_format,
              native_battery_stats[0], native_battery_stats[1], native_battery_stats[2], native_battery_stats[3], native_battery_stats[4],
