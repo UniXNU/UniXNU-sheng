@@ -71,6 +71,7 @@ extern int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__(
 extern uint64_t native_ufs_export_blocks(void) __attribute__((weak_import));
 extern int native_ufs_export_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 extern int native_ufs_log_sync(void) __attribute__((weak_import));
+extern size_t sheng_charge_diag_export(char *, size_t) __attribute__((weak_import));
 // The display driver's last refused swap (LegacyDisplayProbe.cpp): counts, reason, layer state/options, request size, surface slots and the surface.
 extern volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak_import));
 extern volatile uint32_t native_legacy_swap_rejected_count __attribute__((weak_import));
@@ -2233,6 +2234,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[charger pumps] ok=%d/%d bus_current=%d/%d bus_voltage=%d battery_voltage=%d",
                a[22], a[23], a[24], a[25], a[26], a[27]);
       at = put(out, at, cap, row, sizeof row);
+      if (sheng_charge_diag_export) {
+        char cdiag[320];
+        if (sheng_charge_diag_export(cdiag, sizeof cdiag) > 0) {
+          char crow[352];
+          snprintf(crow, sizeof crow, "[charge policy] %s", cdiag);
+          at = put(out, at, cap, crow, sizeof crow);
+        }
+      }
     }
   }
   // Speaker playback (AudioProbe.cpp): stage (70 done; negative: the failing step), last DSP status, DSP answers, buffer map handle,

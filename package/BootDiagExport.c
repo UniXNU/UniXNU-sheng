@@ -36,6 +36,38 @@ static int unixnu_prev_log SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_prev_log, "S",
             "The previous run's UFS log, copied before this run's log writer started");
 
+// PD/PPS/MiPPS fast-charging authentication mode and boot-contract UCSI settle telemetry.
+#include "ShengChargePolicy.h"
+extern int sheng_charge_auth_control(int set, int value) __attribute__((weak_import));
+extern size_t sheng_charge_diag_export(char *buf, size_t cap) __attribute__((weak_import));
+static int unixnu_charge_auth SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_charge_auth_control) return ENOTSUP;
+  int value = sheng_charge_auth_control(0, 0);
+  if (value < 0) return ENOENT;
+  if (req->newptr && kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (!sheng_charge_mode_valid(value)) return EINVAL;
+  return sheng_charge_auth_control(1, value) < 0 ? EINVAL : 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_auth, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_auth, "I",
+            "PD/MiPPS charger authentication mode (0=off, 1=auto, 2=strict-drp)");
+
+static int unixnu_charge_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_charge_diag_export) return ENOTSUP;
+  char text[SHENG_CHARGE_DIAG_CAP];
+  const size_t length = sheng_charge_diag_export(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_diag, "A",
+            "PD/MiPPS charger authentication, UCSI settle and dual charge-pump telemetry");
+
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
 #include "FairPlayDiagExport.h"
