@@ -80,6 +80,14 @@ for idx in ret_positions:
     if 'restoreDsiVideoRegs(st);' not in window:
         raise SystemExit(f'FAIL: executeEnterStandby() error return missing restoreDsiVideoRegs(st): {window!r}')
 
+# executeEnterStandby() runs unlocked across IOSleep(120), so it must take forSystemSleep captured under st->lock
+# (combining st->inSystemSleep and sheng_system_sleeping) instead of reading st->inSystemSleep unlocked.
+if 'bool forSystemSleep)' not in enter_body or 'sheng_panel_power_wanted(forSystemSleep ? 1 : 0)' not in enter_body:
+    raise SystemExit('FAIL: executeEnterStandby() must use locked-captured forSystemSleep for panel bias cut')
+if 'st->inSystemSleep' in enter_body:
+    raise SystemExit('FAIL: executeEnterStandby() must not read st->inSystemSleep unlocked')
+if '__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)' not in standby_src:
+    raise SystemExit('FAIL: standbyWorkerThread() must include sheng_system_sleeping when deciding system-sleep bias cut')
 # notify(true) must arm gStandbyWaitNeeded immediately so a flip calling wait_awake() during the 500 ms debounce
 # cancels wantOff instead of letting the worker blank an actively flipping display.
 notify_start = standby_src.index('extern "C" void sheng_display_standby_notify(')
