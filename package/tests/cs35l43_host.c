@@ -95,6 +95,46 @@ int main(void)
     CHECK(m.waits == 2 && m.reg[CS35_GLOBAL_ENABLES / 4] == 0 && !(m.reg[CS35_BLOCK_ENABLES / 4] & 1) && m.reg[0x2084 / 4] == 0x000f1aa3u);
 
     CHECK(cs35_slot(0) == 0 && cs35_slot(2) == 0 && cs35_slot(3) == 1 && cs35_slot(5) == 1);
+
+    /* Tweeter identification (sheng PCB: amp 1 = TLH 3-0041, amp 3 = BLH 2-0040), default gain tiering (18 dB woofers, 15 dB tweeters). */
+    CHECK(!cs35_is_tweeter(0) && cs35_is_tweeter(1) && !cs35_is_tweeter(2));
+    CHECK(cs35_is_tweeter(3) && !cs35_is_tweeter(4) && !cs35_is_tweeter(5));
+    CHECK(cs35_default_gain_db(0) == 18u && cs35_default_gain_db(1) == 15u && cs35_default_gain_db(3) == 15u &&
+          cs35_default_gain_db(4) == 18u && cs35_default_gain_db(5) == 18u);
+    CHECK(cs35_clamp_gain_db(24u) == CS35_GAIN_MAX_DB && cs35_clamp_gain_db(15u) == 15u);
+
+    m.reg[CS35_AMP_GAIN / 4] = 0x233u;
+    n = cs35_init_program_gain(steps, 0, CS35_TWEETER_GAIN_DB);
+    cs35_run_start(&r, steps, n);
+    play(&m, &r);
+    CHECK(m.reg[CS35_AMP_GAIN / 4] == ((0x233u & ~0x3e0u) | (15u << 5)));
+    CHECK(m.reg[CS35_ASP_FRAME_CONTROL5 / 4] == 0u);
+
+    /* Over-ceiling init gain clamps to CS35_GAIN_MAX_DB (18 dB). */
+    n = cs35_gain_program(steps, 29u);
+    CHECK(n == 1u);
+    cs35_run_start(&r, steps, n);
+    play(&m, &r);
+    CHECK(m.reg[CS35_AMP_GAIN / 4] == ((0x233u & ~0x3e0u) | (18u << 5)));
+
+    /* Protective step-down on EINT1 thermal/brownout/short/DC-watchdog errors: 18 -> 15 -> 12 -> 9 -> 9 dB floor. */
+    CHECK(cs35_protect_stepdown_db(18u, 0u) == 18u);
+    CHECK(cs35_protect_stepdown_db(18u, 0x00000001u) == 18u);
+    unsigned g = 18u;
+    g = cs35_protect_stepdown_db(g, 0x00400000u);   /* amp error */
+    CHECK(g == 15u);
+    g = cs35_protect_stepdown_db(g, 0x04000000u);   /* thermal/DC error */
+    CHECK(g == 12u);
+    g = cs35_protect_stepdown_db(g, 0x10000000u);   /* boost short error */
+    CHECK(g == 9u);
+    g = cs35_protect_stepdown_db(g, CS35_EINT1_ERRORS);
+    CHECK(g == CS35_GAIN_MIN_PROTECT_DB);
+
+    n = cs35_gain_program(steps, g);
+    cs35_run_start(&r, steps, n);
+    play(&m, &r);
+    CHECK(m.reg[CS35_AMP_GAIN / 4] == ((0x233u & ~0x3e0u) | (9u << 5)));
+
     printf("PASS cs35l43: %u checks\n", checks);
     return 0;
 }
