@@ -127,6 +127,45 @@ static const char d_awdl_rxcfg[] __attribute__((section("__DATA_CONST,__const"))
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+// Runtime Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence policy (-1=auto, 0=off, 1=on) and sleep/wake telemetry.
+extern int sheng_bt_coex_ctl(int set, int value) __attribute__((weak_import));
+extern size_t sheng_bt_coex_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_bt_coex SYSCTL_HANDLER_ARGS {
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_bt_coex_ctl) return ENOTSUP;
+  int value = sheng_bt_coex_ctl(0, 0);
+  if (value < -1) return ENOENT;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_bt_coex_ctl(1, value) < -1 ? EINVAL : 0;
+}
+static const char d_bt_coex[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Bluetooth 2.4 GHz Wi-Fi/AWDL LE scan coexistence mode (-1=auto, 0=off, 1=on)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex, "I", d_bt_coex);
+
+static int unixnu_bt_coex_diag SYSCTL_HANDLER_ARGS {
+  (void)oidp;
+  (void)arg1;
+  (void)arg2;
+  if (!sheng_bt_coex_diag) return ENOTSUP;
+  char text[256];
+  const size_t length = sheng_bt_coex_diag(text, sizeof text);
+  if (!length) return ENOENT;
+  return SYSCTL_OUT(req, text, length + 1);
+}
+static const char d_bt_coex_diag[]
+#if defined(__APPLE__)
+    __attribute__((section("__DATA_CONST,__const")))
+#endif
+    = "Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence and platform sleep/wake recovery telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_bt_coex_diag, "A", d_bt_coex_diag);
+
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
