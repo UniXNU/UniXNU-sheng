@@ -56,6 +56,7 @@ static const char boot_log_dc_fmt_13[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_14[] __attribute__((section("__DATA_CONST,__const"))) = "[gpu dcvs why] span=%u sat=%u need=%u step=%u rest=%u touch=%u wake=%u floor=%u failed=%u | 10s win=%u work=%u faint=%u ring=%u max=%uus@%u rests=%u";
 static const char boot_log_dc_fmt_15[] __attribute__((section("__DATA_CONST,__const"))) = "[edge queued] E idle, P kept fp/fg/in/df/ut/bg %u/%u/%u/%u/%u/%u none %u own %u | P idle, E kept fp/fg/in/df/ut/bg %u/%u/%u/%u/%u/%u none %u own %u";
 static const char boot_log_dc_fmt_16[] __attribute__((section("__DATA_CONST,__const"))) = "[charger auth] state=%d attach=%d result=%d last=%d gauges=%x adapter=%d pending=%x read=%d write=%d errors=%d timeout=%d retry=%d host=%d valid=%x";
+static const char boot_log_video_enc_format[] __attribute__((section("__DATA_CONST,__const"))) = "[video enc] %s";
 
 extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
 extern void boot_cache_loader_log_capture(unsigned) __attribute__((weak_import));
@@ -337,6 +338,7 @@ extern volatile int32_t vt_host_error_value __attribute__((weak_import));
 extern char vt_host_trace[64][112] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
 extern volatile uint32_t iris_media_stats[14] __attribute__((weak_import));
+extern unsigned vt_host_format_diag(char *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recovery_fault[5] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_recover_trace[4] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_vm_fail[4] __attribute__((weak_import));
@@ -1430,6 +1432,17 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[video media] %u %u %u %u %u %x %u %x %x %u %u %u %u %x", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8],
                m[9], m[10], m[11], m[12], m[13]);
       at = put(out, at, cap, row, sizeof row);
+    }
+    // [video enc]: QcomIris VideoToolbox hardware encoder mode, frame/byte/keyframe counters, and last active encoder profile.
+    {
+      unsigned (*fmt_fn)(char *, unsigned) = vt_host_format_diag;
+      if (fmt_fn) {
+        char enc[320];
+        if (fmt_fn(enc, sizeof enc)) {
+          snprintf(row, sizeof row, boot_log_video_enc_format, enc);
+          at = put(out, at, cap, row, sizeof row);
+        }
+      }
     }
   }
   // [gpu recovery]: msm hangcheck and GPU restarts (NativeAdrenoSubmit::recover): hangs found, restarts, failed restarts, the last hung

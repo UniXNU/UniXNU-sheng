@@ -1045,3 +1045,45 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   __atomic_store_n(&diag_state, next_state, __ATOMIC_RELEASE);
   return rc;
 }
+
+#if defined(__APPLE__)
+#define SHENG_VIDEO_DIAG_WEAK __attribute__((weak_import))
+#define SHENG_VIDEO_DIAG_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_VIDEO_DIAG_WEAK __attribute__((weak))
+#define SHENG_VIDEO_DIAG_CONST
+#endif
+
+// Runtime VideoToolbox H.264/HEVC hardware encoder mode (0 = off, 1 = H.264 + HEVC, 2 = H.264 only) and telemetry.
+extern int vt_host_get_encode_mode(void) SHENG_VIDEO_DIAG_WEAK;
+extern int vt_host_set_encode_mode(int mode) SHENG_VIDEO_DIAG_WEAK;
+extern unsigned vt_host_format_diag(char *buf, unsigned size) SHENG_VIDEO_DIAG_WEAK;
+
+static int unixnu_vt_encode SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int (*get_fn)(void) = vt_host_get_encode_mode;
+  int (*set_fn)(int) = vt_host_set_encode_mode;
+  if (!get_fn || !set_fn) return ENOTSUP;
+  int value = get_fn();
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return set_fn(value);
+}
+static const char d_vt_encode[] SHENG_VIDEO_DIAG_CONST =
+    "VideoToolbox hardware encoder mode (0=off, 1=H.264+HEVC, 2=H.264-only)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_vt_encode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_vt_encode, "I", d_vt_encode);
+
+static int unixnu_video_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned (*fmt_fn)(char *, unsigned) = vt_host_format_diag;
+  if (!fmt_fn) return ENOTSUP;
+  char text[384];
+  const unsigned length = fmt_fn(text, sizeof text);
+  if (length >= sizeof text) text[sizeof text - 1] = '\0';
+  return SYSCTL_OUT(req, text, (size_t)length + 1u);
+}
+static const char d_video_diag[] SHENG_VIDEO_DIAG_CONST =
+    "QcomIris VideoToolbox decoder and encoder telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_video_diag, "A", d_video_diag);
