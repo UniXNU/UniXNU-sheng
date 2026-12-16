@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ShengChargeAuth.h"
-#include <string.h>
+#include <stddef.h>
 
 enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
       PdVerified = 0x18, VdmState = 0x1a};
@@ -32,6 +32,20 @@ static const char *const adapter_keys[] = {
     "b5f704a75d0db54a0b5e731779949b321105adc9d5c0858c50efc9bf92892cf4",
     "df47cc3249833bdefeb4a04a257489fc7500d827b2b66b2689bded7ffe49465e"
 };
+
+static void mem_zero(void *dst, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0; i < n; ++i) p[i] = 0;
+}
+static void volatile_zero(void *dst, size_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    for (size_t i = 0; i < n; ++i) p[i] = 0;
+}
+static void mem_copy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+}
 static uint32_t get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static unsigned nibble(char c) {return c <= '9' ? (unsigned)(c - '0') : (unsigned)(c - 'a' + 10);}
@@ -44,7 +58,7 @@ static int equal(const uint8_t *a, const uint8_t *b, unsigned count) {
     return difference == 0;
 }
 static uint32_t request(ShengChargeAuth *a, uint8_t *out, uint32_t opcode, uint32_t property, unsigned bytes) {
-    memset(out, 0, SHENG_CHARGE_REQUEST_BYTES);
+    mem_zero(out, SHENG_CHARGE_REQUEST_BYTES);
     put32(out, Owner); put32(out + 4, 1); put32(out + 8, opcode);
     put32(out + (bytes == 24 ? 16 : 12), property);
     a->pending = 1; a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
@@ -61,8 +75,8 @@ static void vdm_words(uint8_t *out, const uint8_t *bytes) {
 }
 static void diagnostics(ShengChargeAuth *a, int result) {
     a->state = ChargeDiagnostics; a->result = result; a->diagnostic_cursor = 0; a->diagnostic_due = 0;
-    memset(a->challenge, 0, sizeof a->challenge);
-    memset(a->expected, 0, sizeof a->expected);
+    volatile_zero(a->challenge, sizeof a->challenge);
+    volatile_zero(a->expected, sizeof a->expected);
 }
 static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     a->errors++; a->last_result = result;
@@ -72,11 +86,26 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     if (a->state == ChargeReverse || (a->state == ChargeVdmState && a->vdm_command == 8)) {
         a->state = ChargeCompensation; a->due_ms = now; return;
     }
+    if ((a->state == ChargeVdmWrite ||
+         (a->state == ChargeVdmState && a->vdm_command < 8) ||
+         a->state == ChargeVdmDigest) &&
+        result != -74 && result != -107 &&
+        a->vdm_retries < SHENG_CHARGE_VDM_MAX_RETRIES) {
+        a->vdm_retries++;
+        a->vdm_retry_count++;
+        a->retries++;
+        a->seed_index = (uint8_t)((a->seed_index + 1u) % 10u);
+        a->vdm_command = 1;
+        a->state = ChargeVdmWrite;
+        a->due_ms = now + SHENG_CHARGE_VDM_RETRY_WAIT_MS;
+        return;
+    }
     diagnostics(a, result);
 }
 static void gauge_done(ShengChargeAuth *a, uint64_t now) {
     a->gauge_verified |= 1u << a->slave;
     a->tries = 0;
+    a->discovery_tries = 0;
     a->state = a->slave ? ChargeAdapterCheck : ChargeGaugeCheck;
     a->slave = 1;
     a->due_ms = now + 500;
@@ -87,21 +116,33 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
     else {a->state = ChargeVdmDigest; a->due_ms = now;}
 }
 void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto) {
-    memset(a, 0, sizeof *a);
+    if (!a) return;
+    volatile_zero(a->challenge, sizeof a->challenge);
+    volatile_zero(a->expected, sizeof a->expected);
+    mem_zero(a, sizeof *a);
     if (crypto) {a->crypto = *crypto; a->enabled = crypto->random && crypto->hmac;}
 }
+void sheng_charge_auth_set_strict_host_role(ShengChargeAuth *a, int strict_host_role) {
+    if (!a) return;
+    a->strict_host_role = strict_host_role ? 1u : 0u;
+}
 void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
+    if (!a) return;
     const ShengChargeCrypto crypto = a->crypto;
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes;
+    const uint8_t strict_host_role = a->strict_host_role;
     sheng_charge_auth_init(a, &crypto);
-    a->generation = generation; a->due_ms = now;
+    a->generation = generation;
+    a->strict_host_role = strict_host_role;
+    a->due_ms = now;
     if (pending) {
         a->pending = a->cancelled = 1;
         a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
     }
 }
 void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uint64_t now) {
+    if (!a) return;
     const int pd = usb_type == 6 || usb_type == 7 || usb_type == 8;
     if (!online || (!pd && a->online)) {
         sheng_charge_auth_reconnect(a, now);
@@ -109,20 +150,49 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
     }
     if (!a->enabled || !pd) return;
     if (!a->online) {
-        a->online = 1; a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
-    } else if (a->state == ChargeDone || a->state == ChargeFailed) {
-        a->diagnostic_due = 1;
+        a->online = 1;
+        a->last_usb_type = (uint8_t)usb_type;
+        a->generation++;
+        a->state = ChargeGaugeCheck;
+        a->due_ms = now;
+    } else if (usb_type == 8 &&
+               a->last_usb_type < 8u &&
+               !a->pps_reprobed &&
+               (a->state == ChargeDone || a->state == ChargeFailed) &&
+               !a->adapter_verified &&
+               a->gauge_verified == 3u &&
+               (!(a->diagnostic_valid & (1u << ChargeAdapterSvid)) ||
+                a->diagnostic[ChargeAdapterSvid] == 0 ||
+                (a->diagnostic[ChargeAdapterSvid] == 0x2717 &&
+                 (!(a->diagnostic_valid & (1u << ChargePdo2)) ||
+                  a->diagnostic[ChargePdo2] == 0)))) {
+        /* On physical sheng SM8550 ADSP firmware, adapter_svid (0x17) remains cached at 0x2717
+         * from an earlier Xiaomi brick while pdo2 (0x19) reads 0 during an initial Fixed-PD (6)
+         * phase before transitioning to PD_PPS (8). Re-probe both 0x17 and 0x19 once on PPS entry. */
+        a->last_usb_type = 8u;
+        a->pps_reprobed = 1u;
+        a->discovery_tries = 0;
+        a->diagnostic_due = 0;
+        a->diagnostic_valid &= ~((1u << ChargeAdapterSvid) | (1u << ChargePdo2));
+        a->result = 0;
+        a->state = ChargeAdapterCheck;
+        a->due_ms = now;
+    } else {
+        if ((uint8_t)usb_type > a->last_usb_type) a->last_usb_type = (uint8_t)usb_type;
+        if (a->state == ChargeDone || a->state == ChargeFailed) {
+            a->diagnostic_due = 1;
+        }
     }
 }
 uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
-    if (!a->online || !a->enabled || a->pending || now < a->due_ms) return 0;
+    if (!a || !a->online || !a->enabled || a->pending || now < a->due_ms) return 0;
     if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
     case ChargeGaugeCheck:
         return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
     case ChargeGaugeChallenge:
         a->crypto.random(a->challenge, 32); a->tries++;
-        request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
+        request(a, out, Set, VerifyDigest, 52); mem_copy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
     case ChargeGaugeDigest:
         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
     case ChargeGaugeMark:
@@ -130,14 +200,39 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeAdapterCheck:
         return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargeAdapterSvid) ? 0x19 : 0x17, 0);
     case ChargeHostRole:
-        if (a->host_ready > 0) {a->vdm_command = 1; a->state = ChargeVdmWrite; return sheng_charge_auth_next(a, now, out);}
-        if (a->host_ready < 0 || now >= a->deadline_ms) {failure(a, -95, now); return sheng_charge_auth_next(a, now, out);}
+        if (a->host_ready > 0) {
+            a->host_fallback = 0;
+            a->vdm_command = 1;
+            a->state = ChargeVdmWrite;
+            return sheng_charge_auth_next(a, now, out);
+        }
+        if (a->host_ready == -107) {
+            failure(a, -107, now);
+            return sheng_charge_auth_next(a, now, out);
+        }
+        if (a->host_ready < 0 || now >= a->deadline_ms) {
+            if (a->strict_host_role) {
+                failure(a, a->host_ready < 0 ? a->host_ready : -95, now);
+                return sheng_charge_auth_next(a, now, out);
+            }
+            /* Pure wall chargers and Xiaomi 6A USB-A-to-C MiPPS cables reject DR_SWAP / SET_UOR
+             * (-95 EOPNOTSUPP) while ADSP still delivers UVDM over CC directly. Fall through to
+             * VDM command 1 rather than abandoning MiPPS fast charging at the 2 A cap. */
+            a->host_fallback = 1;
+            a->host_fallbacks++;
+            a->vdm_command = 1;
+            a->state = ChargeVdmWrite;
+            return sheng_charge_auth_next(a, now, out);
+        }
         a->due_ms = now + 100; return 0;
     case ChargeVdmWrite:
         if (a->vdm_command <= 3) return scalar(a, out, Set, 0x0c + a->vdm_command, 0);
         request(a, out, Set, 0x0c + a->vdm_command, 32);
         if (a->vdm_command == 4) {
-            uint8_t seed[16]; unhex(seed, session_seeds[a->seed_index], 16); vdm_words(out + 16, seed);
+            uint8_t seed[16];
+            unhex(seed, session_seeds[a->seed_index % 10u], 16);
+            vdm_words(out + 16, seed);
+            volatile_zero(seed, sizeof seed);
         } else {
             a->crypto.random(a->challenge, 16); vdm_words(out + 16, a->challenge);
         }
@@ -166,7 +261,7 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     }
 }
 int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t bytes, uint64_t now) {
-    if (!a->pending || bytes < 16 || get32(data) != Owner || get32(data+4) != 1 ||
+    if (!a || !data || !a->pending || bytes < 16 || get32(data) != Owner || get32(data+4) != 1 ||
         get32(data+8) != a->opcode || get32(data+12) != a->property) return 0;
     if (a->cancelled) {a->pending = a->cancelled = 0; return 1;}
     const int scalar_reply = bytes == 24;
@@ -196,7 +291,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             unhex(key, gauge_keys[i], 32); a->crypto.hmac(key, 32, a->challenge, 32, digest);
             matched |= equal(digest, data + 16, 32);
         }
-        memset(key, 0, sizeof key); memset(digest, 0, sizeof digest);
+        volatile_zero(key, sizeof key); volatile_zero(digest, sizeof digest);
         if (matched) a->state = ChargeGaugeMark; else failure(a, -74, now);
         break;
     }
@@ -205,14 +300,39 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         break;
     case ChargeAdapterCheck:
         if (a->property == 0x17) {
-            a->diagnostic[ChargeAdapterSvid] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterSvid;
+            if (value == 0 && a->discovery_tries < SHENG_CHARGE_DISCOVERY_MAX_TRIES) {
+                a->discovery_tries++;
+                a->discovery_waits++;
+                a->due_ms = now + SHENG_CHARGE_DISCOVERY_WAIT_MS;
+                break;
+            }
+            a->discovery_tries = 0;
+            a->diagnostic[ChargeAdapterSvid] = (int32_t)value;
+            a->diagnostic_valid |= 1u << ChargeAdapterSvid;
             if (value != 0x2717) diagnostics(a, 0);
         } else {
-            a->diagnostic[ChargePdo2] = (int32_t)value; a->diagnostic_valid |= 1u << ChargePdo2;
+            const uint8_t max_pdo2_tries = a->last_usb_type >= 8u
+                                               ? SHENG_CHARGE_DISCOVERY_MAX_TRIES
+                                               : SHENG_CHARGE_PDO2_FIXED_PD_TRIES;
+            if (!value && a->discovery_tries < max_pdo2_tries) {
+                a->discovery_tries++;
+                a->discovery_waits++;
+                a->due_ms = now + SHENG_CHARGE_DISCOVERY_WAIT_MS;
+                break;
+            }
+            a->discovery_tries = 0;
+            a->diagnostic[ChargePdo2] = (int32_t)value;
+            a->diagnostic_valid |= 1u << ChargePdo2;
             if (!value) diagnostics(a, 0);
             else {
-                uint8_t seed; a->crypto.random(&seed, 1); a->seed_index = seed % 10;
-                a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + 5000;
+                uint8_t seed = 0;
+                a->crypto.random(&seed, 1);
+                a->seed_index = seed % 10u;
+                a->vdm_retries = 0;
+                a->host_fallback = 0;
+                a->state = ChargeHostRole;
+                a->host_ready = 0;
+                a->deadline_ms = now + 5000;
             }
         }
         break;
@@ -232,12 +352,12 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         if (!value) {failure(a, -61, now); break;}
         uint8_t key[32], message[20], digest[32];
         a->diagnostic[ChargeAdapterIdValue] = (int32_t)value; a->diagnostic_valid |= 1u << ChargeAdapterIdValue;
-        memcpy(message, a->challenge, 16);
+        mem_copy(message, a->challenge, 16);
         for (unsigned i = 0; i < 4; ++i) message[16+i] = (uint8_t)(value >> (24-8*i));
-        unhex(key, adapter_keys[a->seed_index], 32); a->crypto.hmac(key, 32, message, 20, digest);
+        unhex(key, adapter_keys[a->seed_index % 10u], 32); a->crypto.hmac(key, 32, message, 20, digest);
         a->adapter_verified = (uint32_t)equal(a->expected, digest, 16);
-        memcpy(a->expected, digest, 32);
-        memset(key, 0, sizeof key); memset(message, 0, sizeof message); memset(digest, 0, sizeof digest);
+        mem_copy(a->expected, digest, 32);
+        volatile_zero(key, sizeof key); volatile_zero(message, sizeof message); volatile_zero(digest, sizeof digest);
         if (!a->adapter_verified) {a->result = -74; a->errors++;}
         a->state = ChargeVerified;
         break;
@@ -264,13 +384,13 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
     return 1;
 }
 void sheng_charge_auth_timeout(ShengChargeAuth *a, uint64_t now) {
-    if (!a->pending) return;
+    if (!a || !a->pending) return;
     a->pending = 0; a->timeouts++;
     if (a->cancelled) {a->cancelled = 0; return;}
     if (a->state == ChargeDiagnostics) {a->diagnostic_valid &= ~(1u << a->diagnostic_cursor); a->diagnostic_cursor++; return;}
     failure(a, -60, now);
 }
 uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {
-    if (!a->enabled || !a->online || a->pending || a->state == ChargeIdle || a->state == ChargeDone || a->state == ChargeFailed) return 0;
+    if (!a || !a->enabled || !a->online || a->pending || a->state == ChargeIdle || a->state == ChargeDone || a->state == ChargeFailed) return 0;
     return a->due_ms > now ? (uint32_t)(a->due_ms - now) : 1;
 }

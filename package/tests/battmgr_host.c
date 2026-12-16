@@ -358,6 +358,27 @@ int main(void)
     CHECK(s.adapter_family == 0xe000400au && s.adapter_watts == 120);
     board_answers = 0;
 
+    /* 0x33 USB_PROPERTY_SET firewall: PD (6), PD_PPS (8), and x1e's invalid 14 never emit 0x33 writes;
+     * oversized SDP limits (> 3.0 A) or injected PD limit_due entries are blocked and counted. */
+    sheng_battmgr_init(&b);
+    usb_set_count = 0;
+    usb[0] = 1; usb[5] = 500000;
+    const int pd_ports[3] = {6, 8, 14};
+    for (unsigned i = 0; i < 3; ++i) {
+        usb[6] = pd_ports[i]; usb[7] = pd_ports[i];
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+    }
+    b.sdp_limit_ua = 5000000u;  /* 5 A exceeds 3.0 A SDP safety cap */
+    usb[6] = 1; usb[7] = 1;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(!b.limit_due && b.usb_set_blocked == 1 && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+    b.limit_port = 6;
+    b.limit_due = 5000000u;     /* injected 5 A limit on PD=6 must be blocked at send gate */
+    CHECK(sheng_battmgr_next(&b, request) == 0 && !b.limit_due && b.usb_set_blocked == 2 && usb_set_count == 0);
+
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }

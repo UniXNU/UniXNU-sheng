@@ -915,6 +915,7 @@ if MACOS:
                 KITS / 'WifiAwdl.cpp', KITS / 'WifiAwdl.h', KITS / 'WifiAwdlCore.h',
                 KITS / 'WifiAwdlIoucRing.h', KITS / 'WifiLogExport.h',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
+sources += [KITS / name for name in ('ShengBattmgr.h', 'ShengChargeAuth.c', 'ShengChargeAuth.h', 'ShengChargePolicy.h')]
 sources += [keyboard_firmware]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
