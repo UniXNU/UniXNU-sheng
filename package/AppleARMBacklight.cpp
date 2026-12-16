@@ -28,6 +28,8 @@
 #include <pexpert/pexpert.h>
 #include "GeniI2c.h"
 #include "LidClamshell.h"
+#include "ShengPowerPolicy.h"
+#include "ShengDisplayStandby.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -42,6 +44,9 @@ extern "C" {extern volatile int32_t native_backlight_stats[16];}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
+// Stage 1A KTZ8866A/B BL_EN (0x08 bit 6) gating telemetry: [0] gate enabled, [1] eng A readback,
+// [2] eng B readback, [3] disable writes ok, [4] enable writes ok, [5] live enabled mask (bit 0/1).
+extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -53,11 +58,35 @@ constexpr uint32_t kGccVote = 0x52008;
 // gcc-sm8550.c: wrap1 core_2x 18, core 19, m_ahb 20, s_ahb 21, s1 23; i2c hub s_ahb 7, core 8, s2 12.
 constexpr uint32_t kVoteBits = (1u << 18) | (1u << 19) | (1u << 20) | (1u << 21) | (1u << 23) | (1u << 7) | (1u << 8) | (1u << 12);
 constexpr uint32_t kHalt[] = {0x23294, 0x23284, 0x2327c, 0x23280, 0x1813c, 0x23140, 0x23144, 0x1703c};
-constexpr uint8_t kAddress = 0x11, kBrtLsb = 0x04, kBrtMsb = 0x05;
+constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb = SHENG_KTZ8866_REG_BRT_MSB,
+                  kBlEn = SHENG_KTZ8866_REG_BL_EN, kBlEnBit = SHENG_KTZ8866_BL_EN_BIT;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
-constexpr uint32_t kMinNits = 2, kMidNits = 140, kMaxNits = 500;
-constexpr uint32_t kMaxLevel = 2047, kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+constexpr uint32_t kMinNits = 2, kMinLevel = 228;
+#else
+constexpr uint32_t kMinNits = 2;
+#endif
+constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#ifdef __APPLE__
+#define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_BL_RO_CONST
+#endif
+// 17-entry MacBook-style marketing table (indices 0..16, signed 16.16 nits):
+// 0 bars = 0.00 nits (off), 1 bar = 2.00 nits (lMinProduct, faint visible image),
+// indices 2..11 match Apple Silicon MacBook Pro (2..140 nits), 12 bars = 140.00 nits (lMidProduct),
+// indices 13..15 step smoothly exponentially up to 16 bars = 500.00 nits (lMaxProduct).
+static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
+    0x00000000, (int32_t)(kMinNits << 16), 0x000385a5, 0x00058d2d,
+    0x00086483, 0x000c5999, 0x0011ee4e, 0x0019a483,
+    0x00243211, 0x0032e8a8, 0x004781e2, 0x00640544,
+    (int32_t)(kMidNits << 16), 0x00c0758a, 0x0108933c, 0x016bb6ad,
+    (int32_t)(kMaxNits << 16),
+};
+#endif
+constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gGcc, gSe[2];
@@ -72,7 +101,11 @@ IOTimerEventSource *volatile gLidTimer;
 // 1 from the system's will-sleep notification (macOS platform sleep) until the display shows frames again after the wake
 // (lid_backlight_wake_ready): the panel is dark too.
 volatile uint32_t gSystemAsleep;
-// 1 from the has-powered-on notification until then, with the display's frame count and the time at the wake.
+// 1 from the compositor's blank frame (sheng_backlight_display: WindowServer turned the display off) until the display shows frames
+// again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
+// ends with the display still off leaves the panel dark.
+volatile uint32_t gDisplayOff, gDisplayOn = 1;
+// 1 from the has-powered-on notification or the display coming on until then, with the display's frame count and the time.
 volatile uint32_t gWaking, gWakeFrames;
 volatile uint64_t gWakeAt;
 // The wake timer of the running service, armed by the has-powered-on notification.
@@ -118,17 +151,24 @@ void seIrq(void *context) {
 
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
-    // What one engine is doing: reading the level at start, then writing LSB and MSB of the newest level asked for.
-    enum Step : uint8_t {StepNone, StepReadLsb, StepReadMsb, StepWriteLsb, StepWriteMsb};
-    struct Engine {GeniI2c bus; Step step; bool started, usable; uint8_t lsb; int32_t written; uint32_t sending; uint64_t deadline;};
+    // What one engine is doing: reading the level + BL_EN at start, then writing LSB/MSB and gating BL_EN bit 6 on 0/non-zero transitions.
+    enum Step : uint8_t {StepNone, StepReadLsb, StepReadMsb, StepReadBlEn, StepWriteBlEnPre, StepWriteLsb, StepWriteMsb, StepWriteBlEnPost};
+    struct Engine {
+        GeniI2c bus;
+        Step step;
+        bool started, usable, blEnValid, blEnabled;
+        uint8_t lsb, blEnBase;
+        int32_t written;
+        uint32_t sending;
+        uint64_t deadline;
+    };
     Engine engine[2] = {};
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
     IOInterruptEventSource *inbox = nullptr;
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
     uint64_t start = 0, period = 0;
-    bool irqMode = false, published = false;
-
+    bool irqMode = false, published = false, blEnGate = true;
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
 
@@ -138,7 +178,16 @@ class ShengBacklight : public IOService {
         if (!e.usable || geni_i2c_busy(&e.bus)) return;
         int rc = 0;
         if (!e.started) {e.step = StepReadLsb; rc = geni_i2c_start_read(&e.bus, kBrtLsb);}
-        else if (e.written != (int32_t)target) {e.sending = target; e.step = StepWriteLsb; rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));}
+        else if (e.written != (int32_t)target) {
+            e.sending = target;
+            if (e.sending > 0 && blEnGate && e.blEnValid && !e.blEnabled) {
+                e.step = StepWriteBlEnPre;
+                rc = geni_i2c_start_write(&e.bus, kBlEn, sheng_ktz8866_bl_en_value(e.blEnBase, 1));
+            } else {
+                e.step = StepWriteLsb;
+                rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
+            }
+        }
         else {e.step = StepNone; return;}
         if (rc) {e.step = StepNone; return;}
         e.deadline = after(kStepDeadlineMs);
@@ -163,9 +212,37 @@ class ShengBacklight : public IOService {
             e.started = true; e.written = -1; native_backlight_stats[3 + i] = -1;
             break;
         case StepReadMsb:
-            e.started = true;
             e.written = ok ? (int32_t)(((uint32_t)e.bus.data << 3) | (e.lsb & 7)) : -1;
             native_backlight_stats[3 + i] = e.written;
+            if (ok) {
+                rc = geni_i2c_start_read(&e.bus, kBlEn);
+                if (!rc) {e.step = StepReadBlEn; break;}
+            }
+            e.started = true;
+            e.blEnValid = false;
+            break;
+        case StepReadBlEn:
+            e.started = true;
+            if (ok) {
+                native_backlight_bl_en[1 + i] = e.bus.data;
+                if ((e.bus.data & kBlEnBit) != 0) {
+                    e.blEnBase = e.bus.data;
+                    e.blEnValid = true;
+                    e.blEnabled = true;
+                    native_backlight_bl_en[5] = native_backlight_bl_en[5] | (1u << i);
+                }
+            }
+            break;
+        case StepWriteBlEnPre:
+            if (ok) {
+                e.blEnabled = true;
+                native_backlight_bl_en[4] = native_backlight_bl_en[4] + 1;
+                native_backlight_bl_en[5] = native_backlight_bl_en[5] | (1u << i);
+                rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(e.sending & 7));
+                e.step = StepWriteLsb;
+                break;
+            }
+            e.written = (int32_t)e.sending;
             break;
         case StepWriteLsb:
             if (ok) {rc = geni_i2c_start_write(&e.bus, kBrtMsb, (uint8_t)((e.sending >> 3) & 0xff)); e.step = StepWriteMsb; break;}
@@ -174,6 +251,17 @@ class ShengBacklight : public IOService {
         case StepWriteMsb:
             e.written = (int32_t)e.sending;
             if (ok) native_backlight_stats[2] = (int32_t)e.sending;
+            if (ok && e.sending == 0 && target == 0 && blEnGate && e.blEnValid && e.blEnabled) {
+                rc = geni_i2c_start_write(&e.bus, kBlEn, sheng_ktz8866_bl_en_value(e.blEnBase, 0));
+                if (!rc) {e.step = StepWriteBlEnPost; break;}
+            }
+            break;
+        case StepWriteBlEnPost:
+            if (ok) {
+                e.blEnabled = false;
+                native_backlight_bl_en[3] = native_backlight_bl_en[3] + 1;
+                native_backlight_bl_en[5] = native_backlight_bl_en[5] & ~(1u << i);
+            }
             break;
         default:
             break;
@@ -240,7 +328,8 @@ class ShengBacklight : public IOService {
         if (!self || !self->published) return;
         self->setLevel(self->level);
     }
-    // After a wake, every 20 ms until the display shows frames again (LidClamshell.h lid_backlight_wake_ready): then the level comes back.
+    // After a wake or the display coming on, every 20 ms until the display shows frames again (LidClamshell.h lid_backlight_wake_ready):
+    // then the level comes back.
     static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
         if (!self || !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) return;
@@ -252,7 +341,10 @@ class ShengBacklight : public IOService {
         if (!lid_backlight_wake_ready(counted, gWakeFrames, frames, ms)) {sender->setTimeoutMS(20); return;}
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
-        IOLog("sheng backlight: panel back to its level %llu ms after the wake, %u frames shown%s\n", ms, frames - gWakeFrames,
+        const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
+        if (displayOn) __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
+              displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
               counted ? "" : " (no frame count)");
         if (self->published) self->setLevel(self->level);
     }
@@ -277,7 +369,6 @@ class ShengBacklight : public IOService {
     // dark until the display shows frames again (wakeFired). Returning at once with the notification's returnValue left 0 acknowledges
     // it; the timers carry the change, so this never waits.
     static IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
-        if (message != kIOMessageSystemWillSleep && message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
@@ -285,6 +376,14 @@ class ShengBacklight : public IOService {
             if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
             return kIOReturnSuccess;
         }
+        if (message == kIOMessageSystemWillNotSleep) {
+            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+            IOLog("sheng backlight: sleep cancelled, restoring panel level\n");
+            if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+            return kIOReturnSuccess;
+        }
+        if (message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
         bool counted = false;
         gWakeFrames = shownFrames(counted);
         gWakeAt = now();
@@ -297,8 +396,10 @@ class ShengBacklight : public IOService {
     }
 #endif
     void setLevel(uint32_t value) {
-        target = lid_backlight_level(value, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
-                                                              __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0));
+        const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
+        target = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                                                                __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
+                                                                __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
         kick(0); kick(1);
         armTick();
     }
@@ -334,7 +435,7 @@ class ShengBacklight : public IOService {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
         OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
-        OSNumber *currentMilli = OSNumber::withNumber((uint64_t)value * kMaxNits * 1000 / kMaxLevel, 32);
+        OSNumber *currentMilli = OSNumber::withNumber(milliNitsForLevel(value), 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
             milliNits->setObject("min", minMilli); milliNits->setObject("max", maxMilli); milliNits->setObject("value", currentMilli);
@@ -351,6 +452,17 @@ class ShengBacklight : public IOService {
     // product luminances from their own properties, not from the calibration dictionary: at zero the table rescales to infinity and every
     // slider position means the maximum.
     void publishCalibration() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (OSData *marketing = OSData::withBytes(kMacMarketingTable, sizeof kMacMarketingTable)) {
+            setProperty("backlight-marketing-table", marketing);
+            marketing->release();
+        }
+        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
+        if (OSData *value = OSData::withBytes(&kMacMarketingTable[16], sizeof kMacMarketingTable[16])) {
+            setProperty("LmaxProduct", value);
+            value->release();
+        }
+#else
         const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
         if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
             setProperty("backlight-marketing-table", marketing);
@@ -361,6 +473,7 @@ class ShengBacklight : public IOService {
             setProperty("LmaxProduct", value);
             value->release();
         }
+#endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
@@ -443,8 +556,8 @@ class ShengBacklight : public IOService {
         publish(level);
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
-        // A lid closed before the service was up: the panel goes dark now, with the level read kept as the one shown.
-        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) setLevel(level);
+        // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
+        if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || sheng_power_read_mode() == SHENG_PM_LOW_POWER) setLevel(level);
     }
 public:
     bool startBacklight(const bool usable[2]) {
@@ -464,6 +577,15 @@ public:
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
+        uint32_t blEnArg = 1;
+        PE_parse_boot_argn("backlight-bl-en", &blEnArg, sizeof blEnArg);
+        blEnGate = (blEnArg != 0);
+        native_backlight_bl_en[0] = blEnGate ? 1u : 0u;
+        native_backlight_bl_en[1] = 0xffffffffu;
+        native_backlight_bl_en[2] = 0xffffffffu;
+        native_backlight_bl_en[3] = 0u;
+        native_backlight_bl_en[4] = 0u;
+        native_backlight_bl_en[5] = 0u;
         for (unsigned i = 0; i < 2; ++i) {
             const GeniIo io = {ioRead, ioWrite, (void *)gSe[i].va};
             uint32_t config = 0;
@@ -479,12 +601,51 @@ public:
         loop->runAction(&ShengBacklight::begin, this);
         return true;
     }
-    // Level for signed 16.16 nits, proportional as the LED current is; a lit panel never rounds down to off.
+    // KTZ8866 exponential mode (CFG1 bit3 = 0, confirmed on KTZ8866A/B):
+    // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
+    // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
+    static uint32_t milliNitsForLevel(uint32_t value) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (value == 0) return 0;
+        if (value <= kMinLevel) return kMinNits * 1000;
+        if (value >= kMaxLevel) return kMaxNits * 1000;
+        static const uint64_t kExpBitQ24[11] SHENG_BL_RO_CONST = {
+            16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
+            20375295, 24745026, 36496897, 79394785, 375719779
+        };
+        uint64_t acc = 1ULL << 24;
+        for (unsigned bit = 0; bit < 11; ++bit) {
+            if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
+        }
+        const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
+        return milli < kMinNits * 1000 ? kMinNits * 1000 : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
+#else
+        return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
+#endif
+    }
+    // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // 0 bars (0 nits) turns the backlight completely off (0), matching display-off/sleep/lid dark.
+        // Any positive request maps onto the visible [kMinLevel..kMaxLevel] exponential-inverse curve
+        // so 1 bar (2 nits = lMinProduct) stays faintly visible at kMinLevel (228) instead of going black.
+        if (fixed <= 0) return 0;
+        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
+        if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
+        const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
+        uint32_t low = kMinLevel, high = kMaxLevel;
+        while (low < high) {
+            const uint32_t middle = low + (high - low + 1) / 2;
+            if (milliNitsForLevel(middle) <= targetMilli) low = middle;
+            else high = middle - 1;
+        }
+        return low;
+#else
         if (fixed <= 0) return 0;
         const uint64_t scale = (uint64_t)kMaxNits << 16;
         const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
         return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
+#endif
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
@@ -533,12 +694,44 @@ OSDefineDefaultStructors(ShengBacklight, IOService)
 OSDefineMetaClassAndStructors(ShengBacklight, IOService)
 #endif
 
+// Re-applies the stored level on the backlight work loop when ShengPowerPolicy changes power mode (e.g. Low Power Mode).
+extern "C" void sheng_backlight_policy_refresh(void) {
+    if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+}
+
 // The keyboard cover's lid (KeyboardProbe.cpp publishLid, macOS): closed, the panel goes dark; open, it shows the level asked for again.
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
 extern "C" void sheng_backlight_lid(bool closed) {
     __atomic_store_n(&gLidClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
-    IOLog("sheng backlight: lid %s, panel %s\n", closed ? "closed" : "open", closed ? "dark" : "back to its level");
+    const bool waits = __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) || __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
+    IOLog("sheng backlight: lid %s, panel %s\n", closed ? "closed" : "open",
+          closed ? "dark" : waits ? "dark until the display shows frames" : "back to its level");
     if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+}
+
+// The display as its swaps tell (LegacyDisplayProbe.cpp, LidClamshell.h lid_display_from_swap): off at the compositor's blank frame,
+// the panel goes dark; on at the next frame with a surface, it stays dark until the display shows frames again, as after a wake (until
+// then it shows the boot framebuffer the display blanked). Called from the swap validation of the compositor's thread for every frame
+// with a surface, so the case of a display already on returns at once; the timers carry a change to the work loop, so this never waits.
+extern "C" void sheng_backlight_display(bool on) {
+    if (!on) {
+        __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        IOLog("sheng backlight: display off, panel dark\n");
+        if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+        return;
+    }
+    if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gDisplayOn, 1u, __ATOMIC_ACQ_REL) || !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
+    bool counted = false;
+    gWakeFrames = shownFrames(counted);
+    gWakeAt = mach_absolute_time();
+    __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+    IOLog("sheng backlight: display on, panel waits for its frames\n");
+    if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
+    else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+          if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);}
 }
 
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).

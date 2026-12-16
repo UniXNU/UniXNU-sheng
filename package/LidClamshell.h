@@ -35,9 +35,24 @@ static inline uint32_t lid_backlight_level(uint32_t level, bool closed)
     return closed ? 0 : level;
 }
 
-// Whether the panel is dark: the lid closed, or the system asleep (platform sleep: the panel has no power switch of its own, so its
-// backlight is what goes off while the system sleeps, and stays off after the wake until lid_backlight_wake_ready).
-static inline bool lid_backlight_dark(bool lid_closed, bool asleep) {return lid_closed || asleep;}
+// Whether the panel is dark: the lid closed, the system asleep (platform sleep: the panel has no power switch of its own, so its
+// backlight is what goes off while the system sleeps, and stays off after the wake until lid_backlight_wake_ready), or the display
+// off (WindowServer turned it off, as after the idle time of pmset displaysleep, which without a system sleep left a black screen
+// lit; it stays dark after the display comes on until lid_backlight_wake_ready too).
+static inline bool lid_backlight_dark(bool lid_closed, bool asleep, bool display_off) {return lid_closed || asleep || display_off;}
+
+// Whether the display is on, as its swaps tell (LegacyDisplayProbe.cpp native_legacy_swap_validation_observed). The display's power
+// state does not change when WindowServer turns it off (its IOPowerManagement CurrentPowerState stayed 1), but the compositor first
+// presents a blank frame: no surface, every layer off over black, which GopFramebuffer's NativeLegacyDisplay::validateSwap accepts
+// with reason 5 and fills black. While the display is on it presents frames with a surface, accepted with reason 0.
+#define LID_SWAP_SURFACE 0u
+#define LID_SWAP_BLANK 5u
+enum lid_display_state {LidDisplaySame, LidDisplayOff, LidDisplayOn};
+static inline enum lid_display_state lid_display_from_swap(bool accepted, unsigned reason)
+{
+    if (!accepted) return LidDisplaySame;
+    return reason == LID_SWAP_BLANK ? LidDisplayOff : reason == LID_SWAP_SURFACE ? LidDisplayOn : LidDisplaySame;
+}
 
 // Woken from platform sleep, the panel stays dark until the compositor presents again. The system's has-powered-on notification comes
 // before WindowServer turns the display on (about 25 ms) and before its first frames (about 0.25 s): lit then, the panel showed the

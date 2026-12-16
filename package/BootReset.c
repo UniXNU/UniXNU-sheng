@@ -167,6 +167,27 @@ void boot_reset_watchdog_ping(void) {
   smc2(BR_WDT_PING, 0, 0, NULL);
   boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
 }
+// Platform sleep's deep wait (ArmCpu platform-sleep-psci): the boot core may lose power, and after a power-down every timer wake is a full
+// system wake, so the 10 s ping cannot continue. The hypervisor watchdog is turned off for the sleep and back on, pinged, after it.
+// Returns 0 when nothing needs pinging until the resume (also when this kernel does not ping the watchdog), else the refusal.
+volatile int32_t boot_reset_wdt_sleep[3];   // [0] turned off for a sleep, [1] turned back on, [2] last control result
+static unsigned wdt_sleep_off;
+int boot_reset_watchdog_sleep_suspend(void) {
+  if (!__atomic_load_n(&wdt_pinging, __ATOMIC_ACQUIRE) || __atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE)) return 0;
+  const int32_t rc = (int32_t)smc2(BR_WDT_CONTROL, BR_WDT_DISABLE, 0, NULL);
+  boot_reset_wdt_sleep[2] = rc;
+  if (rc != 0) return rc;
+  wdt_sleep_off = 1;
+  boot_reset_wdt_sleep[0] = boot_reset_wdt_sleep[0] + 1;
+  return 0;
+}
+void boot_reset_watchdog_sleep_resume(void) {
+  if (!wdt_sleep_off) return;
+  wdt_sleep_off = 0;
+  boot_reset_wdt_sleep[2] = (int32_t)smc2(BR_WDT_CONTROL, BR_WDT_ENABLE, 0, NULL);
+  smc2(BR_WDT_PING, 0, 0, NULL);
+  boot_reset_wdt_sleep[1] = boot_reset_wdt_sleep[1] + 1;
+}
 int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   uint64_t since = 0;
   const int64_t status = (int64_t)smc2(BR_WDT_STATUS, 0, 0, &since);

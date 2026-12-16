@@ -2,7 +2,13 @@
 
 The sheng integration uses the ArmCpu platform-sleep interface and
 `patches/xnu-12377/sheng-platform-sleep.patch`. Select `platform-sleep=1` to
-register the board wake sources. `platform-sleep-wake-after=N` adds a timer wake.
+register the board wake sources. ArmCpu reads `platform-sleep-wake-after=N`,
+which adds a timer wake after N seconds.
+
+A short power-key press sleeps only with `platform-sleep=1`. The board holds the
+press for 420 ms ([#154](https://github.com/UniXNU/UniXNU-sheng/pull/154)) so
+that loginwindow accepts it; without the argument `package/ShengSleep.cpp` does
+nothing and there is no system sleep to enter.
 
 | Function | Behavior |
 | --- | --- |
@@ -32,6 +38,13 @@ a [power-key wake](https://github.com/zus12873/UniXNU/commit/b08b4087a20f07d25a7
 and a [lid wake](https://github.com/zus12873/UniXNU/commit/db511b2f8789095ae0753ca1f69bc11637aa0a5e).
 Those records use the author's 12 GiB unit. Physical sleep and wake verification
 on the 8 GiB unit is pending.
+
+Count a sleep only when ArmCpu entered it: `sleeps` in the `[sleep]` row of
+`kern.unixnu_disp_diag`, and in the `sheng sleep:` log line, must increase. A
+dark display is not a sleep. `woke by nothing (intid 0) after 0 ms; sleeps 0`
+means that macOS announced the sleep and powered back on before the CPUs waited.
+The 8 GiB unit has shown this one second after the sleep began, with HID
+activity as the reason in the power log; the cause is open.
 
 Integration: [ArmCpu #7](https://github.com/UniXNU/ArmCpu/pull/7),
 [UniXNU #299](https://github.com/UniXNU/UniXNU/pull/299) and

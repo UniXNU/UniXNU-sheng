@@ -51,17 +51,46 @@ static void closed_lid_darkens_the_backlight(void)
 
 static void backlight_dark_table(void)
 {
-    CHECK(!lid_backlight_dark(false, false));
-    CHECK(lid_backlight_dark(true, false));
-    CHECK(lid_backlight_dark(false, true));
-    CHECK(lid_backlight_dark(true, true));
+    CHECK(!lid_backlight_dark(false, false, false));
+    CHECK(lid_backlight_dark(true, false, false));
+    CHECK(lid_backlight_dark(false, true, false));
+    CHECK(lid_backlight_dark(true, true, false));
+    CHECK(lid_backlight_dark(false, false, true));
+    CHECK(lid_backlight_dark(true, false, true));
+    CHECK(lid_backlight_dark(false, true, true));
+    CHECK(lid_backlight_dark(true, true, true));
 }
 
 // The system going to sleep darkens the panel with the lid open too (the menu's Sleep), and waking brings the level back.
 static void asleep_darkens_even_with_lid_open(void)
 {
-    CHECK(lid_backlight_level(1500, lid_backlight_dark(false, true)) == 0);
-    CHECK(lid_backlight_level(1500, lid_backlight_dark(false, false)) == 1500);
+    CHECK(lid_backlight_level(1500, lid_backlight_dark(false, true, false)) == 0);
+    CHECK(lid_backlight_level(1500, lid_backlight_dark(false, false, false)) == 1500);
+}
+
+// The display turned off with the lid open and the system awake (idle display sleep: pmset displaysleep without sleep) darkens the
+// panel: a black screen with the backlight on still glows, and showed whatever the kernel drew into the boot framebuffer.
+static void display_off_darkens_with_lid_open_and_system_awake(void)
+{
+    CHECK(lid_backlight_level(1390, lid_backlight_dark(false, false, true)) == 0);
+    CHECK(lid_backlight_level(1390, lid_backlight_dark(false, false, false)) == 1390);
+}
+
+// The display's swaps say whether it is on (GopFramebuffer NativeLegacyDisplay::validateSwap): turning the display off, the compositor
+// presents a blank frame (no surface, every layer off over black, accepted with reason 5), and while it is on it presents frames with
+// a surface (reason 0). A refused swap or any other reason says nothing.
+static void swaps_tell_the_display_state(void)
+{
+    CHECK(lid_display_from_swap(true, LID_SWAP_BLANK) == LidDisplayOff);
+    CHECK(lid_display_from_swap(true, LID_SWAP_SURFACE) == LidDisplayOn);
+    CHECK(LID_SWAP_SURFACE == 0u && LID_SWAP_BLANK == 5u);
+    CHECK(lid_display_from_swap(false, LID_SWAP_BLANK) == LidDisplaySame);
+    CHECK(lid_display_from_swap(false, LID_SWAP_SURFACE) == LidDisplaySame);
+    for (unsigned reason = 1; reason < 5; ++reason) {
+        CHECK(lid_display_from_swap(true, reason) == LidDisplaySame);
+        CHECK(lid_display_from_swap(false, reason) == LidDisplaySame);
+    }
+    CHECK(lid_display_from_swap(true, 6) == LidDisplaySame);
 }
 
 // Woken, the panel stays dark until the compositor has presented frames again: lit at the wake it showed the framebuffer as the
@@ -105,6 +134,8 @@ int main(void)
     closed_lid_darkens_the_backlight();
     backlight_dark_table();
     asleep_darkens_even_with_lid_open();
+    display_off_darkens_with_lid_open_and_system_awake();
+    swaps_tell_the_display_state();
     woken_panel_waits_for_frames();
     woken_panel_times_out();
     frame_count_wraps();

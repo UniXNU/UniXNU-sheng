@@ -97,6 +97,8 @@ keep.update({'_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_aw
              '_nw_wifi_awdl_status_get', '_nw_wifi_awdl_set_chanseq', '_nw_wifi_awdl_sleep_quiesce',
              '_nw_wifi_awdl_tx_action', '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg'})
 keep.add('_nw_wifi_set_platform')
+# MHI M3 across platform sleep (WifiNet.cpp, kern.unixnu_wifi_sleep_off >= 2).
+keep.update({'_nw_wifi_m3_request', '_nw_wifi_m3_state'})
 objs = [o for _, o, _ in jobs]
 names = set()
 llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'

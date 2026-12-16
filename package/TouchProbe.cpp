@@ -718,6 +718,14 @@ static void touchIrq(void *) {
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
+// Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
+static volatile uint32_t gDisplayWakeCheckReq;
+extern "C" { volatile uint32_t native_touch_wake_diag[6]; }
+extern "C" void sheng_touch_post_display_wake(void) {
+    __atomic_store_n(&gDisplayWakeCheckReq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gTouchIrqEvents);
+}
 static bool armTouchIrq(Session &s) {
     gTouchPin = reinterpret_cast<volatile uint32_t *>(s.tlmmIrq.va);
     uint32_t cfg = gTouchPin[0x8 / 4];
@@ -903,6 +911,62 @@ static void touchThread(void *, wait_result_t) {
                 seen = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
             }
             skipWait = false;
+            if (__atomic_exchange_n(&gDisplayWakeCheckReq, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
+                IOSleep(30); // allow NT36532E TDDI post-0x29 internal power-up settle
+                bool tddiAlive = false;
+                struct nvt_fw_info winfo = {};
+                uint8_t wakeCheckPk[NVT_THP_PEEK_LEN];
+                // Only consider TDDI alive if BOTH fw_info checksum is valid (fw_ver != 0) AND THP frames advance.
+                if (nvt_get_fw_info(&s->chip, &winfo) == 0 && winfo.fw_ver != 0) {
+                    for (unsigned tries = 0; tries < 6; ++tries) {
+                        if (nvt_peek_frame_header(&s->chip, wakeCheckPk) == 0 &&
+                            nvt_peek_valid(wakeCheckPk) &&
+                            nvt_peek_counter(wakeCheckPk) != lastCounter) {
+                            tddiAlive = true;
+                            break;
+                        }
+                        IOSleep(20);
+                    }
+                }
+                if (tddiAlive) {
+                    native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+                    native_touch_wake_diag[5] = winfo.fw_ver;
+                } else {
+                    IOLog("sheng touch: TDDI stalled/reset after display wake (fw_ver=0x%x), reloading firmware\n", winfo.fw_ver);
+                    native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
+                    const bool prevSpiWait = gSpiWait.armed;
+                    gSpiWait.armed = false;
+                    int wr = -1;
+                    if (&native_touch_firmware && &native_touch_firmware_size && native_touch_firmware_size) {
+                        struct nvt_fw wfw;
+                        if (nvt_fw_parse(&wfw, native_touch_firmware, native_touch_firmware_size) == 0) {
+                            (void)nvt_identify(&s->chip);
+                            s->chip.reset_retries = 60;
+                            wr = nvt_download_firmware(&s->chip, &wfw);
+                            if (wr == 0) {
+                                native_touch_wake_diag[3] = native_touch_wake_diag[3] + 1;
+                                wr = nvt_start_scanning(&s->chip, &winfo);
+                            }
+                        }
+                    } else {
+                        wr = nvt_start_scanning(&s->chip, &winfo);
+                    }
+                    gSpiWait.armed = prevSpiWait;
+                    native_touch_wake_diag[4] = static_cast<uint32_t>(wr);
+                    native_touch_wake_diag[5] = winfo.fw_ver;
+                    lastCounter = 0xffffffffu;
+                    consecutiveStale = 0;
+                    staleDrained = false;
+                    staleRedozed = false;
+                    if (irqArmed) setTouchIrqEnabled(true);
+                    nvt_touch_reset(s->core);
+                    dozeAsked = false;
+                    lastContact = mach_absolute_time();
+                    IOLog("sheng touch: TDDI wake recovery rc=%d fw_ver=0x%x\n", wr, winfo.fw_ver);
+                }
+                skipWait = true;
+            }
             native_touch_cost[0] = native_touch_cost[0] + 1;
             for (;;) {   // every frame that is ready now
                 native_touch_loop_step = 1;
