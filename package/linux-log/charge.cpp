@@ -232,6 +232,7 @@ static uint64_t partner_inode() {
 static unsigned exchange(const char *root, const uint8_t *request, unsigned bytes, uint8_t reply[52]) {
     const uint32_t opcode = word(request+8), property = word(request+(bytes == 24 ? 16 : 12));
     memset(reply,0,52); store(reply,32778); store(reply+4,1); store(reply+8,opcode); store(reply+12,property);
+    if (opcode != 0x50 && opcode != 0x51) {store(reply+20, 95); return 24;}  /* never permit 0x33 USB_PROPERTY_SET writes */
     char text[160], payload[68]; int error = 0;
     if (bytes == 52) {
         error = write_node(root,"verify_slave_flag",request[48] ? "1" : "0");
@@ -276,6 +277,14 @@ static unsigned exchange(const char *root, const uint8_t *request, unsigned byte
 }
 static int authenticate(const char *root) {
     if (syscall(174) != 0) {emit("[charge error] authentication requires root\n"); return 2;}
+    char temp_text[32]; uint32_t temp_decic = 0;
+    if ((read_file("/sys/class/power_supply/qcom-battmgr-bat/temp", temp_text, sizeof temp_text) > 0 ||
+         read_file("/sys/class/power_supply/battery/temp", temp_text, sizeof temp_text) > 0) &&
+        temp_text[0] != '-' && number(temp_text, 10, &temp_decic) &&
+        temp_decic >= 440 && temp_decic <= 900) {
+        emit("[charge safety] thermal-cutout temp_decic="); integer(temp_decic); emit("\n");
+        return 4;
+    }
     const int type = source_type(root);
     if (type < 6) {emit("[charge auth] source-not-pd\n"); return 0;}
     ShengChargeAuth auth; const ShengChargeCrypto crypto = {random_bytes,hmac_sha256};

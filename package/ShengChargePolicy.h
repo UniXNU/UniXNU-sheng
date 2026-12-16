@@ -29,6 +29,65 @@ enum {
     SHENG_CHARGE_UCSI_MAX_DELAY_SEC = 600u
 };
 
+/* PMIC GLINK owner 32778 USB properties (opcodes 0x32 GET / 0x33 SET).
+ * Field-safety contract on Xiaomi Pad 6S Pro (sheng, 1S2P dual-cell + dual bq2597x pumps):
+ * - NEVER issue opcode 0x33 (USB_PROPERTY_SET) for USB_VOLT_MAX (2), USB_CURR_MAX (4),
+ *   USB_TYPE (6), or USB_ADAP_TYPE (7):
+ *     * Writing x1e's USB_ADAP_TYPE=14 on sheng corrupts ADSP state to adap=2/real=130/auth=0
+ *       until reboot (valid sheng ADSP PD readback types are 6=PD, 7=PD_DRP, 8=PD_PPS).
+ *     * Writing USB_ADAP_TYPE=6 + USB_VOLT_MAX=20V + 5A overrides ADSP closed-loop PD_PPS (8)
+ *       regulation into fixed-HV (~17.9 V), risking rapid thermal overshoot (47.6 C cutback)
+ *       and persistent VPH_PWR-retained PM8550B Type-C (page 0x2b) CC/PD detach latches.
+ * - Host 0x33 writes are strictly whitelisted to USB_INPUT_CURR_LIMIT (5) on non-PD computer
+ *   host ports: SDP (port 1, <= 3.0 A) and CDP (port 3, <= 1.5 A). */
+enum {
+    SHENG_USB_PROP_ONLINE = 0u,
+    SHENG_USB_PROP_VOLT_NOW = 1u,
+    SHENG_USB_PROP_VOLT_MAX = 2u,
+    SHENG_USB_PROP_CURR_NOW = 3u,
+    SHENG_USB_PROP_CURR_MAX = 4u,
+    SHENG_USB_PROP_INPUT_CURR_LIMIT = 5u,
+    SHENG_USB_PROP_TYPE = 6u,
+    SHENG_USB_PROP_ADAP_TYPE = 7u
+};
+
+enum {
+    SHENG_USB_SDP_MAX_UA = 3000000u,
+    SHENG_USB_CDP_MAX_UA = 1500000u,
+    SHENG_CHARGE_HV_ENTRY_MAX_TEMP_C_X100 = 4400,     /* 44.00 C: block new HV MiPPS auth entry */
+    SHENG_CHARGE_HV_ACTIVE_CUTOUT_TEMP_C_X100 = 4550, /* 45.50 C: post-HV cutout (below 47.6 C cliff) */
+    SHENG_CHARGE_HV_RESUME_TEMP_C_X100 = 4100,        /* 41.00 C: hysteresis cool-down before re-auth */
+    SHENG_CHARGE_STALL_WINDOW_MS = 180000u,           /* 180 s sustained gauge/capacity-rise window */
+    SHENG_CHARGE_STALL_MIN_DELTA_MAH = 15,            /* >= +15 mAh dual-gauge gain advances progress */
+    SHENG_CHARGE_STALL_MIN_DELTA_CAP_X100 = 20,       /* >= +0.20% capacity gain advances progress */
+    SHENG_CHARGE_STALL_LOW_CURRENT_MA = 300,          /* < +300 mA (+74 mA flat-gauge false-success) */
+    SHENG_CHARGE_STALL_TAPER_PERCENT = 95             /* >= 95% SoC is normal CV taper, not a stall */
+};
+
+enum {
+    SHENG_CHARGE_GUARD_OK = 0u,
+    SHENG_CHARGE_GUARD_THERMAL_PRE_HV = 1u,
+    SHENG_CHARGE_GUARD_THERMAL_POST_HV = 2u,
+    SHENG_CHARGE_GUARD_STALLED = 3u
+};
+
+typedef struct {
+    uint64_t anchor_ms;
+    int32_t anchor_mah;
+    int32_t anchor_cap_x100;
+    int32_t latest_delta_mah;
+    int32_t last_temp_c_x100;
+    uint8_t anchor_valid;
+    uint8_t anchor_has_mah;
+    uint8_t anchor_has_cap;
+    uint8_t thermal_cutout;     /* 0 none, 1 pre-HV gated (>=44.0 C), 2 post-HV cutout (>=45.5 C) */
+    uint8_t stalled;            /* 1 when verified fast charge has flat gauge + low current */
+    uint8_t guard_state;        /* SHENG_CHARGE_GUARD_* */
+    uint16_t reserved;
+    uint32_t thermal_trips;
+    uint32_t stall_trips;
+} ShengChargeSafetyMonitor;
+
 typedef struct {
     uint32_t timer_ms;
     uint8_t release_on_cycle;
@@ -45,7 +104,7 @@ typedef struct {
     uint8_t bm_pd_type;
 } ShengChargeSourceDecision;
 
-/* 64-bit aligned telemetry snapshot (no secrets: zero challenge/digest/key bytes). */
+/* 64-bit aligned telemetry snapshot (40 x 32-bit words = 160 bytes; zero secret bytes). */
 typedef struct __attribute__((aligned(8))) {
     uint32_t mode;
     uint32_t auth_state;
@@ -79,7 +138,21 @@ typedef struct __attribute__((aligned(8))) {
     int32_t pump2_ok;
     int32_t bus_mv;
     int32_t bus_ma_total;
+    uint32_t guard_state;
+    uint32_t thermal_trips;
+    uint32_t stall_trips;
+    uint32_t usb_set_blocked;
+    int32_t batt_temp_c_x100;
+    int32_t stall_delta_mah;
+    int32_t batt_current_ma;
+    uint32_t reserved_pad;
 } ShengChargeDiagSnapshot;
+
+#if defined(__cplusplus)
+static_assert(sizeof(ShengChargeDiagSnapshot) == 160u, "ShengChargeDiagSnapshot must be 160 bytes");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(ShengChargeDiagSnapshot) == 160u, "ShengChargeDiagSnapshot must be 160 bytes");
+#endif
 
 typedef struct __attribute__((aligned(8))) {
     volatile uint32_t seq;
@@ -114,6 +187,176 @@ static inline const char *sheng_charge_state_name(uint32_t state) {
         "diag", "done", "failed"
     };
     return state < 18u ? names[state] : "unknown";
+}
+
+static inline const char *sheng_charge_guard_name(uint32_t guard_state) {
+    switch (guard_state) {
+    case SHENG_CHARGE_GUARD_OK: return "ok";
+    case SHENG_CHARGE_GUARD_THERMAL_PRE_HV: return "therm_pre";
+    case SHENG_CHARGE_GUARD_THERMAL_POST_HV: return "therm_post";
+    case SHENG_CHARGE_GUARD_STALLED: return "stall";
+    default: return "unknown";
+    }
+}
+
+/* Valid SM8550 sheng ADSP PD readback types are 6 (PD), 7 (PD_DRP), and 8 (PD_PPS).
+ * x1e's value 14 is invalid on sheng and corrupts ADSP charger state until reboot. */
+static inline int sheng_charge_adsp_pd_type_valid(int32_t adap_type) {
+    return adap_type >= 6 && adap_type <= 8;
+}
+
+/* Strict firewall for PMIC GLINK owner 32778 opcode 0x33 (USB_PROPERTY_SET).
+ * Rejects all USB_VOLT_MAX (2), USB_CURR_MAX (4), USB_TYPE (6), and USB_ADAP_TYPE (7)
+ * writes (including x1e's 14 and forced 6/20V), and rejects all 0x33 writes on PD/PPS
+ * or dedicated chargers. Permits ONLY USB_INPUT_CURR_LIMIT (5) on SDP (1) or CDP (3). */
+static inline int sheng_charge_usb_set_allowed(uint32_t property,
+                                               int32_t port_type,
+                                               uint32_t value_ua) {
+    if (property != SHENG_USB_PROP_INPUT_CURR_LIMIT || value_ua == 0u) return 0;
+    if (port_type == 1) return value_ua <= (uint32_t)SHENG_USB_SDP_MAX_UA ? 1 : 0;
+    if (port_type == 3) return value_ua <= (uint32_t)SHENG_USB_CDP_MAX_UA ? 1 : 0;
+    return 0;
+}
+
+static inline void sheng_charge_safety_init(ShengChargeSafetyMonitor *m) {
+    if (!m) return;
+    uint8_t *p = (uint8_t *)m;
+    for (size_t i = 0; i < sizeof(*m); ++i) p[i] = 0;
+}
+
+/* Clears progress/stall tracking across unplug or mode switches while retaining
+ * any active thermal cutout until a valid temperature reading drops to <= 41.00 C. */
+static inline void sheng_charge_safety_reset_progress(ShengChargeSafetyMonitor *m) {
+    if (!m) return;
+    m->anchor_ms = 0;
+    m->anchor_mah = 0;
+    m->anchor_cap_x100 = 0;
+    m->latest_delta_mah = 0;
+    m->anchor_valid = 0;
+    m->anchor_has_mah = 0;
+    m->anchor_has_cap = 0;
+    m->stalled = 0;
+    m->guard_state = m->thermal_cutout == 2u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_POST_HV
+                   : m->thermal_cutout == 1u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_PRE_HV
+                                             : (uint8_t)SHENG_CHARGE_GUARD_OK;
+}
+
+static inline void sheng_charge_safety_check_temp(ShengChargeSafetyMonitor *m,
+                                                  int adapter_verified,
+                                                  int temp_valid,
+                                                  int32_t temp_c_x100) {
+    if (!m) return;
+    if (temp_valid && temp_c_x100 >= -4000 && temp_c_x100 <= 9000) {
+        m->last_temp_c_x100 = temp_c_x100;
+        if (m->thermal_cutout != 0u) {
+            if (temp_c_x100 <= SHENG_CHARGE_HV_RESUME_TEMP_C_X100) {
+                m->thermal_cutout = 0u;
+                m->anchor_valid = 0u;
+            }
+        } else if (adapter_verified) {
+            if (temp_c_x100 >= SHENG_CHARGE_HV_ACTIVE_CUTOUT_TEMP_C_X100) {
+                m->thermal_cutout = 2u;
+                m->thermal_trips++;
+                m->anchor_valid = 0u;
+                m->stalled = 0u;
+            }
+        } else {
+            if (temp_c_x100 >= SHENG_CHARGE_HV_ENTRY_MAX_TEMP_C_X100) {
+                m->thermal_cutout = 1u;
+                m->thermal_trips++;
+                m->anchor_valid = 0u;
+                m->stalled = 0u;
+            }
+        }
+    }
+    m->guard_state = m->thermal_cutout == 2u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_POST_HV
+                   : m->thermal_cutout == 1u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_PRE_HV
+                   : m->stalled              ? (uint8_t)SHENG_CHARGE_GUARD_STALLED
+                                             : (uint8_t)SHENG_CHARGE_GUARD_OK;
+}
+
+/* Evaluates pre-/post-HV thermal cutout hysteresis and sustained gauge/capacity-rise
+ * verification (guarding against false-success states where adapter_verified=1 and
+ * IsCharging=Yes coexist with trickle current like +74 mA and a flat fuel gauge). */
+static inline uint32_t sheng_charge_safety_evaluate(ShengChargeSafetyMonitor *m,
+                                                    int external,
+                                                    int charging,
+                                                    int adapter_verified,
+                                                    int percent,
+                                                    int temp_valid,
+                                                    int32_t temp_c_x100,
+                                                    int mah_valid,
+                                                    int32_t raw_mah,
+                                                    int cap_valid,
+                                                    int32_t cap_x100,
+                                                    int current_valid,
+                                                    int32_t current_ma,
+                                                    uint64_t now_ms) {
+    if (!m) return SHENG_CHARGE_GUARD_OK;
+    sheng_charge_safety_check_temp(m, adapter_verified, temp_valid, temp_c_x100);
+    if (!external || m->thermal_cutout != 0u || !adapter_verified ||
+        percent >= SHENG_CHARGE_STALL_TAPER_PERCENT) {
+        m->anchor_valid = 0u;
+        m->anchor_has_mah = 0u;
+        m->anchor_has_cap = 0u;
+        m->latest_delta_mah = 0;
+        m->stalled = 0u;
+        m->guard_state = m->thermal_cutout == 2u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_POST_HV
+                       : m->thermal_cutout == 1u ? (uint8_t)SHENG_CHARGE_GUARD_THERMAL_PRE_HV
+                                                 : (uint8_t)SHENG_CHARGE_GUARD_OK;
+        return m->guard_state;
+    }
+
+    if (!m->anchor_valid) {
+        m->anchor_valid = 1u;
+        m->anchor_ms = now_ms;
+        m->anchor_has_mah = (uint8_t)(mah_valid != 0);
+        m->anchor_mah = mah_valid ? raw_mah : 0;
+        m->anchor_has_cap = (uint8_t)(cap_valid != 0);
+        m->anchor_cap_x100 = cap_valid ? cap_x100 : 0;
+        m->latest_delta_mah = 0;
+    } else {
+        if (mah_valid && !m->anchor_has_mah) {
+            m->anchor_has_mah = 1u;
+            m->anchor_mah = raw_mah;
+        }
+        if (cap_valid && !m->anchor_has_cap) {
+            m->anchor_has_cap = 1u;
+            m->anchor_cap_x100 = cap_x100;
+        }
+        const int32_t d_mah = (mah_valid && m->anchor_has_mah) ? (raw_mah - m->anchor_mah) : 0;
+        const int32_t d_cap = (cap_valid && m->anchor_has_cap) ? (cap_x100 - m->anchor_cap_x100) : 0;
+        m->latest_delta_mah = d_mah;
+
+        if (d_mah >= SHENG_CHARGE_STALL_MIN_DELTA_MAH ||
+            d_cap >= SHENG_CHARGE_STALL_MIN_DELTA_CAP_X100) {
+            m->anchor_ms = now_ms;
+            if (mah_valid) {
+                m->anchor_has_mah = 1u;
+                m->anchor_mah = raw_mah;
+            }
+            if (cap_valid) {
+                m->anchor_has_cap = 1u;
+                m->anchor_cap_x100 = cap_x100;
+            }
+            m->stalled = 0u;
+        } else {
+            const uint64_t elapsed = now_ms >= m->anchor_ms ? (now_ms - m->anchor_ms) : 0u;
+            const int low_current = !charging ||
+                                    (current_valid && current_ma < SHENG_CHARGE_STALL_LOW_CURRENT_MA);
+            const int frozen_gauge = (m->anchor_has_mah || m->anchor_has_cap) &&
+                                     elapsed >= (uint64_t)SHENG_CHARGE_STALL_WINDOW_MS * 2u;
+            if ((low_current && elapsed >= (uint64_t)SHENG_CHARGE_STALL_WINDOW_MS) || frozen_gauge) {
+                if (!m->stalled) {
+                    m->stalled = 1u;
+                    m->stall_trips++;
+                }
+            }
+        }
+    }
+    m->guard_state = m->stalled ? (uint8_t)SHENG_CHARGE_GUARD_STALLED
+                                : (uint8_t)SHENG_CHARGE_GUARD_OK;
+    return m->guard_state;
 }
 
 static inline void sheng_charge_ucsi_plan_init(ShengChargeUcsiPlan *plan,
@@ -405,7 +648,21 @@ static inline size_t sheng_charge_format_diag(const ShengChargeDiagSnapshot *s,
     at = sheng_charge_append_i32(buf, at, cap, s->bus_mv);
     at = sheng_charge_append_str(buf, at, cap, "mV/");
     at = sheng_charge_append_i32(buf, at, cap, s->bus_ma_total);
-    at = sheng_charge_append_str(buf, at, cap, "mA io=");
+    at = sheng_charge_append_str(buf, at, cap, "mA guard=");
+    at = sheng_charge_append_str(buf, at, cap, sheng_charge_guard_name(s->guard_state));
+    at = sheng_charge_append_str(buf, at, cap, "(t=");
+    at = sheng_charge_append_i32(buf, at, cap, s->batt_temp_c_x100);
+    at = sheng_charge_append_str(buf, at, cap, ",dmah=");
+    at = sheng_charge_append_i32(buf, at, cap, s->stall_delta_mah);
+    at = sheng_charge_append_str(buf, at, cap, ",cur=");
+    at = sheng_charge_append_i32(buf, at, cap, s->batt_current_ma);
+    at = sheng_charge_append_str(buf, at, cap, ",th=");
+    at = sheng_charge_append_u32(buf, at, cap, s->thermal_trips);
+    at = sheng_charge_append_str(buf, at, cap, ",st=");
+    at = sheng_charge_append_u32(buf, at, cap, s->stall_trips);
+    at = sheng_charge_append_str(buf, at, cap, ",u33=");
+    at = sheng_charge_append_u32(buf, at, cap, s->usb_set_blocked);
+    at = sheng_charge_append_str(buf, at, cap, ") io=");
     at = sheng_charge_append_u32(buf, at, cap, s->reads);
     at = sheng_charge_append_str(buf, at, cap, "/");
     at = sheng_charge_append_u32(buf, at, cap, s->writes);

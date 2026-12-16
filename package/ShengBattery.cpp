@@ -112,9 +112,18 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t ucsiStarted = 0, ucsiDeferrals = 0;
     uint32_t chargeAuthMode = SHENG_CHARGE_AUTH_AUTO;
     int32_t effectiveOnline = 0, effectiveType = 0;
+    ShengChargeSafetyMonitor safety = {};
+    int32_t lastPublishedCurrentMa = 0;
 
     void evaluateChargeSource(bool fromUcsi, uint32_t ucsiStatus) {
         const uint64_t now = chargeNowMs();
+        const int bmTempValid = ((bm.valid >> BmTemperature) & 1u) &&
+                                bm.value[BmTemperature] >= -4000 && bm.value[BmTemperature] <= 9000;
+        if (bmTempValid) {
+            const int bmPdVerified = ((bm.valid >> BmPdVerified) & 1u) && bm.value[BmPdVerified] != 0;
+            sheng_charge_safety_check_temp(
+                &safety, (auth.adapter_verified != 0 || bmPdVerified) ? 1 : 0, 1, bm.value[BmTemperature]);
+        }
         const int bmOnlineValid = (int)((bm.valid >> BmUsbOnline) & 1u);
         const int bmAdapterValid = (int)((bm.valid >> BmUsbAdapter) & 1u);
         const int bmUsbTypeValid = (int)((bm.valid >> BmUsbType) & 1u);
@@ -129,7 +138,9 @@ class ShengBattery : public IOPMPowerSource {
             auth.online, &decision);
         effectiveOnline = decision.online;
         effectiveType = decision.usb_type;
-        sheng_charge_auth_observe(&auth, decision.online, decision.usb_type, now);
+        const int gatedUsbType = safety.thermal_cutout ? 0 : decision.usb_type;
+        sheng_charge_auth_observe(&auth, decision.online, gatedUsbType, now);
+        if (safety.thermal_cutout) authTimer->cancelTimeout();
     }
 
     bool observeCable() {
@@ -141,6 +152,7 @@ class ShengBattery : public IOPMPowerSource {
                 cableKnown ? 1 : 0, cableGeneration, generation, status, auth.online);
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
             if (shouldReconnect) {
+                sheng_charge_safety_reset_progress(&safety);
                 sheng_charge_auth_reconnect(&auth, now);
                 authTimer->cancelTimeout();
             }
@@ -253,6 +265,32 @@ class ShengBattery : public IOPMPowerSource {
     void publish() {
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        lastPublishedCurrentMa = s.current_ma;
+        const int bmPdVerified = ((bm.valid >> BmPdVerified) & 1u) && bm.value[BmPdVerified] != 0;
+        const int adapterVerified = (auth.adapter_verified != 0) || bmPdVerified;
+        const int capValid = (int)((bm.valid >> BmCapacity) & 1u);
+        const int curValid = (int)((bm.valid >> BmCurrent) & 1u);
+        sheng_charge_safety_evaluate(
+            &safety,
+            s.external,
+            s.charging,
+            adapterVerified ? 1 : 0,
+            s.percent,
+            s.temperature_valid,
+            s.temperature,
+            s.raw_mah > 0 ? 1 : 0,
+            s.raw_mah,
+            capValid,
+            capValid ? bm.value[BmCapacity] : 0,
+            curValid,
+            s.current_ma,
+            chargeNowMs());
+        if (s.external && (safety.thermal_cutout || safety.stalled)) {
+            int liveMa = ((bm.valid >> BmUsbCurrent) & 1u) ? bm.value[BmUsbCurrent] / 1000 : s.adapter_ma;
+            if (liveMa < 0) liveMa = -liveMa;
+            const int liveWatts = (int)(((int64_t)s.adapter_mv * liveMa + 500000) / 1000000);
+            if (liveWatts >= 0 && liveWatts < s.adapter_watts) s.adapter_watts = liveWatts;
+        }
         setBatteryInstalled(s.present);
         if (s.external_known) {
             setExternalConnected(s.external);
@@ -271,6 +309,7 @@ class ShengBattery : public IOPMPowerSource {
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
         number("InstantAmperage", s.current_ma);
+        number("UniXNUChargeGuard", safety.guard_state);
         if (s.temperature_valid) number("Temperature", s.temperature);
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
@@ -358,6 +397,13 @@ class ShengBattery : public IOPMPowerSource {
         const int32_t p1 = (auth.diagnostic_valid & (1u << ChargePump1Current)) ? auth.diagnostic[ChargePump1Current] : 0;
         const int32_t p2 = (auth.diagnostic_valid & (1u << ChargePump2Current)) ? auth.diagnostic[ChargePump2Current] : 0;
         snap.bus_ma_total = ((auth.diagnostic_valid >> ChargePump1Current) & 3u) ? (p1 + p2) : -1;
+        snap.guard_state = safety.guard_state;
+        snap.thermal_trips = safety.thermal_trips;
+        snap.stall_trips = safety.stall_trips;
+        snap.usb_set_blocked = bm.usb_set_blocked;
+        snap.batt_temp_c_x100 = safety.last_temp_c_x100;
+        snap.stall_delta_mah = safety.latest_delta_mah;
+        snap.batt_current_ma = lastPublishedCurrentMa;
         sheng_charge_seqlock_write(&gChargeDiagLock, &snap);
     }
     void applyPendingAuthMode() {
@@ -368,6 +414,7 @@ class ShengBattery : public IOPMPowerSource {
         __atomic_store_n(&gChargeAuthModeApplied, wanted, __ATOMIC_RELEASE);
         authTimer->cancelTimeout();
         request->cancelTimeout();
+        sheng_charge_safety_reset_progress(&safety);
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
         sheng_charge_auth_set_strict_host_role(&auth, wanted == SHENG_CHARGE_AUTH_STRICT_DRP);
         if (wasUp) {
@@ -398,6 +445,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->request->cancelTimeout();
                 self->authTimer->cancelTimeout();
                 sheng_battmgr_init(&self->bm);
+                sheng_charge_safety_init(&self->safety);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -427,6 +475,7 @@ class ShengBattery : public IOPMPowerSource {
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                sheng_charge_safety_init(&self->safety);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -468,6 +517,7 @@ class ShengBattery : public IOPMPowerSource {
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
                 if (self->usbDisconnected) {
+                    sheng_charge_safety_reset_progress(&self->safety);
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
                 }
@@ -501,6 +551,7 @@ class ShengBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
+        sheng_charge_safety_init(&safety);
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;

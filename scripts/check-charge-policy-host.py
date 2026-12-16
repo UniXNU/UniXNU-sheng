@@ -202,7 +202,9 @@ int main(void) {
     struct sysctl_req dget = {NULL, 0, text, sizeof(text), 0};
     assert(test_call_unixnu_charge_diag(&dget) == 0);
     assert(dget.oldidx == strlen(text) + 1);
-    assert(strstr(text, "mode=strict(2)") != NULL && strstr(text, "pd=0x2717/0x12345678(pdo2=0x0)") != NULL);
+    assert(strstr(text, "mode=strict(2)") != NULL &&
+           strstr(text, "pd=0x2717/0x12345678(pdo2=0x0)") != NULL &&
+           strstr(text, "guard=ok(") != NULL);
 
     char crow[352];
     snprintf(crow, sizeof(crow), "[charge policy] %s", text);
@@ -227,6 +229,7 @@ size_t probe_charge_policy(const ShengChargeDiagSnapshot *s, char *b, size_t c) 
 ''', encoding='utf-8')
         for target in ('arm64-apple-macos27.0', 'arm64-apple-ios27.0'):
             for src, obj_name in ((PACKAGE / 'ShengChargeAuth.c', f'auth_{target}.o'),
+                                  (PACKAGE / 'ShengBattmgr.c', f'battmgr_{target}.o'),
                                   (probe_c, f'policy_{target}.o')):
                 obj = tmp / obj_name
                 subprocess.run([
@@ -238,7 +241,30 @@ size_t probe_charge_policy(const ShengChargeDiagSnapshot *s, char *b, size_t c) 
                 ], check=True)
                 magic = int.from_bytes(obj.read_bytes()[:4], 'little')
                 assert magic == 0xfeedfacf, f'Expected 64-bit Mach-O magic 0xfeedfacf, got {magic:#x}'
-        print('PASS freestanding arm64-apple-macos27.0 & arm64-apple-ios27.0 Mach-O (-mgeneral-regs-only): 4 objects')
+        print('PASS freestanding arm64-apple-macos27.0 & arm64-apple-ios27.0 Mach-O (-mgeneral-regs-only): 6 objects')
+
+        clangxx = shutil.which('clang++')
+        linux_charge = PACKAGE / 'linux-log/charge.cpp'
+        if clangxx and linux_charge.is_file():
+            sha_dir = ROOT.parent / 'UniXNU/drivers/Adreno740'
+            inc_dir = sha_dir if (sha_dir / 'NativeAdrenoSha256.h').is_file() else tmp
+            if inc_dir == tmp:
+                (tmp / 'NativeAdrenoSha256.h').write_text(
+                    '#include <stddef.h>\n#include <stdint.h>\n'
+                    'struct NativeAdrenoSha256 { static void hash(const void *, size_t, uint8_t[32]); };\n',
+                    encoding='utf-8')
+            elf_obj = tmp / 'linux_charge_aarch64.o'
+            subprocess.run([
+                clangxx, '--target=aarch64-linux-gnu', '-std=c++17',
+                '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pie',
+                '-nostdinc', '-fno-exceptions', '-fno-rtti',
+                '-isystem', str(Path(subprocess.check_output([clang, '-print-resource-dir'], text=True).strip()) / 'include'),
+                '-I', str(inc_dir), '-I', str(PACKAGE), '-I', str(PACKAGE / 'linux-log'),
+                '-Wall', '-Wextra', '-Werror', '-Os',
+                '-c', str(linux_charge), '-o', str(elf_obj)
+            ], check=True)
+            assert elf_obj.read_bytes()[:4] == b'\x7fELF', 'Expected ELF64 object for aarch64-linux-gnu charge.cpp'
+            print('PASS freestanding aarch64-linux-gnu ELF64 compile of linux-log/charge.cpp')
 
     # Phase 5: Battery manager regression suite
     env = dict(os.environ)

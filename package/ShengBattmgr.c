@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "ShengBattmgr.h"
+#include "ShengChargePolicy.h"
 
 /* Battery properties as this board's firmware numbers them (one more after charge control limit max than the common list): status 0,
  * health 1, present 2, charge type 3, capacity 4 (hundredths of a percent), SOH 5, OCV 6, voltage now 7 (uV), voltage max 8, current
@@ -119,14 +120,19 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
-        header(out, SHENG_BATTMGR_OP_USB_SET);
-        put32(out + 12, 0);
-        put32(out + 16, 5);  /* input current limit */
-        put32(out + 20, b->limit_due);
-        b->limit_in_flight = b->limit_due;
-        b->limit_due = 0;
-        b->limit_tries++;
-        return SHENG_BATTMGR_REQUEST_BYTES;
+        if (!sheng_charge_usb_set_allowed(SHENG_USB_PROP_INPUT_CURR_LIMIT, b->limit_port, b->limit_due)) {
+            b->limit_due = 0;
+            b->usb_set_blocked++;
+        } else {
+            header(out, SHENG_BATTMGR_OP_USB_SET);
+            put32(out + 12, 0);
+            put32(out + 16, SHENG_USB_PROP_INPUT_CURR_LIMIT);  /* input current limit (strictly SDP/CDP only) */
+            put32(out + 20, b->limit_due);
+            b->limit_in_flight = b->limit_due;
+            b->limit_due = 0;
+            b->limit_tries++;
+            return SHENG_BATTMGR_REQUEST_BYTES;
+        }
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
     header(out, kFields[b->cursor].opcode);
@@ -144,13 +150,18 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
     return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
 }
 
-/* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries per port type. */
+/* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries per port type.
+ * Never schedule 0x33 writes outside sheng_charge_usb_set_allowed() (SDP <= 3.0 A, CDP <= 1.5 A; zero PD/HV/type writes). */
 static void check_limit(ShengBattmgr *b)
 {
     const int port = (b->valid >> BmUsbAdapter) & 1 ? b->value[BmUsbAdapter] : (b->valid >> BmUsbType) & 1 ? b->value[BmUsbType] : 0;
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
+    if (!sheng_charge_usb_set_allowed(SHENG_USB_PROP_INPUT_CURR_LIMIT, port, want)) {
+        b->usb_set_blocked++;
+        return;
+    }
     if ((b->valid >> BmUsbLimit) & 1 && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
     b->limit_due = want;
 }

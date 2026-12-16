@@ -52,7 +52,7 @@ typedef struct {
      * (the firmware's, or -60 timed out) */
     uint32_t sdp_limit_ua;
     int32_t limit_port;
-    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
+    uint32_t limit_due, limit_in_flight, limit_tries, limit_sets, usb_set_blocked;
     int32_t limit_result;
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
