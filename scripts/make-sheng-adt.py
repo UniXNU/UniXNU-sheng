@@ -75,7 +75,7 @@ def main():
     parser.add_argument('--dram-size', type=lambda value: int(value, 0), required=True,
                         help='Actual observed DRAM size, e.g. 0x230000000')
     parser.add_argument('--owned-memory-size', type=lambda value: int(value, 0), default=None,
-                        help='Explicit DarwinBoot contiguous window request, 256 MiB..8 GiB in 2 MiB steps')
+                        help='Explicit DarwinBoot contiguous window request, 256 MiB..10 GiB in 2 MiB steps')
     parser.add_argument('--owned-memory-excluded-ranges', type=int, default=None,
                         help='Size, in ranges, of the /chosen/darwinboot-memory-excluded table DarwinBoot fills with the parts of the '
                              'window the kernel must not use; the window may then span gaps between DRAM banks. Only for a kernel that reads it')
@@ -107,9 +107,9 @@ def main():
     if args.unique_chip_id is not None and not (0 < args.unique_chip_id < 1 << 64 and 0 < args.chip_id < 1 << 32):
         parser.error('--unique-chip-id must fit 8 bytes and --chip-id 4 bytes, both nonzero')
     if args.owned_memory_size is not None and (
-            not 0x10000000 <= args.owned_memory_size <= 0x200000000
+            not 0x10000000 <= args.owned_memory_size <= 0x280000000
             or args.owned_memory_size % 0x200000):
-        parser.error('Owned memory must be 256 MiB to 8 GiB, aligned to 2 MiB')
+        parser.error('Owned memory must be 256 MiB to 10 GiB, aligned to 2 MiB')
     if args.owned_memory_excluded_ranges is not None and not 1 <= args.owned_memory_excluded_ranges <= 4096:
         parser.error('--owned-memory-excluded-ranges: a table size of 1 to 4096 ranges')
 
