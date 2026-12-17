@@ -1779,6 +1779,11 @@ extern "C" void sheng_wifi_probe(void) {
 // arbiter's observer channel. [0] SID + 1 (0 none found), [1] samples; then per page five words: SID<<24 | page<<16 | type<<8 | subtype,
 // registers 0x06-0x09, 0x0a-0x0d, 0x40-0x43, 0x44-0x47 (first register in the low byte; 0xee = not readable).
 extern "C" {volatile uint32_t native_charger_pmic[2 + 5 * 7];}
+// Why a sample produced no rows: [0] calls, [1] pmicOpen returned true, [2] arbiter version, [3] APID count,
+// [4] SIDs with page 0x29, [5] those with page 0x2b, [6] those with both, [7] chosen SID (0 none).
+extern "C" {volatile uint32_t native_charger_pmic_diag[8];}
+// Additional Type-C registers for diagnostics: 0x48-0x4b, 0x4c-0x4f, 0x50-0x53, 0x5c-0x5f, 0x60-0x63, 0x70-0x73.
+extern "C" {volatile uint32_t native_charger_typec_extra[6];}
 // The PMIC's real-time clock (PMK8550, SID 0, peripheral 0x61, as Linux's qcom,pmk8350-rtc reads it): [0] 1 when read, [1] the control
 // register 0x46 (bit 7 enabled), [2] the seconds counter at 0x48-0x4b. Whether the counter is wall time or only counts since some
 // power-on decides how a real-time clock service can use it.
@@ -1791,15 +1796,33 @@ extern "C" void sheng_charger_pmic_sample(void)
 {
     static const uint8_t pages[7] = {0x11, 0x26, 0x27, 0x28, 0x29, 0x2b, 0x2c};
     Pmic &p = gPmic;
-    if (!pmicOpen(p)) return;
+    native_charger_pmic_diag[0] = native_charger_pmic_diag[0] + 1;
+    if (!pmicOpen(p)) {native_charger_pmic_diag[1] = 0; return;}
+    native_charger_pmic_diag[1] = 1;
+    native_charger_pmic_diag[2] = p.core.va[0];
+    native_charger_pmic_diag[3] = p.apids;
     int owner = -1;
     uint32_t sid = native_charger_pmic[0];
     if (!sid) {
-        for (uint32_t candidate = 0; candidate < 16 && !sid; ++candidate)
-            if (pmicApid(p, candidate << 8 | 0x29, &owner) >= 0 && pmicApid(p, candidate << 8 | 0x2b, &owner) >= 0) sid = candidate + 1;
-        if (!sid) return;
+        // The candidate is the SPMI slave id (0..15). A match on the page numbers alone is not unique: SID 0
+        // matched both pages too (2026-12-16: m29=mboth=0x81). The DTS puts the PM8550B charger (USB input
+        // 0x29, Type-C 0x2b) at SID 7, so prefer that one; else take the lowest match.
+        uint32_t m29 = 0, m2b = 0, mboth = 0;
+        for (uint32_t candidate = 0; candidate < 16; ++candidate) {
+            const int a29 = pmicApid(p, candidate << 8 | 0x29, &owner);
+            const int a2b = pmicApid(p, candidate << 8 | 0x2b, &owner);
+            if (a29 >= 0) m29 |= 1u << candidate;
+            if (a2b >= 0) m2b |= 1u << candidate;
+            if (a29 >= 0 && a2b >= 0) mboth |= 1u << candidate;
+        }
+        native_charger_pmic_diag[4] = m29;
+        native_charger_pmic_diag[5] = m2b;
+        native_charger_pmic_diag[6] = mboth;
+        if (!mboth) return;
+        sid = (mboth & (1u << 7)) ? 8 : (uint32_t)__builtin_ctz(mboth) + 1;
         native_charger_pmic[0] = sid;
     }
+    native_charger_pmic_diag[7] = sid;
     for (unsigned k = 0; k < sizeof pages; ++k) {
         volatile uint32_t *out = native_charger_pmic + 2 + 5 * k;
         const int apid = pmicApid(p, (sid - 1) << 8 | pages[k], &owner);
@@ -1819,6 +1842,21 @@ extern "C" void sheng_charger_pmic_sample(void)
         }
     }
     native_charger_pmic[1] = native_charger_pmic[1] + 1;
+    const int typecApid = pmicApid(p, (sid - 1) << 8 | 0x2b, &owner);
+    if (typecApid >= 0) {
+        static const uint8_t starts[6] = {0x48, 0x4c, 0x50, 0x5c, 0x60, 0x70};
+        for (unsigned w = 0; w < 6; ++w) {
+            uint32_t word = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+                uint8_t v = 0xee;
+                br_read8(p.obs.va, &p.arb, typecApid, (uint8_t)(starts[w] + i), &v);
+                word |= (uint32_t)v << (8 * i);
+            }
+            native_charger_typec_extra[w] = word;
+        }
+    } else {
+        for (unsigned w = 0; w < 6; ++w) native_charger_typec_extra[w] = 0xeeeeeeeeu;
+    }
     const int rtc = pmicApid(p, 0x061, &owner);
     if (rtc >= 0) {
         uint8_t control = 0, b[4] = {0, 0, 0, 0};

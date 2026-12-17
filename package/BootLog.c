@@ -268,6 +268,8 @@ extern volatile uint32_t native_legacy_surfaces[14] __attribute__((weak_import))
 extern volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_center_half[2] __attribute__((weak_import));
 extern volatile uint32_t native_charger_pmic[2 + 5 * 7] __attribute__((weak_import));
+extern volatile uint32_t native_charger_pmic_diag[8] __attribute__((weak_import));
+extern volatile uint32_t native_charger_typec_extra[6] __attribute__((weak_import));
 extern void sheng_charger_pmic_sample(void) __attribute__((weak_import));
 extern void sheng_thermal_sample(void) __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
@@ -2192,6 +2194,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     LOG_AT("charger pmic");
     if (&sheng_charger_pmic_sample && &native_charger_pmic) {
       sheng_charger_pmic_sample();
+      // diagnostics for a missing row: map success, arbiter version/APIDs, candidate PPID hits, chosen SID
+      if (&native_charger_pmic_diag) {
+        const volatile uint32_t *d = native_charger_pmic_diag;
+        snprintf(row, sizeof row, "[pmic diag] calls=%u mapped=%u ver=%x apids=%u m29=%x m2b=%x mboth=%x sid=%u",
+                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        at = put(out, at, cap, row, sizeof row);
+      }
       if (native_charger_pmic[0]) {
         if (&native_pmic_rtc && native_pmic_rtc[0]) {
           snprintf(row, sizeof row, "[pmic rtc] control=%02x seconds=%u", native_pmic_rtc[1], native_pmic_rtc[2]);
@@ -2207,6 +2216,12 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
           if (!w[0]) continue;
           snprintf(row, sizeof row, "[pmic chg] s%x p%02x t%02x/%02x st %08x %08x cfg %08x %08x", w[0] >> 24, (w[0] >> 16) & 0xff, (w[0] >> 8) & 0xff,
                    w[0] & 0xff, w[1], w[2], w[3], w[4]);
+          at = put(out, at, cap, row, sizeof row);
+        }
+        if (&native_charger_typec_extra) {
+          const volatile uint32_t *e = native_charger_typec_extra;
+          snprintf(row, sizeof row, "[pmic typec] extra 48=%08x 4c=%08x 50=%08x 5c=%08x 60=%08x 70=%08x",
+                   e[0], e[1], e[2], e[3], e[4], e[5]);
           at = put(out, at, cap, row, sizeof row);
         }
       }
@@ -2814,6 +2829,11 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"touch", LogInput}, {"hid", LogInput},
   {"video", LogVideo},
   {"thermal", LogPower}, {"board clock", LogPower}, {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
+  // [pmic chg] / [pmic rtc] / [pmic diag] / [pmic typec] belong to the power log; without this they fall to LogSys and log-power=1 alone drops them.
+  {"pmic", LogPower},
+  // the [usb ...] diagnostic rows are emitted unconditionally; put them in the power group so log-power=1 shows them
+  // without enabling the whole LogSys group (log-sys=1 hanging the boot is under investigation 2026-12-16).
+  {"usb", LogPower},
 };
 static unsigned log_tag_group(const char *tag) {
   for (unsigned i = 0; i < sizeof log_tags / sizeof log_tags[0]; ++i)
