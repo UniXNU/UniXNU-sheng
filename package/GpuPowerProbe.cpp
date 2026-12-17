@@ -564,8 +564,13 @@ __attribute__((noinline)) int ringMmioGuarded(bool isWrite, uint32_t reg, uint32
     return 0;
 }
 int ringWrite(void *, uint32_t reg, uint32_t value) {
-    if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) return ringMmioIfpc(true, reg, value, nullptr);
-    return ringMmioGuarded(true, reg, value, nullptr);
+    const int rc = (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u)
+        ? ringMmioIfpc(true, reg, value, nullptr)
+        : ringMmioGuarded(true, reg, value, nullptr);
+    if (rc == 0 && reg == A740_CP_RB_WPTR) {
+        if (__builtin_expect(__atomic_load_n(&gGpuIrqMasked, __ATOMIC_RELAXED) != 0u, 0)) unmaskGpuIrqPaired();
+    }
+    return rc;
 }
 int ringRead(void *, uint32_t reg, uint32_t *value) {
     if (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u) return ringMmioIfpc(false, reg, 0u, value);
@@ -594,6 +599,13 @@ extern "C" {volatile uint32_t native_gpu_preempt[8];}
 // [5] GMU AHB_FENCE_STATUS, [6] Ring0 DRAM shadow rptr, [7] Ring0 DRAM completed fence.
 extern "C" {volatile uint32_t native_gpu_fault_irq[8];}
 extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) __attribute__((weak));
+extern "C" void boot_log_flush_now(void) __attribute__((weak));
+static volatile uint32_t gGpuIrqMasked;
+static volatile uint32_t gGpuUserPublished;
+static inline void flushBootLogNow() {
+    if (&boot_log_flush_now) boot_log_flush_now();
+}
+static inline void unmaskGpuIrqPaired();
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));   // NativeAdrenoPublish.cpp: asks for the completion pass
 // The ring, memptrs and lists are Normal non-cacheable on both sides (GPU PTE MAIR 0, CPU write-combine): no cache
@@ -1004,8 +1016,18 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
         strlcpy(reinterpret_cast<char *>(&values[1]), smmuText, sizeof(values) - sizeof(values[0]));
         native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
     }
+    flushBootLogNow();
 }
 static uint32_t gBlockedIrqStreak;
+static inline void unmaskGpuIrqPaired() {
+    if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_ACQUIRE) == 0u) return;
+    if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) return;
+    gBlockedIrqStreak = 0u;
+    if (__atomic_exchange_n(&gGpuIrqMasked, 0u, __ATOMIC_ACQ_REL) != 0u &&
+        gIrqAttached && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(332u, false);
+    }
+}
 static void recordFaultIrqBlocked(uint32_t sentinel) {
     const uint32_t drops = native_gpu_ifpc[8] + 1u;
     native_gpu_ifpc[8] = drops;
@@ -1014,6 +1036,7 @@ static void recordFaultIrqBlocked(uint32_t sentinel) {
     if (streak >= 4u && armcpu_spi_mask) {
         // SPI 332 is level-triggered; once GX/AHB stays fenced/collapsed across 4 consecutive
         // deliveries, mask it in GICD so EL1 does not livelock re-entering gpuIrq() before logs flush.
+        __atomic_store_n(&gGpuIrqMasked, 1u, __ATOMIC_RELEASE);
         (void)armcpu_spi_mask(332u, true);
     }
     if (!gFaultIrqEnabled || drops > 4u) return;
@@ -2234,8 +2257,18 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
             strlcpy(reinterpret_cast<char *>(&values[1]), smmuText, sizeof(values) - sizeof(values[0]));
             native_gpu_trace_record(65u /* GpuTraceProblem */, 0, values, 12);
         }
+        if (gate.gx_readable) {
+            (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+            (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
+            unmaskGpuIrqPaired();
+        }
+        flushBootLogNow();
         return st;
     }
+
+    IOLog("[adreno recovery] gpuRestart pre-reset v=%u gx=%x ahb=%x fc=%x c=%u\n",
+          unsigned(gate.verdict), gate.gx_status, gate.ahb_status, gate.fence_ctrl, completed);
+    flushBootLogNow();
 
     auto fail = [&](uint32_t step, IOReturn status) {
         r[1] = step; r[2] = uint32_t(status);
@@ -2245,6 +2278,13 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         ifpcSetFlag(kIfpcFlagRecovering, false);
         native_gpu_ifpc[1] = 0u;
         if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
+        if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) == 0) {
+            (void)ringWrite(nullptr, A740_RBBM_INT_0_MASK, 0x33d283c2u & ~kGpuFaultIrqMask);
+            (void)ringWrite(nullptr, A740_RBBM_INT_CLEAR_CMD, ~0u);
+            unmaskGpuIrqPaired();
+        }
+        IOLog("[adreno recovery] gpuRestart fail step=%u st=%x c=%u\n", step, uint32_t(status), completed);
+        flushBootLogNow();
         return status ? status : kIOReturnIOError;
     };
     gpuWr(A740_CP_SQE_CNTL, 3);
@@ -2256,6 +2296,8 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     gpuWr(A740_RBBM_SW_RESET_CMD, 0); (void)gpuRd(A740_RBBM_SW_RESET_CMD); IODelay(1);
     r[3] = gpuRd(A740_RBBM_STATUS);
     gpuHwInit(true);
+    IOLog("[adreno recovery] gpuRestart post-hwinit rbbm=%x c=%u\n", r[3], completed);
+    flushBootLogNow();
     status = ring->restart(completed);
     if (status) return fail(3, status);
     gpuWr64(A740_CP_BV_RB_RPTR_ADDR, gGpuBuffers[2].iova + 8);
@@ -2282,7 +2324,10 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     ifpcSetFlag(kIfpcFlagRecovering, false);
     if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
     gBlockedIrqStreak = 0u;
+    __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
     if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
+    IOLog("[adreno recovery] gpuRestart done rbbm=%x c=%u\n", r[3], completed);
+    flushBootLogNow();
     return kIOReturnSuccess;
 }
 void gpuStart() {
@@ -2413,6 +2458,7 @@ void gpuStart() {
         setRow(5, "P start");
         if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);
         publishAndWrapperTest(selftest);
+        __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);
         if (bootArg("gpu-metal", 0) == 1) publishMetal();
         if (ifpcFlag(kIfpcFlagWanted) && gPreemptWanted && bootArg("gpu-perf", 0) != 1) {
             static const char kArgIfpcKeepalive[] GP_RO_CONST = "gpu-ifpc-load-keepalive";
@@ -2849,6 +2895,8 @@ void heartbeat() {
     // Row 4 from now on: seconds since the run ended, GX state, and (only with GX on) the GPU status words, so a photo
     // tells a live kernel from a hung one and shows whether the GPU stays idle.
     char row[64];
+    static const char kArgHbMmio[] GP_RO_CONST = "gpu-hb-mmio";
+    const bool hbMmioAllowed = bootArg(kArgHbMmio, 0) != 0;
     for (unsigned t = 0;; t += 2) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
             IOSleep(200);
@@ -2856,7 +2904,9 @@ void heartbeat() {
         }
         uint32_t info = 0;
         gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
-        const bool gxSafe = !ifpcFlag(kIfpcFlagWanted) && gxOn() && gmuAhbClean() &&
+        const bool userPublished = __atomic_load_n(&gGpuUserPublished, __ATOMIC_ACQUIRE) != 0u;
+        const bool gxSafe = (!userPublished || hbMmioAllowed) &&
+                            !ifpcFlag(kIfpcFlagWanted) && gxOn() && gmuAhbClean() &&
                             native_gpu_fault_irq[0] == 0u && native_gpu_restart[1] == 0u;
         if (gxSafe && gpuRd(A740_CP_RB_RPTR) != gpuRd(A740_CP_RB_WPTR)) {
             // The ring is not drained: where each CP thread is (a6xx.xml A7XX: BV RB_RPTR 0xa66, IB1/IB2 base and remaining dwords
@@ -2908,12 +2958,14 @@ void heartbeat() {
             static const char kFmtHbFault[] GP_RO_CONST = "H%u flt#%u st=%x gx=%x ahb=%x r0=%x/%x";
             snprintf(row, sizeof row, kFmtHbFault, t, native_gpu_fault_irq[0], native_gpu_fault_irq[1],
                      native_gpu_fault_irq[3], native_gpu_fault_irq[5], native_gpu_fault_irq[6], native_gpu_fault_irq[7]);
-        } else if (ifpcFlag(kIfpcFlagWanted)) {
+        } else if (ifpcFlag(kIfpcFlagWanted) || userPublished) {
             uint32_t gxSt = 3u;
             gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gxSt);
             const volatile uint32_t *mem = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
             static const char kFmtHbIfpc[] GP_RO_CONST = "H%u ifpc gx%x f%x g%x q%u";
-            snprintf(row, sizeof row, kFmtHbIfpc, t, gxSt, mem ? mem[1] : 0u, info, gIrqCount);
+            static const char kFmtHbPub[] GP_RO_CONST = "H%u pub gx%x f%x g%x q%u";
+            snprintf(row, sizeof row, ifpcFlag(kIfpcFlagWanted) ? kFmtHbIfpc : kFmtHbPub,
+                     t, gxSt, mem ? mem[1] : 0u, info, gIrqCount);
         } else {
             static const char kFmtHbOff[] GP_RO_CONST = "H%u gx-off g%x";
             snprintf(row, sizeof row, kFmtHbOff, t, info);
