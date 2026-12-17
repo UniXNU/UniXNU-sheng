@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan suite for ThermalProbe, multi-source ThermalLevel fusion, IOPM notifications, and sleep gating."""
+"""Host ASan/UBSan suite for ThermalProbe, multi-source ThermalLevel fusion, IOPM notifications, and sleep/panel gating."""
 import os
 import subprocess
 import tempfile
@@ -24,6 +24,14 @@ static void set_groups(int32_t g[THERMAL_GROUPS], int32_t d0, int32_t d1, int32_
     g[THERMAL_GROUP_CPUSS] = cpuss;
     g[THERMAL_GROUP_GPU] = gpu;
     g[THERMAL_GROUP_OTHER] = other;
+}
+
+static void test_sampler_period(void) {
+    assert(thermal_sampler_period_ms(100, 1, 0) == 0);
+    assert(thermal_sampler_period_ms(100, 1, 1) == 0);
+    assert(thermal_sampler_period_ms(100, 0, 1) == 1000);
+    assert(thermal_sampler_period_ms(2000, 0, 1) == 2000);
+    assert(thermal_sampler_period_ms(100, 0, 0) == 100);
 }
 
 static void test_stats_helpers(void) {
@@ -137,7 +145,7 @@ static void test_sustained_critical_sleeping(void) {
     assert(thermal_level_step_multi(&s, &ext, g, 1, ++samples, &in) == THERMAL_LEVEL_HEAVY);
     assert(ext.sleeping == 0);
 
-    // 3. Sustained Battery >= 52 C for >= 3.0 s enters SLEEPING even when TSENS is stale.
+    // 3. Sustained Battery >= 52 C for >= 3.0 s enters SLEEPING even when TSENS is stale!
     set_groups(g, 50000, 50000, 50000, 50000, 50000, 50000);
     in.batt_mc = 52000;
     in.now_ns = 30000000000ull;
@@ -155,6 +163,7 @@ static void test_sustained_critical_sleeping(void) {
 }
 
 int main(void) {
+    test_sampler_period();
     test_stats_helpers();
     test_multisource_fusion_and_hysteresis();
     test_sustained_critical_sleeping();

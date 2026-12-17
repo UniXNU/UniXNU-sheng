@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Generated test wrapper inserts production queue methods; protocols are real, event sources are fake.
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+extern "C" {
+#include "ShengPenPower.h"
+#include "ShengBattmgr.h"
+#include "ShengChargeAuth.h"
+}
+struct OSObject {};
+struct IOTimerEventSource {
+    unsigned last=0, sets=0, cancels=0;
+    void setTimeoutMS(unsigned n) {last=n;++sets;}
+    void cancelTimeout() {++cancels;}
+};
+#define OSDynamicCast(type, value) static_cast<type *>(value)
+static uint64_t clock_ms;
+static uint64_t chargeNowMs() {return clock_ms;}
+static int32_t native_battery_stats[16];
+static int (*qcom_ucsi_data_host)()=nullptr;
+static uint32_t (*qcom_ucsi_request_data_host)(uint8_t *)=nullptr;
+static unsigned sends;
+static uint8_t sent[SHENG_CHARGE_REQUEST_BYTES];
+static int sheng_adsp_send(void *,const void *data,uint32_t size) {
+    assert(size<=sizeof sent);for(unsigned i=0;i<size;++i)sent[i]=((const uint8_t *)data)[i];++sends;return 0;
+}
+static constexpr unsigned kRequestMs=2000;
+class ShengBattery : public OSObject {
+public:
+    bool wasUp=true,penEnabled=true;
+    ShengBattmgr bm;
+    ShengChargeAuth auth;
+    ShengPenPower penPower;
+    IOTimerEventSource req,authT,penT;
+    IOTimerEventSource *request=&req,*authTimer=&authT;
+    uint8_t ucsiOut[64];void *channel=nullptr;
+    unsigned published=0;
+    ShengBattery() {sheng_battmgr_init(&bm);sheng_charge_auth_init(&auth,nullptr);pen_power_init(&penPower);}
+    void ucsiSend(uint32_t) {}
+    void publishPen() {++published;}
+    void handle(int) {pump();}
+@METHODS@
+};
+int main() {
+    clock_ms=1000;sends=0;ShengBattery p;
+    pen_power_begin(&p.penPower,clock_ms);p.pump();
+    assert(sends==1 && p.penPower.in_flight && p.req.last==500 && pen_power_u32(sent+16)==0x53);
+    sheng_battmgr_refresh(&p.bm,0);p.pump();
+    assert(sends==1 && !p.bm.in_flight); // battery refresh cannot overlap an outstanding pen request
+    clock_ms=1001;ShengBattery::penTick(&p,&p.penT);assert(sends==1 && !p.req.cancels);
+    clock_ms=7000;ShengBattery::penTick(&p,&p.penT);
+    assert(p.req.cancels==1 && p.published==1 && p.bm.in_flight && !p.penPower.in_flight && p.req.last==2000);
+    assert(pen_power_u32(sent+8)==SHENG_BATTMGR_OP_BATTERY_GET); // battery wins before next pen read
+    clock_ms=13000;ShengBattery::penTick(&p,&p.penT);
+    assert(p.req.cancels==1 && p.bm.in_flight && p.req.last==2000); // aborting a queued cycle cannot cancel battery timer
+    ShengBattery q;clock_ms=20000;pen_power_begin(&q.penPower,clock_ms);q.pump();
+    unsigned btimeout=q.bm.timeouts,atimeout=q.auth.timeouts;
+    ShengBattery::requestAction(&q,&q.req);
+    assert(q.penPower.errors==1 && q.bm.timeouts==btimeout && q.auth.timeouts==atimeout);
+    ShengBattery a;pen_power_begin(&a.penPower,clock_ms);a.auth.pending=1;unsigned before=sends;a.pump();
+    assert(sends==before && !a.penPower.in_flight);
+    ShengBattery waiting;waiting.auth.enabled=waiting.auth.online=1;waiting.auth.state=ChargeGaugeCheck;
+    waiting.auth.due_ms=clock_ms+100;pen_power_begin(&waiting.penPower,clock_ms);waiting.pump();
+    assert(waiting.penPower.in_flight && waiting.authT.last==100); // pen cannot swallow a pending auth wake timer
+    ShengBattery b;pen_power_begin(&b.penPower,clock_ms);sheng_battmgr_refresh(&b.bm,0);b.pump();
+    assert(b.bm.in_flight && !b.penPower.in_flight && b.req.last==2000);
+    ShengBattery off;off.wasUp=false;pen_power_begin(&off.penPower,clock_ms);before=sends;off.pump();
+    assert(sends==before);ShengBattery::penTick(&off,&off.penT);assert(sends==before && off.penT.last==1000);
+    puts("PASS production queue: one in flight, battery/auth priority, pen-only timeout, cancellation ownership, channel down");
+}

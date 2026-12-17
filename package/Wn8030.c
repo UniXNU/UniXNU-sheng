@@ -27,14 +27,14 @@ uint32_t wn8030_sum32(const uint8_t *bytes, uint32_t length)
     return sum;
 }
 
-static uint32_t wn8030_command_frame(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t route, uint8_t command,
-                                     const uint8_t *payload, uint8_t length)
+/* The control layout with frame byte 2 given: 0x4e for control commands, 0x4f for authentication. */
+static uint32_t pack_command(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t kind, uint8_t command, const uint8_t *payload, uint8_t length)
 {
     if (length > WN8030_COMMAND_BYTES - 9u || (length && !payload)) return 0;
     uint8_t *f = out + 1;
     out[0] = WN8030_REG_WRITE;
     zero(f, WN8030_COMMAND_BYTES);
-    f[0] = 0x32; f[2] = route; f[3] = 0x31; f[4] = 0x80; f[5] = 0x38;
+    f[0] = 0x32; f[2] = kind; f[3] = 0x31; f[4] = 0x80; f[5] = 0x38;
     f[6] = command; f[7] = length;
     for (uint32_t i = 0; i < length; ++i) f[8 + i] = payload[i];
     f[8 + length] = wn8030_sum8(f + 2, 6u + length);
@@ -43,29 +43,71 @@ static uint32_t wn8030_command_frame(uint8_t out[1 + WN8030_COMMAND_BYTES], uint
 
 uint32_t wn8030_control(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command, const uint8_t *payload, uint8_t length)
 {
-    return wn8030_command_frame(out, 0x4eu, command, payload, length);
+    return pack_command(out, 0x4e, command, payload, length);
 }
 
 uint32_t wn8030_auth_init(uint8_t out[1 + WN8030_COMMAND_BYTES])
 {
-    static const uint8_t miauth[6] = {'M', 'I', 'A', 'U', 'T', 'H'};
-    return wn8030_command_frame(out, 0x4fu, WN8030_AUTH_CMD_INIT, miauth, sizeof miauth);
+    return pack_command(out, 0x4f, WN8030_AUTH_INIT, (const uint8_t *)"MIAUTH", 6);
 }
 
-uint32_t wn8030_auth_s3t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t key_meta[WN8030_AUTH_KEY_META_BYTES],
-                          const uint8_t challenge[WN8030_AUTH_CHALLENGE_BYTES])
+uint32_t wn8030_auth_s3t1(uint8_t out[1 + WN8030_COMMAND_BYTES])
 {
-    if (!key_meta || !challenge) return 0;
-    uint8_t body[WN8030_AUTH_KEY_META_BYTES + WN8030_AUTH_CHALLENGE_BYTES];
-    for (uint32_t i = 0; i < WN8030_AUTH_KEY_META_BYTES; ++i) body[i] = key_meta[i];
-    for (uint32_t i = 0; i < WN8030_AUTH_CHALLENGE_BYTES; ++i) body[WN8030_AUTH_KEY_META_BYTES + i] = challenge[i];
-    return wn8030_command_frame(out, 0x4fu, WN8030_AUTH_CMD_S3T1, body, sizeof body);
+    /* The key slot, then the host's fixed challenge. */
+    static const uint8_t payload[4 + WN8030_AUTH_BYTES] = {0, 0, 0, 2, 0x80, 0x3d, 0x84, 0x36, 0x29, 0x82, 0xde, 0x6a, 0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6};
+    return pack_command(out, 0x4f, WN8030_AUTH_S3T1, payload, sizeof payload);
 }
 
-uint32_t wn8030_auth_s5t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t token[WN8030_AUTH_TOKEN_BYTES])
+uint32_t wn8030_auth_s5t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t token[WN8030_AUTH_BYTES])
 {
-    if (!token) return 0;
-    return wn8030_command_frame(out, 0x4fu, WN8030_AUTH_CMD_S5T1, token, WN8030_AUTH_TOKEN_BYTES);
+    return pack_command(out, 0x4f, WN8030_AUTH_S5T1, token, WN8030_AUTH_BYTES);
+}
+
+static void auth_stage(struct wn8030_auth *a, enum wn8030_auth_stage stage, uint32_t now_ms) {a->stage = (uint8_t)stage; a->since_ms = now_ms;}
+static void copy16(uint8_t *to, const uint8_t *from) {for (uint32_t i = 0; i < WN8030_AUTH_BYTES; ++i) to[i] = from[i];}
+
+enum wn8030_auth_action wn8030_auth_frame(struct wn8030_auth *a, const Wn8030Frame *f, uint32_t now_ms, int ready)
+{
+    switch (f->kind) {
+    case Wn8030AuthRequest:
+        ++a->requests;
+        if (!ready) {++a->unanswered; return Wn8030AuthNothing;}
+        ++a->gen;                                    /* a token still owed to an earlier round is now stale */
+        auth_stage(a, Wn8030AuthSentInit, now_ms);   /* from any stage, Done included: an idle cover asks again */
+        ++a->rounds;
+        return Wn8030AuthSendInit;
+    case Wn8030AuthInit:
+        if (a->stage != Wn8030AuthSentInit || !f->uid) return Wn8030AuthNothing;
+        copy16(a->uid, f->uid);
+        auth_stage(a, Wn8030AuthSentChallenge, now_ms);
+        return Wn8030AuthSendS3t1;
+    case Wn8030AuthChallenge:
+        if (a->stage != Wn8030AuthSentChallenge || !f->challenge) return Wn8030AuthNothing;
+        copy16(a->challenge, f->challenge);
+        auth_stage(a, Wn8030AuthWaitingToken, now_ms);
+        return Wn8030AuthAskToken;
+    default: return Wn8030AuthNothing;
+    }
+}
+
+enum wn8030_auth_action wn8030_auth_token(struct wn8030_auth *a, uint32_t gen, int status, const uint8_t token[WN8030_AUTH_BYTES], uint32_t now_ms)
+{
+    if (gen != a->gen || a->stage != Wn8030AuthWaitingToken) {++a->stale; return Wn8030AuthNothing;}
+    if (status != 0 || !token) {++a->failed; auth_stage(a, Wn8030AuthIdle, now_ms); return Wn8030AuthNothing;}
+    copy16(a->token, token);
+    return Wn8030AuthSendToken;
+}
+
+void wn8030_auth_sent_token(struct wn8030_auth *a, uint32_t now_ms) {auth_stage(a, Wn8030AuthDone, now_ms); ++a->done;}
+void wn8030_auth_reset(struct wn8030_auth *a) {++a->gen; a->stage = Wn8030AuthIdle;}
+
+void wn8030_auth_tick(struct wn8030_auth *a, uint32_t now_ms)
+{
+    /* Unsigned: the count may wrap. */
+    if (a->stage == Wn8030AuthIdle || a->stage == Wn8030AuthDone || now_ms - a->since_ms < WN8030_AUTH_TIMEOUT_MS) return;
+    a->stage = Wn8030AuthIdle;
+    ++a->gen;
+    ++a->timeouts;
 }
 
 int wn8030_image_check(const uint8_t *image, uint32_t size, uint32_t *code_size)
@@ -145,15 +187,9 @@ int wn8030_parse(const uint8_t frame[WN8030_FRAME_BYTES], Wn8030Frame *out)
     case 0xa2:
         out->attached = (frame[12] & 3) == 3 ? 1 : (frame[12] & 3) == 0 ? 0 : -1;
         return out->kind = Wn8030Attach;
-    case 0x24:
-        out->auth_state = frame[9];
-        return out->kind = Wn8030AuthRequest;
-    case 0x31:
-        out->auth_uid = frame + 11;
-        return out->kind = Wn8030AuthInit;
-    case 0x32:
-        out->auth_challenge = frame + 25;
-        return out->kind = Wn8030AuthChallenge;
+    case 0x24: out->auth_param = frame[9]; return out->kind = Wn8030AuthRequest;
+    case 0x31: out->uid = frame + 11; return out->kind = Wn8030AuthInit;
+    case 0x32: out->challenge = frame + 25; return out->kind = Wn8030AuthChallenge;
     default: return out->kind = Wn8030Other;
     }
 }
@@ -238,16 +274,6 @@ unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT], uint8_
     return lifted;
 }
 
-/* Pointer motion keeps the controller counts. Scroll uses 48 counts (about 1.5 mm) per step. */
-#define WN8030_SCROLL_COUNTS 48
-static int32_t pointer_take(int32_t *pending, int32_t unit, int32_t limit)
-{
-    int32_t steps = *pending / unit;
-    if (steps > limit) steps = limit;
-    if (steps < -limit) steps = -limit;
-    *pending -= steps * unit;
-    return steps;
-}
 unsigned wn8030_gap_bucket(uint32_t ms)
 {
     static const uint32_t below[WN8030_GAP_BUCKETS - 1] = {10, 20, 30, 45, 60, 100, 250};
@@ -256,65 +282,234 @@ unsigned wn8030_gap_bucket(uint32_t ms)
     return bucket;
 }
 
-unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
-                               uint8_t out[WN8030_POINTER_REPORT])
+static uint32_t mt_next_ts21(struct wn8030_mt *state, uint32_t target_ms)
 {
-    return wn8030_pointer_report_at(state, touchpad, state->at_ms, out);
+    if (!state->ts_started) {
+        state->ts_started = 1;
+        state->last_ts21 = target_ms;
+    } else if ((int32_t)(target_ms - state->last_ts21) <= 0) {
+        state->last_ts21 += 1u;
+    } else {
+        state->last_ts21 = target_ms;
+    }
+    return state->last_ts21 & 0x1fffffu;
 }
 
-unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
-                                  uint8_t out[WN8030_POINTER_REPORT])
+static void mt_pack_header(uint8_t out[4], uint8_t button, uint32_t ts21)
 {
-    /* A report this long after the one before is a new touch, whatever contact ids it carries (unsigned: the count may wrap). */
-    const int paused = now_ms - state->at_ms > WN8030_POINTER_GAP_MS;
+    const uint32_t hdr = ((uint32_t)(button & 1u)) | ((ts21 & 0x1fffffu) << 3);
+    out[0] = WN8030_MT_ID;
+    out[1] = (uint8_t)(hdr & 0xffu);
+    out[2] = (uint8_t)((hdr >> 8) & 0xffu);
+    out[3] = (uint8_t)((hdr >> 16) & 0xffu);
+}
+
+static void mt_pack_contact(uint8_t c[9], uint16_t x, uint16_t y, uint8_t cstate, uint8_t pressure, uint8_t slot_id)
+{
+    const uint32_t cx = x > WN8030_TOUCHPAD_X_MAX ? WN8030_TOUCHPAD_X_MAX : x;
+    const uint32_t cy = y > WN8030_TOUCHPAD_Y_MAX ? WN8030_TOUCHPAD_Y_MAX : y;
+    const int32_t raw_x = (int32_t)((cx * 4674u + 1523u) / 3047u) - 2337;
+    const int32_t raw_y = (int32_t)((cy * 2775u + 1015u) / 2031u) - 2500;
+    const uint32_t ux = (uint32_t)raw_x & 0x1fffu;
+    const uint32_t uy = (uint32_t)raw_y & 0x1fffu;
+    c[0] = (uint8_t)(ux & 0xffu);
+    c[1] = (uint8_t)(((ux >> 8) & 0x1fu) | ((uy & 0x07u) << 5));
+    c[2] = (uint8_t)((uy >> 3) & 0xffu);
+    c[3] = (uint8_t)(((uy >> 11) & 0x03u) | (2u << 2) | (((uint32_t)cstate & 0x07u) << 5));
+    if (cstate == 7u) {
+        c[4] = 0; c[5] = 0; c[6] = 0; c[7] = 0;
+    } else {
+        c[4] = 100u; c[5] = 100u; c[6] = 30u; c[7] = pressure;
+    }
+    /* Bits 5..7 are the angle, 4 for none (Linux hid-magicmouse reads (tdata[8] >> 5) - 4); bit 4 stays clear. */
+    c[8] = (uint8_t)((slot_id & 0x0fu) | (4u << 5));
+}
+
+static void mt_stage_add(struct wn8030_mt_finger *list, uint8_t *count, uint8_t id, uint16_t x, uint16_t y)
+{
+    for (uint8_t i = 0; i < *count; ++i) {
+        if (list[i].contact_id == id) {
+            list[i].x = x;
+            list[i].y = y;
+            return;
+        }
+    }
+    if (*count < WN8030_MT_MAX_FINGERS) {
+        list[*count].contact_id = id;
+        list[*count].x = x;
+        list[*count].y = y;
+        ++(*count);
+    }
+}
+
+static void mt_commit_frame(struct wn8030_mt *state, const struct wn8030_mt_finger *fingers, uint8_t nfingers,
+                            uint8_t raw_buttons, uint32_t frame_ms, struct wn8030_mt_batch *out)
+{
+    const uint8_t button = (raw_buttons & 3u) ? 1u : 0u;
+    const int had_fingers = state->fingers_down != 0;
+    const int paused = had_fingers && (frame_ms - state->at_ms > WN8030_POINTER_GAP_MS);
+    if (had_fingers) ++state->gaps[wn8030_gap_bucket(frame_ms - state->at_ms)];
+    state->at_ms = frame_ms;
+
+    uint8_t matched_slot[WN8030_MT_SLOTS] = {0};
+    uint8_t retired_slot[WN8030_MT_SLOTS] = {0};
+    int finger_slot[WN8030_MT_MAX_FINGERS];
+    for (uint8_t i = 0; i < nfingers; ++i) finger_slot[i] = -1;
+
+    for (uint8_t i = 0; i < nfingers; ++i) {
+        for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+            if (!state->slots[s].active || matched_slot[s] || retired_slot[s]) continue;
+            if (state->slots[s].contact_id != fingers[i].contact_id) continue;
+            const int32_t dx = (int32_t)fingers[i].x - (int32_t)state->slots[s].x;
+            const int32_t dy = (int32_t)fingers[i].y - (int32_t)state->slots[s].y;
+            const int32_t dist = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            if (paused && dist > WN8030_MT_JUMP_COUNTS) {
+                retired_slot[s] = 1;
+                ++state->restarts;
+            } else {
+                matched_slot[s] = 1;
+                finger_slot[i] = (int)s;
+            }
+            break;
+        }
+    }
+    for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+        if (state->slots[s].active && !matched_slot[s]) retired_slot[s] = 1;
+    }
+
+    uint16_t used_mask = 0;
+    for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+        if (matched_slot[s] || retired_slot[s]) used_mask |= (uint16_t)(1u << s);
+    }
+
+    if (out->count >= WN8030_MT_MAX_OUT) return;
+    uint8_t *frame = out->data[out->count];
+    unsigned nrecords = 0;
+    int had_retired = 0;
+
+    for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+        if (!retired_slot[s]) continue;
+        mt_pack_contact(frame + 4 + 9 * nrecords, state->slots[s].x, state->slots[s].y, 7u, 0u, (uint8_t)(s + 1u));
+        ++nrecords;
+        had_retired = 1;
+        state->slots[s].active = 0;
+        state->slots[s].touching = 0;
+    }
+
+    int primary_assigned = 0;
+    for (uint8_t i = 0; i < nfingers; ++i) {
+        int slot = finger_slot[i];
+        uint8_t cstate = 4u;
+        if (slot < 0) {
+            /* MultitouchSupport ends a path only after a frame without its slot (mt_CleanupOldPaths): a slot the last frame
+             * lifted waits one frame, unless no other slot is free. */
+            for (unsigned pass = 0; pass < 2 && slot < 0; ++pass) {
+                const uint16_t avoid = (uint16_t)(used_mask | (pass ? 0u : state->retired_last));
+                for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+                    if (!(avoid & (uint16_t)(1u << s))) {
+                        slot = (int)s;
+                        used_mask |= (uint16_t)(1u << s);
+                        break;
+                    }
+                }
+            }
+            if (slot < 0) continue;
+            cstate = 3u;
+            state->slots[slot].active = 1;
+            state->slots[slot].contact_id = fingers[i].contact_id;
+        }
+        state->slots[slot].touching = 1;
+        state->slots[slot].x = fingers[i].x;
+        state->slots[slot].y = fingers[i].y;
+        const uint8_t pressure = (button && !primary_assigned) ? 100u : 10u;
+        primary_assigned = 1;
+        mt_pack_contact(frame + 4 + 9 * nrecords, fingers[i].x, fingers[i].y, cstate, pressure, (uint8_t)(slot + 1));
+        ++nrecords;
+    }
+
+    unsigned active_now = 0;
+    for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+        if (state->slots[s].active) ++active_now;
+    }
+    state->fingers_down = (uint8_t)active_now;
+
+    if (nrecords == 0 && button == state->buttons) return;
+    state->buttons = button;
+    uint16_t retired_mask = 0;
+    for (unsigned s = 0; s < WN8030_MT_SLOTS; ++s) {
+        if (retired_slot[s]) retired_mask |= (uint16_t)(1u << s);
+    }
+    state->retired_last = retired_mask;
+
+    mt_pack_header(frame, button, mt_next_ts21(state, frame_ms));
+    out->length[out->count] = 4u + 9u * nrecords;
+    ++out->count;
+    ++state->sent;
+
+    if (had_retired && active_now == 0 && button == 0 && out->count < WN8030_MT_MAX_OUT) {
+        uint8_t *empty = out->data[out->count];
+        mt_pack_header(empty, 0u, mt_next_ts21(state, state->last_ts21 + 1u));
+        out->length[out->count] = 4u;
+        ++out->count;
+        ++state->sent;
+        state->retired_last = 0;   /* the empty frame lacks every slot */
+    }
+}
+
+unsigned wn8030_mt_report(struct wn8030_mt *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
+                          struct wn8030_mt_batch *out)
+{
+    if (!out) return 0;
+    out->count = 0;
+    if (!state || !touchpad || touchpad[0] != WN8030_TOUCHPAD_ID) return 0;
+
     ++state->reports;
-    if (state->fingers) ++state->gaps[wn8030_gap_bucket(now_ms - state->at_ms)];
-    state->at_ms = now_ms;
-    uint32_t fingers = 0;
-    uint8_t ids[WN8030_TOUCHPAD_FINGERS] = {0, 0, 0};
-    int32_t x = 0, y = 0;
+    const uint8_t raw_buttons = touchpad[1];
+    const uint8_t count = touchpad[WN8030_TOUCHPAD_REPORT - 1];
+    if (count > WN8030_TOUCHPAD_FINGERS) ++state->wide;
+
+    struct wn8030_mt_finger pkt[WN8030_TOUCHPAD_FINGERS];
+    uint8_t pkt_n = 0;
     for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) {
         const uint8_t *p = touchpad + 2 + 6 * f;
         if (!(p[0] & 1u)) continue;
-        /* The ids in ascending order, whatever slots the controller keeps them in. */
-        uint32_t at = fingers;
-        for (; at && ids[at - 1] > p[1]; --at) ids[at] = ids[at - 1];
-        ids[at] = p[1];
-        x += (int32_t)((uint32_t)p[2] | (uint32_t)p[3] << 8);
-        y += (int32_t)((uint32_t)p[4] | (uint32_t)p[5] << 8);
-        ++fingers;
+        mt_stage_add(pkt, &pkt_n, p[1], (uint16_t)(p[2] | p[3] << 8), (uint16_t)(p[4] | p[5] << 8));
     }
-    if (fingers) {x /= (int32_t)fingers; y /= (int32_t)fingers;}
-    int same = fingers == state->fingers;
-    for (uint32_t f = 0; same && f < fingers; ++f) same = ids[f] == state->ids[f];
-    /* Fingers that came, went or changed places, or come back after a pause, start from where they are: no jump. */
-    if (fingers && same && paused) ++state->restarts;
-    if (fingers && same && !paused) {
-        /* In the report as it arrives here Y grows away from the user (seen on the tablet: with Y taken as growing downwards the
-         * pointer went down when the finger went up), so the pointer's Y is its negative and moving up scrolls up. */
-        const int32_t dx = x - state->x, dy = state->y - y;
-        if (fingers == 1) {state->move_x += dx; state->move_y += dy;}
-        else {state->scroll_x += dx; state->scroll_y -= dy;}
-    }
-    if (fingers != state->fingers || paused) state->move_x = state->move_y = state->scroll_x = state->scroll_y = 0;
-    state->fingers = (uint8_t)fingers; state->x = x; state->y = y;
-    for (uint32_t f = 0; f < WN8030_TOUCHPAD_FINGERS; ++f) state->ids[f] = ids[f];
-    /* The click is the button it began as for as long as it is held: fingers that lift or land during the press do not turn a
-     * right click into a left one or a drag into a right click. */
-    uint8_t buttons = 0;
-    if (touchpad[1] & 1u) {
-        if (!state->click) state->click = fingers >= 2 ? 2u : 1u;
-        buttons |= state->click;
-    } else state->click = 0;
-    if (touchpad[1] & 2u) buttons |= 2u;
-    const int32_t mx = pointer_take(&state->move_x, 1, 32767), my = pointer_take(&state->move_y, 1, 32767);
-    const int32_t sy = pointer_take(&state->scroll_y, WN8030_SCROLL_COUNTS, 127), sx = pointer_take(&state->scroll_x, WN8030_SCROLL_COUNTS, 127);
-    if (!mx && !my && !sx && !sy && buttons == state->buttons) return 0;
-    state->buttons = buttons;
-    ++state->sent;
-    out[0] = WN8030_POINTER_ID; out[1] = buttons;
-    put_le16(out + 2, (uint16_t)(int16_t)mx); put_le16(out + 4, (uint16_t)(int16_t)my);
-    out[6] = (uint8_t)(int8_t)sy; out[7] = (uint8_t)(int8_t)sx;
-    return WN8030_POINTER_REPORT;
-}
 
+    if (state->staged_packets_left > 0) {
+        if (count == 0 && pkt_n > 0 && now_ms - state->staged_at_ms <= WN8030_MT_STAGE_TIMEOUT_MS) {
+            state->staged_buttons |= raw_buttons;
+            for (uint8_t i = 0; i < pkt_n; ++i) {
+                mt_stage_add(state->staged, &state->staged_count, pkt[i].contact_id, pkt[i].x, pkt[i].y);
+            }
+            --state->staged_packets_left;
+            if (state->staged_packets_left == 0) {
+                mt_commit_frame(state, state->staged, state->staged_count, state->staged_buttons, now_ms, out);
+                state->staged_count = 0;
+                state->staged_buttons = 0;
+            }
+            return out->count;
+        }
+        state->staged_packets_left = 0;
+        mt_commit_frame(state, state->staged, state->staged_count, state->staged_buttons, state->staged_at_ms, out);
+        state->staged_count = 0;
+        state->staged_buttons = 0;
+    }
+
+    if (count == 0 && pkt_n > 0) return out->count;
+
+    if (count > WN8030_TOUCHPAD_FINGERS && pkt_n > 0) {
+        const uint8_t capped = count > WN8030_MT_MAX_FINGERS ? WN8030_MT_MAX_FINGERS : count;
+        state->staged_count = 0;
+        for (uint8_t i = 0; i < pkt_n; ++i) {
+            mt_stage_add(state->staged, &state->staged_count, pkt[i].contact_id, pkt[i].x, pkt[i].y);
+        }
+        state->staged_buttons = raw_buttons;
+        state->staged_at_ms = now_ms;
+        state->staged_packets_left = (uint8_t)((capped - 1u) / WN8030_TOUCHPAD_FINGERS);
+        return out->count;
+    }
+
+    mt_commit_frame(state, pkt, pkt_n, raw_buttons, now_ms, out);
+    return out->count;
+}

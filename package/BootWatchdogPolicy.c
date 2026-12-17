@@ -16,19 +16,19 @@ static int policy_step(const char *stage, int result) {
 }
 #define POLICY_CALL(stage, expression) (policy_step(stage " enter", 0), policy_step(stage " returned", (expression)))
 
-static const char policy_head[] =
+static const char policy_head[] __attribute__((section("__DATA_CONST,__const"))) =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
  "<plist version=\"1.0\"><dict>";
-static const char policy_watchdogd[]="<key>com.apple.watchdogd</key><true/>";
+static const char policy_watchdogd[] __attribute__((section("__DATA_CONST,__const"))) = "<key>com.apple.watchdogd</key><true/>";
 // Bring-up isolation: hardware stacks show identityservicesd, contextstored and locationd in a
 // cycle of synchronous XPC waits. A disabled job makes its Mach service lookups fail instead of hang.
 // disable-jobs=<label>[,<label>...] (restricted label characters, bounded length).
-static const char policy_tail[]="</dict></plist>\n";
+static const char policy_tail[] __attribute__((section("__DATA_CONST,__const"))) = "</dict></plist>\n";
 // lite=1: jobs that only reach for the network, iCloud or the photo library and have nothing to do on this tablet (no radios, no accounts),
 // all of which start at the first boot of a fresh Data and compete with SpringBoard for the CPU and for memory. The first three are the
 // cycle of synchronous XPC waits the isolation work found. Labels are the ones in the target's own LaunchDaemons.
-static const char lite_jobs[]=
+static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.familycircled,com.apple.financed,com.apple.softwareupdateservicesd,"
@@ -61,22 +61,34 @@ static const char lite_jobs[]=
 // macOS 27.3 also takes here the switches only its kernel reads, which do not fit the command line any more: userspace reads the
 // scaled timebase itself, signatures are authenticated per block at first use, the cover touchpad takes a lone contact, the
 // scheduler's two-cluster matrix, the boot payload's memory returned, the thermal probe (sampled every 100 ms) and the level macOS
-// reads from it, the board clock, and AppleCredentialManager's software dispatcher (acm_fastsim=1, no SEP hardware). The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
+// reads from it, the board clock, and CI_ENABLE_MPS=0 injected into iconservicesagent at execve before Core Image latches MPS.
+// The Metal plugin reads its own switches from kern.bootargs, so they stay on the command line.
 // gpu-owned-coherent=1 maps the GPU's own buffers on the IO-coherent path once the boot's coherence proof passes (GpuPowerProbe.cpp),
 // and only then does the kernel report NativeAdrenoParamsOwnedCoherent. Turnip offers its cached coherent memory type on that flag
 // alone, and the metal2vulkan runtime refuses a device without a HOST_VISIBLE, HOST_COHERENT and HOST_CACHED type: without the switch
 // the plugin has no device and WindowServer aborts after waiting 30 s for one. gpu-owned-coherent=0 turns it off.
 // vmm-hide names the processes that read kern.hv_vmm_present as 0 (UniXNU's macos-vmm-present-proc-filter patch; AMFI and every
-// other reader still see /defaults/vmm-present): the Apple ID daemons adid, fairplayd, fairplaydeviceidentityd and akd then take the
-// FairPlayIOKit and Anisette paths of a physical Mac. A kernel without the patch ignores it.
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+// other reader still see /defaults/vmm-present): the Apple ID, push/IDS/iMessage, AirPlay and Continuity daemons then take the
+// physical-Mac FairPlayIOKit, Anisette, APNS, IDS and network-profile monitoring paths. A kernel without the patch ignores it.
+// ControlCenter hosts the AirPlay receiver: -[APRKStreamRenderingManager isAirPlayReceiverSupported] returns
+// IsAppleInternalBuild() when APSIsVirtualMachine() reads kern.hv_vmm_present as 1, so the receiver never binds port 7000
+// or advertises _airplay._tcp/_raop._tcp. wifip2pd checks kern.hv_vmm_present directly and rejects all XPC clients
+// ("because virtual machine does not support Wi-Fi"), preventing AirDrop/mDNS/sharingd from activating awdl0 even when
+// awdl=1 exposes the real daemon. The kernel compares each name with proc_best_name and keeps 255 bytes of the list;
+// a name with a space (the "AirPlay Receiver" app) cannot be listed, as the boot arguments are split at spaces.
+// ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
+// crossing at up to 62% of a CPU (macOS cd43/cd44).
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1"
-    " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd"
-    " gpu-owned-coherent=1 gpu-bundle-system=1 gop-timed-present=1 disable-watchdogd=1 offline-legacy-cpu-present=1"
+    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1"
 #endif
     ;
-static char policy[2048],jobs[200],enable_jobs[200];
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
+ "com.apple.cameracaptured,com.apple.ReportMemoryException";
+#endif
+static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -110,7 +122,20 @@ static int append_job_state(const char **cursor,int disabled) {
 
 static int append_job(const char **cursor) {return append_job_state(cursor,1);}
 
+static int job_in_list(const char *list,const char *start,size_t len) {
+ for(const char *p=list;*p;) {
+  const char *q=p;while(*q && *q!=',')++q;
+  if((size_t)(q-p)==len && !memcmp(p,start,len))return 1;
+  p=*q?q+1:q;
+ }
+ return 0;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+#ifdef KERNEL
+ extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
+ if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
+#endif
  proc_t p=process;
  int enabled=0,error=0,fd=-1;int32_t result=0;
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
@@ -130,17 +155,33 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   return error;
  }
  if(setup==1)printf("sheng setup flags reset: Hello page on this boot\n");
- if(!enabled && !jobs[0] && !enable_jobs[0] && !lite)return 0;
- policy[0]=0;strlcat(policy,policy_head,sizeof(policy));
- if(enabled)strlcat(policy,policy_watchdogd,sizeof(policy));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ const int has_macos_defaults=1;
+#else
+ const int has_macos_defaults=0;
+#endif
+ if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !has_macos_defaults)return 0;
+ policy[0]=0;if(strlcat(policy,policy_head,sizeof(policy))>=sizeof(policy))return EINVAL;
+ if(enabled && strlcat(policy,policy_watchdogd,sizeof(policy))>=sizeof(policy))return EINVAL;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(&icon_agent)))return error;
  }
- for(const char *c=jobs;*c;) {if((error=append_job(&c)))return error;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ for(const char *c=macos_disabled_jobs;*c;) {
+  const char *e=c;while(*e && *e!=',')++e;
+  if(e>c && (job_in_list(jobs,c,(size_t)(e-c)) || job_in_list(enable_jobs,c,(size_t)(e-c)))) {c=*e?e+1:e;continue;}
+  if((error=append_job(&c)))return error;
+ }
+#endif
+ for(const char *c=jobs;*c;) {
+  const char *e=c;while(*e && *e!=',')++e;
+  if(e>c && job_in_list(enable_jobs,c,(size_t)(e-c))) {c=*e?e+1:e;continue;}
+  if((error=append_job(&c)))return error;
+ }
  for(const char *c=enable_jobs;*c;) {if((error=append_job_state(&c,0)))return error;}
- strlcat(policy,policy_tail,sizeof(policy));
+ if(strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy))return EINVAL;
  const char *directory="/private/var/db/com.apple.xpc.launchd";
  const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
  if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;

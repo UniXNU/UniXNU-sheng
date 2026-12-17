@@ -1,0 +1,19 @@
+{
+  "prefix": "firmware/qcom/sm8550/sheng",
+  "files": {
+    "fpcsheng.mbn": {
+      "bytes": 2232408,
+      "sha256": "ef54dbfa38d5a44907a3ca1063665e64c385dbbb73716a8adbdb94713a9f33c0",
+      "alt_sha256": [
+        "05c6e5993462268326940f75d544e6ab1f4cb88b7e47cc65960870b2132584e5"
+      ]
+    },
+    "keymint.mbn": {
+      "bytes": 409688,
+      "sha256": "0944104c72f9f4e687f4da08cf4c29085d91690ac9f80f0655c70697eeff78a2",
+      "alt_sha256": [
+        "088d31b0a455492bd81011c68d3deb7101e717da0d7f4a27295851639d60cc45"
+      ]
+    }
+  }
+}

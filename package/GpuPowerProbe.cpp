@@ -4,6 +4,7 @@
 #include "GpuIfpc.h"
 #include "GpuLlcc.h"
 #include "ShengPowerPolicy.h"
+#include "ShengScm.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -575,10 +576,11 @@ void gpuSetActlr() {
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 bool physRead64(uint64_t pa, uint64_t *out) {
-    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!va) return false;
-    *out = *reinterpret_cast<volatile uint64_t *>(va + (pa & 0xff8));
-    ml_io_unmap(va, 0x1000);
+    *out = *reinterpret_cast<volatile uint64_t *>(va + ((pa & pageMask) & ~uint64_t(7)));
+    ml_io_unmap(va, PAGE_SIZE);
     return true;
 }
 // NativeAdrenoVm::sampleWord's cached reader: one aligned word through the kernel's cacheable physical aperture, so a line a client's
@@ -602,12 +604,13 @@ int cachedRead32(uint64_t pa, uint32_t *value) {
 extern "C" unsigned int pmap_cache_attributes(unsigned int pn);
 extern "C" {volatile uint64_t native_adreno_audit_ticks; volatile uint32_t native_adreno_audit_attr;}
 int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
-    if (!bytes || ((pa | bytes) & 63) || (pa & 0xfff) + bytes > 0x1000 || !pmap_valid_address(pa)) return 1;
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    if (!bytes || ((pa | bytes) & 63) || (pa & pageMask) + bytes > PAGE_SIZE || !pmap_valid_address(pa)) return 1;
     const uint64_t began = mach_absolute_time();
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     const vm_offset_t cached = phystokv(pa);
-    if (!page || !cached) {if (page) ml_io_unmap(page, 0x1000); return 1;}
-    const vm_offset_t dram = page + vm_offset_t(pa & 0xfff);
+    if (!page || !cached) {if (page) ml_io_unmap(page, PAGE_SIZE); return 1;}
+    const vm_offset_t dram = page + vm_offset_t(pa & pageMask);
     for (size_t at = 0; at < bytes; at += 64) {
         const volatile uint64_t *c = reinterpret_cast<const volatile uint64_t *>(cached + at);
         const volatile uint64_t *d = reinterpret_cast<const volatile uint64_t *>(dram + at);
@@ -619,13 +622,13 @@ int lineAudit(uint64_t pa, size_t bytes, uint32_t *dirty, uint32_t *stale) {
         bool written = true;
         for (unsigned i = 0; i < 8; ++i) if (d[i] != copy[i]) written = false;
         if (written) {
-            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> 12)) & 0xff);
+            if (!*dirty && !native_adreno_audit_attr) native_adreno_audit_attr = 0x100 | (pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) & 0xff);
             ++*dirty;
         } else {
             ++*stale;
         }
     }
-    ml_io_unmap(page, 0x1000);
+    ml_io_unmap(page, PAGE_SIZE);
     native_adreno_audit_ticks += mach_absolute_time() - began;
     return 0;
 }
@@ -678,21 +681,31 @@ void cpRow(const char *what) {
 }
 // SIP SMC (qcom_scm-smc.c): x0 function, x1 arginfo, x2.. arguments. QCOM_SCM_INTERRUPTED (1) resumes with x0 = 1 and
 // the returned x6 (ARM_SMCCC_QUIRK_QCOM_A6); QCOM_SCM_V2_EBUSY (-12) retries after 30 ms, at most 20 times. WAITQ_SLEEP
-// (2) needs the SCM wait-queue interrupt, which is not wired here, so it is returned to the caller as is.
+// (2) needs the SCM wait-queue interrupt, which is not wired here, so it is returned to the caller as is. A yielding call holds
+// the board's SCM lock (ShengScm.h) from its first SMC through its resumes, dropped for the busy pause.
 struct ScmRes {int64_t a0; uint64_t a1; uint32_t ms, resumes;};
 ScmRes scmCall(uint64_t fn, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3 = 0) {
     uint64_t first = fn, a6 = 0;
     const uint64_t start = ringNow(nullptr);
+    const bool yielding = sheng_scm_yielding(fn);
     auto done = [&](int64_t a0, uint64_t a1, unsigned resumes) {
+        if (yielding) sheng_scm_unlock();
         return ScmRes{a0, a1, uint32_t((ringNow(nullptr) - start) / 1000), resumes};
     };
+    if (yielding) sheng_scm_lock();
     for (unsigned resume = 0, busy = 0; resume < 10000;) {
         register uint64_t x0 asm("x0") = first, x1 asm("x1") = arginfo, x2 asm("x2") = p0, x3 asm("x3") = p1;
         register uint64_t x4 asm("x4") = p2, x5 asm("x5") = p3, x6 asm("x6") = a6, x7 asm("x7") = 0;
         asm volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
                      :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
         if (x0 == 1) {first = 1; a6 = x6; ++resume; continue;}
-        if (int64_t(x0) == -12 && busy++ < 20) {first = fn; a6 = 0; IOSleep(30); continue;}
+        if (int64_t(x0) == -12 && busy++ < 20) {
+            first = fn; a6 = 0;
+            if (yielding) sheng_scm_unlock();
+            IOSleep(30);
+            if (yielding) sheng_scm_lock();
+            continue;
+        }
         return done(int64_t(x0), x1, resume);
     }
     return done(-1000, 0, 10000);
@@ -730,7 +743,7 @@ void zapRow() {
     setRow(2, row);
 }
 void zapEnd() {
-    IOSleep(2000);
+    /* Do not stall GPU/Display publication for 2 s after CP_SET_SECURE_MODE 0. */
     native_gpu_zap_free[1] = &vm_page_free_count ? vm_page_free_count : 0;
     zapRow();
 }
@@ -763,9 +776,9 @@ void zapAndSecure() {
     if (lo >= hi || hi - lo > kZapBytes) {z[0] = -5; zapRow(); return;}
     const uint64_t ehdr = ph(0, 4), hashBytes = ph(hash, 4), hashOff = ph(hash, 1);
     if (ehdr > size || hashOff + hashBytes > size || ehdr + hashBytes > 0x4000) {z[0] = -6; zapRow(); return;}
-    // Metadata: physically contiguous, 4K aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
+    // Metadata: physically contiguous, PAGE_SIZE aligned, pushed to the point of coherency (Linux: dma_alloc_coherent).
     z[0] = 2; zapRow();
-    const size_t metaBytes = size_t((ehdr + hashBytes + 0xfff) & ~0xfffull);
+    const size_t metaBytes = size_t((ehdr + hashBytes + uint64_t(PAGE_SIZE) - 1u) & ~(uint64_t(PAGE_SIZE) - 1u));
     if (gZapMetadata.allocate(metaBytes, 40, true, metaBytes) || gZapMetadata.spanCount() != 1) {z[0] = -7; zapRow(); return;}
     uint8_t *meta = static_cast<uint8_t *>(gZapMetadata.mapping());
     for (uint64_t i = 0; i < ehdr; ++i) meta[i] = fw[i];
@@ -787,11 +800,13 @@ void zapAndSecure() {
     // qcom_mdt_load_no_init into the reserved region (relocatable: offsets from the lowest segment address).
     z[0] = 5; zapRow();
     {
-        IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys, kZapBytes);
+        const uint64_t zapPageOff = kZapPhys & (uint64_t(PAGE_SIZE) - 1u);
+        const uint64_t zapMapSize = (kZapBytes + zapPageOff + uint64_t(PAGE_SIZE) - 1u) & ~(uint64_t(PAGE_SIZE) - 1u);
+        IODeviceMemory *m = IODeviceMemory::withRange(kZapPhys - zapPageOff, zapMapSize);
         OSSharedPtr<IOMemoryMap> map;
         if (m) {map = OSSharedPtr<IOMemoryMap>(m->map(kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain); m->release();}
         if (!map) {z[0] = -9; zapRow(); return;}
-        volatile uint8_t *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress());
+        volatile uint8_t *region = reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + zapPageOff);
         const uint64_t base = relocate ? lo : kZapPhys;
         for (unsigned i = 0; i < phnum; ++i) {
             if (ph(i, 0) != 1 || ((ph(i, 6) >> 24) & 7) == 2 || !ph(i, 5)) continue;
@@ -863,11 +878,10 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
     }
     static const char kFmtFault[] GP_RO_CONST =
         "fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x";
-    static const char kFmtFaultLog[] GP_RO_CONST = "[adreno fault-irq] %s\n";
     char text[96];
     snprintf(text, sizeof text, kFmtFault, cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn,
              rbbm, cpInt, cpFault, cpProt);
-    IOLog(kFmtFaultLog, text);
+    IOLog("[adreno fault-irq] %s\n", text);
     if (&native_gpu_trace_record) {
         uint64_t values[12] = {};
         strlcpy(reinterpret_cast<char *>(&values[1]), text, sizeof(values) - sizeof(values[0]));
@@ -1411,10 +1425,12 @@ int wrapperRound(IOService *svc, int &ok, int &n, IOReturn &err, int &errAt, uin
 extern "C" volatile uint32_t native_adreno_io_coherent __attribute__((weak));
 extern "C" {char native_gpu_coherence_row[120]; uint32_t native_gpu_coherence[8];}
 bool dramPage(uint64_t pa, uint32_t *out) {
-    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa), 0x1000, 0x7 /* VM_WIMG_IO */);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const vm_offset_t page = ml_io_map_unmappable(vm_offset_t(pa & ~pageMask), PAGE_SIZE, 0x7 /* VM_WIMG_IO */);
     if (!page) return false;
-    for (unsigned i = 0; i < 1024; ++i) out[i] = reinterpret_cast<const volatile uint32_t *>(page)[i];
-    ml_io_unmap(page, 0x1000);
+    const volatile uint32_t *src = reinterpret_cast<const volatile uint32_t *>(page + vm_offset_t(pa & pageMask));
+    for (unsigned i = 0; i < 1024; ++i) out[i] = src[i];
+    ml_io_unmap(page, PAGE_SIZE);
     return true;
 }
 bool gpuCopyPage(uint64_t src, uint64_t dst) {
@@ -1434,7 +1450,8 @@ extern "C" {char native_gpu_walk_row[80];}
 static bool walkProbe(NativeAdrenoVm *vm) {
     constexpr uint64_t kBase = 0x18100000;
     constexpr size_t kBytes = 2 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t kAllocBytes = (kBytes + PAGE_SIZE - 1u) & ~(size_t(PAGE_SIZE) - 1u);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kAllocBytes, PAGE_SIZE));
     if (!buf) {snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W nomem -> off"); return false;}
     volatile uint32_t *A = reinterpret_cast<volatile uint32_t *>(buf), *B = A + 1024;
     for (unsigned i = 0; i < 1024; ++i) {A[i] = 0x66660000u | i; B[i] = 0;}
@@ -1474,7 +1491,7 @@ static bool walkProbe(NativeAdrenoVm *vm) {
     pass = !st && dirtyAt && copied == 1024 && !fault[0];
     (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    IOFreeAligned(buf, kBytes);
+    IOFreeAligned(buf, kAllocBytes);
     snprintf(native_gpu_walk_row, sizeof native_gpu_walk_row, "W d%u c%u f%x s%x -> %s", dirtyAt, copied, fault[0], uint32_t(st),
              pass ? "on" : "off");
     return pass;
@@ -1489,7 +1506,8 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     }
     constexpr uint64_t kIova = 0x18000000;
     constexpr size_t kBytes = 4 * 4096;
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kBytes, 4096));
+    const size_t kAllocBytes = (kBytes + PAGE_SIZE - 1u) & ~(size_t(PAGE_SIZE) - 1u);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocAligned(kAllocBytes, PAGE_SIZE));
     NativeAdrenoMemory mem;
     uint64_t handle = 0;
     IOReturn st = buf ? mem.importTask(kernel_task, uint64_t(uintptr_t(buf)), kBytes, 40, kBytes) : kIOReturnNoMemory;
@@ -1543,7 +1561,7 @@ void coherenceProbe(NativeAdrenoVm *vm) {
     // Whatever the result, no line of these pages stays in a CPU cache (a stale clean copy would outlive the free).
     if (buf) (void)NativeAdrenoMaintainOwnedPages(buf, kBytes, NativeAdrenoCleanInvalidate);
     (void)mem.release();
-    if (buf) IOFreeAligned(buf, kBytes);
+    if (buf) IOFreeAligned(buf, kAllocBytes);
     k[7] = pass;
     native_adreno_io_coherent = pass ? 1 : 0;
     // The walk proof needs the data path proved (it reads the copy through it); gpu-walk=0 keeps every table page cleaned.
@@ -1868,7 +1886,8 @@ struct LlccMapCache {
     OSSharedPtr<IOMemoryMap> maps[kCap];
     unsigned count = 0u;
     uintptr_t lookup(uint64_t addr, bool forWrite) {
-        const uint64_t page = addr & ~uint64_t(0xfffull);
+        const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+        const uint64_t page = addr & ~pageMask;
         const bool isBroadcast = page >= SHENG_LLCC_BROADCAST && page < SHENG_LLCC_BROADCAST + 0x200000ull;
         const bool isBank = page >= SHENG_LLCC_BASE && page < SHENG_LLCC_BROADCAST;
         if (forWrite && !isBroadcast) return 0u;
@@ -1877,7 +1896,7 @@ struct LlccMapCache {
             if (phys[i] == page) return va[i];
         }
         if (count >= kCap) return 0u;
-        IODeviceMemory *mem = IODeviceMemory::withRange(page, 0x1000);
+        IODeviceMemory *mem = IODeviceMemory::withRange(page, PAGE_SIZE);
         if (!mem) return 0u;
         const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (isBroadcast ? 0u : kIOMapReadOnly);
         maps[count] = OSSharedPtr<IOMemoryMap>(mem->map(opts), OSNoRetain);
@@ -1894,14 +1913,14 @@ int llccRead32(void *cookie, uint64_t phys, uint32_t *out) {
     if (!cookie || !out || (phys & 3u)) return -1;
     const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, false);
     if (!base) return -1;
-    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu));
+    *out = *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u)));
     return 0;
 }
 int llccWrite32(void *cookie, uint64_t phys, uint32_t value) {
     if (!cookie || (phys & 3u)) return -1;
     const uintptr_t base = static_cast<LlccMapCache *>(cookie)->lookup(phys, true);
     if (!base) return -1;
-    *reinterpret_cast<volatile uint32_t *>(base + (phys & 0xffcu)) = value;
+    *reinterpret_cast<volatile uint32_t *>(base + (phys & (uint64_t(PAGE_SIZE) - 1u))) = value;
     return 0;
 }
 int llccGpuRead32(void *, uint32_t regDword, uint32_t *out) {

@@ -8,8 +8,10 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <kern/clock.h>
 #include "ShengAudioAbi.h"
+#include "ShengAudioClient.h"
 
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type);   // retained; null when absent
 extern "C" int sheng_audio_request(uint32_t selector);                     // 0 accepted
@@ -71,8 +73,27 @@ static IOReturn setHostClock(task_t task, uint64_t address) {
 
 class ShengAudio : public IOService {
     OSDeclareDefaultStructors(ShengAudio)
+    IOLock *requestLock = nullptr;
+    ShengAudioUsers users = {};
 public:
+    void free() override {
+        if (requestLock) IOLockFree(requestLock);
+        IOService::free();
+    }
+    IOReturn request(ShengAudioClient &client, uint32_t selector) {
+        IOLockLock(requestLock);
+        const int result = sheng_audio_client_request(&users, &client, selector, sheng_audio_request);
+        IOLockUnlock(requestLock);
+        return result ? kIOReturnNotReady : kIOReturnSuccess;
+    }
+    void close(ShengAudioClient &client) {
+        IOLockLock(requestLock);
+        sheng_audio_client_close(&users, &client, sheng_audio_request);
+        IOLockUnlock(requestLock);
+    }
     bool startAudio() {
+        requestLock = IOLockAlloc();
+        if (!requestLock) return false;
         // iOS's audio server is sandboxed against unknown user clients; the kernel lets these processes open this service.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // macOS: the audio server runs drivers of /Library/Audio/Plug-Ins/HAL in its driver service helper
@@ -91,6 +112,8 @@ OSDefineMetaClassAndStructors(ShengAudio, IOService)
 class ShengAudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(ShengAudioUserClient)
     task_t owner = nullptr;
+    ShengAudio *audio = nullptr;
+    ShengAudioClient client = {};
 public:
     bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override {
         if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
@@ -98,14 +121,15 @@ public:
         return true;
     }
     bool start(IOService *provider) override {
-        if (!OSDynamicCast(ShengAudio, provider) || !IOUserClient::start(provider)) return false;
+        audio = OSDynamicCast(ShengAudio, provider);
+        if (!audio || !IOUserClient::start(provider)) {audio = nullptr; return false;}
         native_audio_service[1] = native_audio_service[1] + 1;
         return true;
     }
     IOReturn clientClose() override {
-        // The plug-in's process went away or closed: nothing plays from its rings any more.
-        sheng_audio_request(ShengAudioStopOutput);
-        sheng_audio_request(ShengAudioStopInput);
+        // A diagnostic reader has no playback ownership. Release only this
+        // connection's references; other active connections keep their stream.
+        if (audio) audio->close(client);
         native_audio_service[2] = native_audio_service[2] + 1;
         terminate();
         return kIOReturnSuccess;
@@ -120,12 +144,14 @@ public:
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch, OSObject *target,
                             void *reference) override {
+        if (!args || !audio) return kIOReturnBadArgument;
         if (selector == ShengAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize)
             return setHostClock(owner, args->scalarInput[0]);
         if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize) return kIOReturnBadArgument;
         native_audio_service[3] = native_audio_service[3] + 1;
-        if (sheng_audio_request(selector)) {native_audio_service[4] = native_audio_service[4] + 1; return kIOReturnNotReady;}
-        return kIOReturnSuccess;
+        const IOReturn result = audio->request(client, selector);
+        if (result != kIOReturnSuccess) native_audio_service[4] = native_audio_service[4] + 1;
+        return result;
     }
 };
 OSDefineMetaClassAndStructors(ShengAudioUserClient, IOUserClient)

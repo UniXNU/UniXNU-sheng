@@ -21,6 +21,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path)
 parser.add_argument("target", choices=("ios27", "macos27"))
 parser.add_argument("--firmware", type=Path, default=root / ".cache/firmware/wcn7850")
+parser.add_argument("--page-size", choices=("4096", "16384"), default=os.environ.get("UNIXNU_PAGE_SIZE", "16384"))
 args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -35,8 +36,28 @@ if not {'amss.bin', 'm3.bin', 'board-2.bin'} <= firmware_manifest.keys():
     raise SystemExit("missing required WCN7850 firmware inputs")
 shutil.rmtree(out / 'firmware', ignore_errors=True)
 (out / 'firmware').mkdir()
+# Derived BDFs must be reproducible on a clean checkout, not fetched under an upstream filename.
+from sheng_wifi_bdf import derive
+if firmware_identity.get('bdf_derivation'):
+    names = ('board-2.bin', 'board.bin')
+    if any(not (firmware_source / n).is_file() or hashlib.sha256((firmware_source / n).read_bytes()).hexdigest() != firmware_manifest[n]['sha256'] for n in names):
+        url = (firmware_identity['repository'].rstrip('/') + '/-/raw/' + firmware_identity['revision']
+               + '/' + firmware_identity['directory'].strip('/') + '/board-2.bin')
+        with urllib.request.urlopen(url, timeout=60) as response:
+            upstream_bdf = response.read()
+        generated = derive(upstream_bdf)
+        for name, data in generated.items():
+            expected = firmware_manifest[name]
+            if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() != expected['sha256']:
+                raise SystemExit('Derived WCN7850 BDF differs from manifest: ' + name)
+        firmware_source.mkdir(parents=True, exist_ok=True)
+        for name, data in generated.items():
+            with tempfile.NamedTemporaryFile(dir=firmware_source, delete=False) as cache:
+                temporary = Path(cache.name)
+                cache.write(data)
+            os.replace(temporary, firmware_source / name)
 for name, expected in firmware_manifest.items():
-    if name not in ('amss.bin', 'amss2.bin', 'm3.bin', 'board-2.bin'):
+    if name not in ('amss.bin', 'amss2.bin', 'm3.bin', 'board-2.bin', 'board.bin'):
         raise SystemExit("unsupported WCN7850 firmware name")
     source = firmware_source / name
     if source.is_file():
@@ -75,7 +96,7 @@ binary.chmod(0o755)
 entitlements = out / "entitlements.plist"
 # iOS puts a daemon without this entitlement in a container; macOS has no containers for root daemons.
 entitlements.write_bytes(plistlib.dumps({} if macos else {"com.apple.private.security.no-container": True}))
-subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", "4096", "--identifier",
+subprocess.run(["codesign", "--force", "--sign", "-", "--pagesize", args.page_size, "--identifier",
     "org.unixnu.wifi.supplicant", "--entitlements", entitlements, binary], check=True)
 subprocess.run(["codesign", "--verify", "--strict", binary], check=True)
 detail = subprocess.run(["codesign", "--display", "--verbose=4", binary], check=True,

@@ -348,11 +348,13 @@ public:
             uint32_t code, sent, length;
             memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
             const bool set = code == SHENG_SIOCSA80211;
-            // The request's own length field is not filled. A set's payload has the length sent in front of it; a get that brings
-            // an output buffer has that buffer's size (4 bytes: the value alone).
+            // The request's own length field is not filled. A set's payload has the length sent in front of it; a get with a
+            // caller buffer passes sent = req_len (1..kDataMax, including <= 4 B buffers like 3 B COUNTRY_CODE and 4 B
+            // CONNECTION_ID) and room = req_len, while a scalar req_val get leaves sent = 0 and room = 4.
             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
                 if (set) length = sent;
+                else if (sent) length = sent < room ? sent : room;
                 else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
                 memcpy(input + kRequestAt + 24, &length, 4);
             }

@@ -99,7 +99,7 @@ int main(void)
 {
     Dev d;
     MhiBoot m;
-    const MhiIo io = {dev_read, dev_write, &d};
+    const MhiIo io = {dev_read, dev_write, &d, 0};
 
     /* A layout outside the register space is refused. */
     dev_init(&d); d.reg[MHI_BHIEOFF / 4] = 0xff0;

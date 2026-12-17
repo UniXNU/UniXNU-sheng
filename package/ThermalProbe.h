@@ -34,9 +34,14 @@ enum {
     THERMAL_READ_TRIES = 3,
     THERMAL_NONE = INT32_MIN                        /* no reading: sensor disabled, or no stable value */
 };
+#ifdef __APPLE__
+#define SHENG_THERMAL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_THERMAL_RO_CONST
+#endif
 /* TM and SROT bases of the three controllers. */
-static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] = {0x0c271000, 0x0c272000, 0x0c273000};
-static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] = {0x0c222000, 0x0c223000, 0x0c224000};
+static const uint64_t thermal_tm_base[THERMAL_CONTROLLERS] SHENG_THERMAL_RO_CONST = {0x0c271000, 0x0c272000, 0x0c273000};
+static const uint64_t thermal_srot_base[THERMAL_CONTROLLERS] SHENG_THERMAL_RO_CONST = {0x0c222000, 0x0c223000, 0x0c224000};
 
 /* The groups a row reports: the hottest sensor of each. The first three are the CPU frequency domains in order. */
 enum {
@@ -47,7 +52,7 @@ static const char *const thermal_group_name[THERMAL_GROUPS] = {"cpu0-2", "cpu3-6
 
 /* The group of each sensor, [controller][sensor]. */
 #define TG(x) THERMAL_GROUP_##x
-static const uint8_t thermal_group_of[THERMAL_CONTROLLERS][THERMAL_SENSORS] = {
+static const uint8_t thermal_group_of[THERMAL_CONTROLLERS][THERMAL_SENSORS] SHENG_THERMAL_RO_CONST = {
     /* aoss0, cpuss0..3, cpu3 top/bottom, cpu4, cpu5, cpu6, cpu7 top/middle/bottom */
     {TG(OTHER), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPUSS), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1), TG(CPU_D1),
      TG(CPU_D1), TG(CPU_D1), TG(CPU_D2), TG(CPU_D2), TG(CPU_D2)},
@@ -173,7 +178,8 @@ static inline unsigned thermal_put_degrees(char *row, unsigned n, unsigned size,
 static inline unsigned thermal_row_groups(char *row, unsigned size, uint32_t samples, const int32_t now[THERMAL_GROUPS],
                                           const int32_t peak[THERMAL_GROUPS])
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal] n=%u", samples);
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal] n=%u";
+    unsigned n = thermal_put(row, 0, size, fmt_head, samples);
     for (unsigned g = 0; g < THERMAL_GROUPS; ++g) {
         n = thermal_put(row, n, size, " %s ", thermal_group_name[g]);
         n = thermal_put_degrees(row, n, size, now[g]);
@@ -186,9 +192,11 @@ static inline unsigned thermal_row_groups(char *row, unsigned size, uint32_t sam
  * <0x300>/<0x304>/<0x30c>"; lmh is ThermalProbe.cpp's native_thermal_lmh. */
 static inline unsigned thermal_row_lmh(char *row, unsigned size, const uint32_t lmh[3][8])
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal lmh]");
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal lmh]";
+    static const char fmt_dom[] SHENG_THERMAL_RO_CONST = " d%u %u/%u MHz en%u ctl%x irq%u %x/%x/%x%s";
+    unsigned n = thermal_put(row, 0, size, fmt_head);
     for (unsigned d = 0; d < 3; ++d)
-        n = thermal_put(row, n, size, " d%u %u/%u MHz en%u ctl%x irq%u %x/%x/%x%s", d, lmh[d][0] / 1000, lmh[d][1] / 1000, lmh[d][2], lmh[d][3],
+        n = thermal_put(row, n, size, fmt_dom, d, lmh[d][0] / 1000, lmh[d][1] / 1000, lmh[d][2], lmh[d][3],
                         lmh[d][7], lmh[d][4], lmh[d][5], lmh[d][6], d < 2 ? " |" : "");
     return n;
 }
@@ -197,19 +205,23 @@ static inline unsigned thermal_row_lmh(char *row, unsigned size, const uint32_t 
  * running frequency in a limited sample; limit is ThermalProbe.cpp's native_thermal_limit. */
 static inline unsigned thermal_row_limit(char *row, unsigned size, const int32_t limit[3][8])
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal limit]");
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal limit]";
+    static const char fmt_dom[] SHENG_THERMAL_RO_CONST = " d%u %d/%d at ";
+    static const char fmt_free[] SHENG_THERMAL_RO_CONST = " free ";
+    static const char fmt_low[] SHENG_THERMAL_RO_CONST = " low %d MHz%s";
+    unsigned n = thermal_put(row, 0, size, fmt_head);
     for (unsigned d = 0; d < 3; ++d) {
-        n = thermal_put(row, n, size, " d%u %d/%d at ", d, limit[d][0], limit[d][1]);
+        n = thermal_put(row, n, size, fmt_dom, d, limit[d][0], limit[d][1]);
         n = thermal_put_degrees(row, n, size, limit[d][2]);
         n = thermal_put(row, n, size, "/");
         n = thermal_put_degrees(row, n, size, limit[d][3]);
         n = thermal_put(row, n, size, "/");
         n = thermal_put_degrees(row, n, size, limit[d][4]);
-        n = thermal_put(row, n, size, " free ");
+        n = thermal_put(row, n, size, fmt_free);
         n = thermal_put_degrees(row, n, size, limit[d][5]);
         n = thermal_put(row, n, size, "/");
         n = thermal_put_degrees(row, n, size, limit[d][6]);
-        n = thermal_put(row, n, size, " low %d MHz%s", limit[d][7] / 1000, d < 2 ? " |" : "");
+        n = thermal_put(row, n, size, fmt_low, limit[d][7] / 1000, d < 2 ? " |" : "");
     }
     return n;
 }
@@ -217,7 +229,8 @@ static inline unsigned thermal_row_limit(char *row, unsigned size, const int32_t
 static inline unsigned thermal_row_raw(char *row, unsigned size, unsigned controller, uint32_t version, uint32_t ctrl, uint32_t over,
                                        const int32_t mc[THERMAL_SENSORS])
 {
-    unsigned n = thermal_put(row, 0, size, "[thermal raw] t%u v=%x ctl=%x over=%x:", controller, version, ctrl, over);
+    static const char fmt_head[] SHENG_THERMAL_RO_CONST = "[thermal raw] t%u v=%x ctl=%x over=%x:";
+    unsigned n = thermal_put(row, 0, size, fmt_head, controller, version, ctrl, over);
     for (unsigned s = 0; s < THERMAL_SENSORS; ++s)
         n = mc[s] == THERMAL_NONE ? thermal_put(row, n, size, " -") : thermal_put(row, n, size, " %d", mc[s] / 100);
     return n;
@@ -235,5 +248,14 @@ typedef struct {
     int32_t  mem_mc;        /* TSENS1 sensor 9 (mem-thermal) in millidegrees (THERMAL_NONE when unavailable) */
     uint32_t pressure_level;/* fused multi-source OSThermalPressureLevel (0..4) from ThermalLevel */
 } ShengThermalBoostSnapshot;
+
+/* Effective TSENS sampling period in milliseconds: 0 while the system is sleeping (pause all TSENS MMIO),
+ * at least 1000 ms while the display panel is off, otherwise the configured base period. */
+static inline uint32_t thermal_sampler_period_ms(uint32_t base_ms, uint32_t sleeping, uint32_t panel_off)
+{
+    if (sleeping) return 0u;
+    if (panel_off) return base_ms < 1000u ? 1000u : base_ms;
+    return base_ms;
+}
 
 #endif

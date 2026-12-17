@@ -14,43 +14,8 @@
 #include "nw_abi.h"
 #include "WifiScan.h"
 #include "WifiScanResult.h"
+#include "WifiLink.h"
 #include "WifiAwdlIoucRing.h"
-
-/* Self-contained Apple80211 channel/PHY bit definitions used by AWDL (compatible with WifiLink.h). */
-#ifndef SHENG_WIFI_LINK_H
-#define SHENG_APPLE80211_MODE_AUTO 0x01u
-#define SHENG_APPLE80211_MODE_11A  0x02u
-#define SHENG_APPLE80211_MODE_11B  0x04u
-#define SHENG_APPLE80211_MODE_11G  0x08u
-#define SHENG_APPLE80211_MODE_11N  0x10u
-#define SHENG_APPLE80211_MODE_11AC 0x80u
-#define SHENG_APPLE80211_MODE_11AX 0x100u
-#define SHENG_APPLE80211_MODE_11BE 0x200u
-#define SHENG_APPLE80211_SUPPORTED_MODES (SHENG_APPLE80211_MODE_AUTO | SHENG_APPLE80211_MODE_11A | \
-    SHENG_APPLE80211_MODE_11B | SHENG_APPLE80211_MODE_11G | SHENG_APPLE80211_MODE_11N | \
-    SHENG_APPLE80211_MODE_11AC | SHENG_APPLE80211_MODE_11AX | SHENG_APPLE80211_MODE_11BE)
-#define SHENG_APPLE80211_C_FLAG_20MHZ  0x0002u
-#define SHENG_APPLE80211_C_FLAG_2GHZ   0x0008u
-#define SHENG_APPLE80211_C_FLAG_5GHZ   0x0010u
-#define SHENG_APPLE80211_C_FLAG_ACTIVE 0x0080u
-#define SHENG_APPLE80211_C_FLAG_6GHZ   0x2000u
-#define NW_BW_20 1u
-static inline uint32_t sheng_wifi_channel_number(uint32_t mhz) {
-  if (mhz >= 5955u && mhz <= 7115u) return (mhz - 5950u) / 5u;
-  if (mhz == 5935u) return 2u;
-  if (mhz >= 4900u) return (mhz - 5000u) / 5u;
-  if (mhz == 2484u) return 14u;
-  if (mhz >= 2412u && mhz <= 2472u) return (mhz - 2407u) / 5u;
-  return 0u;
-}
-static inline uint32_t sheng_wifi_channel_flags(uint32_t mhz, uint8_t bw_code) {
-  (void)bw_code;
-  uint32_t band = mhz >= 5925u ? SHENG_APPLE80211_C_FLAG_6GHZ
-                : mhz >= 4900u ? SHENG_APPLE80211_C_FLAG_5GHZ
-                : SHENG_APPLE80211_C_FLAG_2GHZ;
-  return band | SHENG_APPLE80211_C_FLAG_20MHZ;
-}
-#endif
 
 #ifdef __cplusplus
 extern "C" {

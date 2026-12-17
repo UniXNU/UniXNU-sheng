@@ -12,10 +12,19 @@
 #include <pexpert/pexpert.h>
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
+#include <kern/clock.h>
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include <IOKit/pwr_mgt/RootDomain.h>
+#endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(void);
+extern "C" IOService *native_hid_pen_pointer_allocate(void);
+#endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -180,6 +189,28 @@ __attribute__((noinline)) void native_hid_live_checkpoint(IOService *device) {
 // the kernel's data segment).
 volatile uint64_t *native_touch_report_ring;
 volatile uint32_t native_touch_report_count;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+static volatile uint64_t gHidLastUserActivityMs;
+static void hidTickleUserActivity(void) {
+    if (&native_keyboard_lid_closed && __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ull;
+    const uint64_t stamped = nowMs ? nowMs : 1ull;
+    uint64_t prev = __atomic_load_n(&gHidLastUserActivityMs, __ATOMIC_ACQUIRE);
+    if (prev && stamped >= prev && stamped - prev < 3000ull) return;
+    if (!__atomic_compare_exchange_n(&gHidLastUserActivityMs, &prev, stamped, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        IOService *src = reinterpret_cast<IOService *>(static_cast<uintptr_t>(native_hid_input_object));
+        root->requestUserActive(src ? src : static_cast<IOService *>(root), "sheng hid");
+    }
+}
+#endif
 void native_hid_input_observed(unsigned event,int result) {
     if(event<8){native_hid_input_events[event]=native_hid_input_events[event]+1;native_hid_input_results[event]=result;}
     if(event==6 && native_touch_report_ring) {
@@ -187,6 +218,9 @@ void native_hid_input_observed(unsigned event,int result) {
         native_touch_report_ring[n&65535]=mach_absolute_time();
         native_touch_report_count=n+1;
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (result == 0 && (event == 5 || event == 6)) hidTickleUserActivity();
+#endif
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {
@@ -241,6 +275,35 @@ void native_hid_input_probe(void) {
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned pen = 0;
+                    if (started && PE_parse_boot_argn("touch-pen", &pen, sizeof pen) && pen == 1) {
+                        IOService *pointer=native_hid_pen_pointer_allocate();
+                        const bool pointerAttached=pointer && pointer->init() && pointer->attach(resource);
+                        if(!pointerAttached || !pointer->start(resource)) {
+                            if(pointerAttached)pointer->detach(resource);
+                            OSSafeReleaseNULL(pointer);
+                        }
+                        IOService *devicePen = native_hid_pen_allocate();
+                        const bool attachedPen = devicePen && devicePen->init() && devicePen->attach(resource);
+                        if (!attachedPen || !devicePen->start(resource)) {
+                            if (attachedPen) devicePen->detach(resource);
+                            OSSafeReleaseNULL(devicePen);
+                        }
+                    }
+#else
+                    unsigned buttons = 0;
+                    if (started && native_hid_power_key_allocate &&
+                        PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {
+                        // Dedicated Consumer Control (0x0C/0x01) power/volume key HID service for iPadOS 27.
+                        IOService *powerKey = native_hid_power_key_allocate();
+                        const bool pkAttached = powerKey && powerKey->metaCast("IOHIDDevice") && powerKey->init() && powerKey->attach(resource);
+                        if (!pkAttached || !powerKey->start(resource)) {
+                            if (pkAttached) powerKey->detach(resource);
+                            OSSafeReleaseNULL(powerKey);
+                        }
+                    }
+#endif
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.
                 }

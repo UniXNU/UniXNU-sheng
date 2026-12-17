@@ -1,0 +1,704 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8550 DPU 9.0 Display Backend for Xiaomi Pad 6S Pro (sheng, NT36532E 3048x2032).
+//
+// Registers with GopFramebuffer's NativeDpuBackend.h interface and uses the shared
+// SM8550 DPU 9.0 kit (Sm8550Dpu9Catalog/Planes/Color/Sync.h) to provide:
+//   - 2-LM / 2-pipe (3048x2032, 1524 px/LM, DSC 1.1 762x16, splash 0xb8000000)
+//   - Multi-layer SSPP allocation (VIG0..3 + DMA0..5) and SmartDMA v2.5 Multi-Rect
+//   - QSEED4 v3.2 scaling, NV12/P010 CSC10, 10-bit l10r, FP16 RGhA
+//   - UBWC 4.0 (MDSS+0x58 readback + FDT highest_bank_bit) and per-pipe error counters
+//   - Same-layout FetchLayout fast-flip (address + CTL_FLUSH only)
+//   - DSPP PCC/GC/IGC/Dither helpers and GPU<->DPU scanout sync (RecoveryDrain,
+//     ProofCache, ScanoutWaitCoordinator, DeferredFenceQuery)
+//   - VFP-scheduled DSI DCS (DSI_DMA_SCHEDULE_CTRL @ DSI + 0x100)
+//
+// All MMIO mappings align down to PAGE_SIZE so this driver works identically on
+// 16 KiB CPU + 4 KiB GPU hybrid kernels and 4 KiB CPU kernels.
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#include "NativeDpuBackend.h"
+#include "dpu/Sm8550Dpu9Catalog.h"
+#include "dpu/Sm8550Dpu9Planes.h"
+#include "dpu/Sm8550Dpu9Color.h"
+#include "dpu/Sm8550Dpu9Sync.h"
+
+#ifndef SHENG_DPU9_HOST_TEST
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSSharedPtr.h>
+#include <mach/mach_time.h>
+#include <mach/vm_param.h>
+#include <pexpert/pexpert.h>
+#endif
+
+namespace {
+
+constexpr uint32_t kShengPanelWidth  = 3048u;
+constexpr uint32_t kShengPanelHeight = 2032u;
+constexpr uint8_t  kShengPanelMixers = 2u;
+constexpr uint32_t kShengDscSliceW   = 762u;
+constexpr uint32_t kShengDscSliceH   = 16u;
+constexpr uint64_t kShengSplashBase  = 0xb8000000ull;
+constexpr uint32_t kShengDefaultHz   = 120u;
+constexpr uint32_t kDsiDmaSchedCtrl  = 0x0100u;
+
+// NT36532E video-mode vertical timing constants (vertical sync + back porch).
+constexpr uint32_t kNt36532eVpw = 2u;
+constexpr uint32_t kNt36532eVbp = 14u;
+
+// REC1 register offsets inside SSPP (SM8550 DPU 9.0 SmartDMA v2.5).
+constexpr uint32_t kSsppRec1SrcSize   = 0x0160u;
+constexpr uint32_t kSsppRec1OutSize   = 0x0164u;
+constexpr uint32_t kSsppRec1SrcXy     = 0x0168u;
+constexpr uint32_t kSsppRec1OutXy     = 0x016cu;
+constexpr uint32_t kSsppMultirectOp   = 0x0158u;
+
+// CTL flush bits for Layer Mixers 0..1 and CTL_ACTIVE.
+constexpr uint32_t kCtlFlushLm0       = 1u << 6;
+constexpr uint32_t kCtlFlushLm1       = 1u << 7;
+constexpr uint32_t kCtlFlushActive    = 1u << 31;
+
+// MMIO abstraction (real IODeviceMemory in kernel, mock register bank in host tests).
+struct MmioOps {
+    void *cookie;
+    uint32_t (*rdMdss)(void *cookie, uint32_t off);
+    void     (*wrMdss)(void *cookie, uint32_t off, uint32_t val);
+    uint32_t (*rdMdp)(void *cookie, uint32_t off);
+    void     (*wrMdp)(void *cookie, uint32_t off, uint32_t val);
+    uint32_t (*rdDsi)(void *cookie, unsigned dsiIdx, uint32_t off);
+    void     (*wrDsi)(void *cookie, unsigned dsiIdx, uint32_t off, uint32_t val);
+    uint64_t (*nowAbs)(void *cookie);
+    uint32_t (*fdtHbb)(void *cookie);
+    void     (*barrier)(void *cookie);
+};
+
+#ifndef SHENG_DPU9_HOST_TEST
+struct MmioRegion {
+    OSSharedPtr<IOMemoryMap> map;
+    volatile uint8_t *va = nullptr;
+
+    bool mapPhys(uint64_t phys, uint64_t bytes) {
+        const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+        const uint64_t offset = phys & pageMask;
+        const uint64_t span = (bytes + offset + pageMask) & ~pageMask;
+        IODeviceMemory *mem = IODeviceMemory::withRange(phys - offset, span);
+        if (!mem) return false;
+        map = OSSharedPtr<IOMemoryMap>(mem->map(kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+        mem->release();
+        va = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress() + offset) : nullptr;
+        return va != nullptr;
+    }
+
+    void unmap() {
+        map.reset();
+        va = nullptr;
+    }
+
+    uint32_t rd32(uint32_t off) const {
+        return va ? *reinterpret_cast<const volatile uint32_t *>(va + off) : 0u;
+    }
+
+    void wr32(uint32_t off, uint32_t val) const {
+        if (va) *reinterpret_cast<volatile uint32_t *>(va + off) = val;
+    }
+};
+
+struct KernelMmio {
+    MmioRegion mdss;
+    MmioRegion mdp;
+    MmioRegion dsi[2];
+
+    bool mapAll() {
+        return mdss.mapPhys(sm8550_dpu9::kMdssPhysBase, sm8550_dpu9::kMdssRegionSize) &&
+               mdp.mapPhys(sm8550_dpu9::kMdpPhysBase, sm8550_dpu9::kMdpRegionSize) &&
+               dsi[0].mapPhys(sm8550_dpu9::kDsi0PhysBase, 0x1000u) &&
+               dsi[1].mapPhys(sm8550_dpu9::kDsi1PhysBase, 0x1000u);
+    }
+
+    void unmapAll() {
+        dsi[1].unmap();
+        dsi[0].unmap();
+        mdp.unmap();
+        mdss.unmap();
+    }
+};
+
+KernelMmio gKernelMmio;
+
+uint32_t kRdMdss(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->mdss.rd32(off); }
+void     kWrMdss(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->mdss.wr32(off, v); }
+uint32_t kRdMdp(void *c, uint32_t off) { return static_cast<KernelMmio *>(c)->mdp.rd32(off); }
+void     kWrMdp(void *c, uint32_t off, uint32_t v) { static_cast<KernelMmio *>(c)->mdp.wr32(off, v); }
+uint32_t kRdDsi(void *c, unsigned i, uint32_t off) { return i < 2u ? static_cast<KernelMmio *>(c)->dsi[i].rd32(off) : 0u; }
+void     kWrDsi(void *c, unsigned i, uint32_t off, uint32_t v) { if (i < 2u) static_cast<KernelMmio *>(c)->dsi[i].wr32(off, v); }
+uint64_t kNowAbs(void *) { return mach_absolute_time(); }
+void     kBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+
+uint32_t kFdtHbb(void *) {
+    static const char *const kPaths[] = {
+        "/soc@0/display-subsystem@ae00000",
+        "/soc/display-subsystem@ae00000",
+        "/chosen",
+    };
+    for (const char *path : kPaths) {
+        IORegistryEntry *entry = IORegistryEntry::fromPath(path, gIODTPlane);
+        if (!entry) continue;
+        OSData *prop = OSDynamicCast(OSData, entry->getProperty("qcom,highest-bank-bit"));
+        if (!prop) prop = OSDynamicCast(OSData, entry->getProperty("highest-bank-bit"));
+        uint32_t hbb = 0u;
+        if (prop && prop->getLength() == 4u) {
+            memcpy(&hbb, prop->getBytesNoCopy(), 4u);
+            // FDT cells are big-endian if raw; handle both little and big endian values in 14..16.
+            if (hbb < 14u || hbb > 16u) {
+                const uint32_t swapped = __builtin_bswap32(hbb);
+                if (swapped >= 14u && swapped <= 16u) hbb = swapped;
+            }
+        }
+        entry->release();
+        if (hbb >= 14u && hbb <= 16u) return hbb;
+    }
+    return 0u;
+}
+#endif
+
+struct Dpu9State {
+    MmioOps io{};
+    sm8550_dpu9::PanelTopology topo{kShengPanelWidth, kShengPanelHeight, kShengPanelMixers};
+    sm8550_dpu9::UbwcConfig ubwc{};
+    sm8550_dpu9::UbwcErrorCounters ubwcErrors{};
+    sm8550_dpu9::RecoveryDrain recoveryDrain{};
+    sm8550_dpu9::ProofCache proofCache{};
+    sm8550_dpu9::ScanoutWaitCoordinator waitCoord{};
+    sm8550_dpu9::DeferredFenceQuery deferredFence{};
+
+    bool started = false;
+    bool blanked = false;
+    bool hasLayout = false;
+    uint32_t refreshHz = kShengDefaultHz;
+    uint32_t defaultBgraFmt = 0x237ffu;
+    uint32_t defaultBgraPat = 0x03020001u;
+    uint32_t pendingFlushMask = 0u;
+    uint64_t splashBase = kShengSplashBase;
+    uint32_t dscSliceW = kShengDscSliceW;
+    uint32_t dscSliceH = kShengDscSliceH;
+
+    native_dpu::FetchLayout lastLayout{};
+    sm8550_dpu9::rm::Plan lastPlan{};
+    native_dpu::SurfaceKey liveKeys[native_dpu::kMaxLayers]{};
+    uint32_t liveKeyCount = 0u;
+    native_dpu::SurfaceKey stagedKeys[native_dpu::kMaxLayers]{};
+    uint32_t stagedKeyCount = 0u;
+
+    // Telemetry counters for diagnostics.
+    uint32_t presents = 0u;
+    uint32_t fastFlips = 0u;
+    uint32_t fullPrograms = 0u;
+    uint32_t latches = 0u;
+    uint32_t vfpDcsCount = 0u;
+    uint32_t lastDsiSched = 0u;
+};
+
+Dpu9State gDpu9;
+
+static void convertLayers(const native_dpu::LayerDesc *layers, uint32_t count,
+                          bool active[sm8550_dpu9::kMaxLayers],
+                          sm8550_dpu9::Geometry geom[sm8550_dpu9::kMaxLayers],
+                          sm8550_dpu9::Video video[sm8550_dpu9::kMaxLayers],
+                          sm8550_dpu9::UbwcSurface ubwc[sm8550_dpu9::kMaxLayers],
+                          sm8550_dpu9::rm::LayerCaps caps[sm8550_dpu9::kMaxLayers]) {
+    const uint32_t n = count < sm8550_dpu9::kMaxLayers ? count : sm8550_dpu9::kMaxLayers;
+    for (uint32_t i = 0; i < sm8550_dpu9::kMaxLayers; ++i) {
+        active[i] = false;
+        geom[i] = {};
+        video[i] = {};
+        ubwc[i] = {};
+        caps[i] = {false};
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto &L = layers[i];
+        active[i] = L.active;
+        if (!L.active) continue;
+        geom[i] = {L.geom.sx, L.geom.sy, L.geom.sw, L.geom.sh,
+                   L.geom.dx, L.geom.dy, L.geom.dw, L.geom.dh};
+        video[i] = {L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
+                    L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
+        ubwc[i] = {L.ubwc.active, L.ubwc.pixelOffset, L.ubwc.pixelPitch, L.ubwc.flagPitch, L.ubwc.totalBytes};
+        const bool isRgbSingle = !L.video.enabled() && L.format != native_dpu::kFmtRgba16f && !L.ubwc.active;
+        caps[i] = {L.mrEligible && isRgbSingle && !geom[i].scaled()};
+    }
+}
+
+static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *layers, uint32_t count,
+                            sm8550_dpu9::rm::Plan &plan) {
+    if (!layers || !count || count > native_dpu::kMaxLayers) return false;
+    bool active[sm8550_dpu9::kMaxLayers];
+    sm8550_dpu9::Geometry geom[sm8550_dpu9::kMaxLayers];
+    sm8550_dpu9::Video video[sm8550_dpu9::kMaxLayers];
+    sm8550_dpu9::UbwcSurface ubwc[sm8550_dpu9::kMaxLayers];
+    sm8550_dpu9::rm::LayerCaps caps[sm8550_dpu9::kMaxLayers];
+    convertLayers(layers, count, active, geom, video, ubwc, caps);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!layers[i].active) continue;
+        const auto &L = layers[i];
+        if (!L.iova) return false;
+        if (L.video.enabled()) {
+            if (!sm8550_dpu9::isVideoFourcc(L.format)) return false;
+            sm8550_dpu9::Qseed4Config qcfg{};
+            if (!sm8550_dpu9::computeQseed4Config(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh, true, qcfg))
+                return false;
+        } else {
+            sm8550_dpu9::PixelFormat pf{};
+            if (!sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf))
+                return false;
+            if (L.ubwc.active) {
+                if (!sm8550_dpu9::ubwcCovers(L.ubwc.totalBytes, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
+                                             L.ubwc.flagPitch, uint64_t(L.geom.sx) + L.geom.sw,
+                                             uint64_t(L.geom.sy) + L.geom.sh))
+                    return false;
+            } else if (!L.stride || L.stride < L.geom.sw * pf.bpp) {
+                return false;
+            }
+            if (geom[i].scaled()) {
+                sm8550_dpu9::Qseed4Config qcfg{};
+                if (!sm8550_dpu9::computeQseed4Config(L.geom.sw, L.geom.sh, L.geom.dw, L.geom.dh, false, qcfg))
+                    return false;
+            }
+        }
+    }
+    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, true, true, plan);
+}
+
+static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
+                                 const native_dpu::LayerDesc &L) {
+    const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+    if (L.video.enabled()) {
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.video.yBase);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova + L.video.uvBase);
+    } else if (L.ubwc.active) {
+        const sm8550_dpu9::UbwcSurface us{true, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
+                                          L.ubwc.flagPitch, L.ubwc.totalBytes};
+        const auto ur = sm8550_dpu9::encodeUbwcPipeRegs(L.iova, us, st.ubwc);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, ur.src0Addr);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, ur.src2Addr);
+    } else {
+        const uint32_t addrReg = (a.rect == 0u) ? sm8550_dpu9::kSsppSrc0Addr : sm8550_dpu9::kSsppSrc1Addr;
+        st.io.wrMdp(st.io.cookie, base + addrReg, L.iova);
+    }
+}
+
+static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
+                            const native_dpu::LayerDesc &L) {
+    const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+    const uint32_t sliceW = st.topo.sliceWidth();
+    const uint32_t outW = uint32_t(a.ox1 - a.ox0);
+    const uint32_t outH = uint32_t(a.oy1 - a.oy0);
+    const uint32_t lmX = a.ox0 - uint32_t(a.slice) * sliceW;
+    const uint32_t lmY = a.oy0;
+
+    // Proportional source crop for multi-LM horizontal split.
+    const uint32_t srcRelX = L.geom.dw ? uint32_t((uint64_t(a.ox0 - L.geom.dx) * L.geom.sw) / L.geom.dw) : 0u;
+    const uint32_t srcW = L.geom.dw ? uint32_t((uint64_t(outW) * L.geom.sw) / L.geom.dw) : outW;
+    const uint32_t srcH = L.geom.sh;
+    const uint32_t srcX = L.geom.sx + srcRelX;
+    const uint32_t srcY = L.geom.sy;
+
+    if (a.rect == 0u) {
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    (srcH << 16) | srcW);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (srcH << 16) | srcW);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (srcY << 16) | srcX);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    (outH << 16) | outW);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (lmY << 16) | lmX);
+
+        uint32_t opMode = 0u;
+        if (L.video.enabled()) {
+            const sm8550_dpu9::Video v{L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
+                                       L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, (v.uvPitch << 16) | v.yPitch);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, sm8550_dpu9::encodeVideoSrcFormat(v));
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, 0x03020001u);
+
+            const auto csc = sm8550_dpu9::encodeCsc10Regs(v);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10Offset, csc.opMode);
+            for (unsigned j = 0; j < 5u; ++j)
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppCsc10CoeffBase + j * 4u, csc.coeff[j]);
+        } else {
+            sm8550_dpu9::PixelFormat pf{};
+            (void)sm8550_dpu9::decodePixelFormat(L.format, 0u, st.defaultBgraFmt, st.defaultBgraPat, pf);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcFormat, pf.srcFormat);
+            st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcUnpackPat, pf.unpackPattern);
+            if (L.ubwc.active) {
+                const sm8550_dpu9::UbwcSurface us{true, L.ubwc.pixelOffset, L.ubwc.pixelPitch,
+                                                  L.ubwc.flagPitch, L.ubwc.totalBytes};
+                const auto ur = sm8550_dpu9::encodeUbwcPipeRegs(L.iova, us, st.ubwc);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, ur.ystride0);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, ur.ystride1);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppUbwcStaticCtrl, ur.ubwcStaticCtrl);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFetchConfig, ur.fetchConfig);
+                opMode |= ur.srcOpModeBit;
+            } else {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride0, L.stride);
+            }
+            if (pf.isFp16) {
+                const auto srcTr = static_cast<sm8550_dpu9::Transfer>(L.transfer);
+                const uint32_t fpOp = sm8550_dpu9::fp16OpMode(srcTr, sm8550_dpu9::Transfer::Sdr);
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppFp16Rec0Offset, fpOp);
+            }
+        }
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcOpMode, opMode);
+
+        // QSEED4 v3.2 programming on VIG pipes.
+        if (sm8550_dpu9::rm::isVig(a.pipe)) {
+            sm8550_dpu9::Qseed4Config qcfg{};
+            if (sm8550_dpu9::computeQseed4Config(srcW, srcH, outW, outH, L.video.enabled(), qcfg)) {
+                st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4OpMode, qcfg.opMode);
+                if (qcfg.enabled) {
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x10u, qcfg.phaseStepX);
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x14u, qcfg.phaseStepY);
+                    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppQseed4Offset + 0x20u, (qcfg.preloadY << 16) | qcfg.preloadX);
+                }
+            }
+        }
+        // SmartDMA Multi-Rect mode control.
+        const uint32_t mrCtl = (a.mrMode == sm8550_dpu9::rm::kParallel) ? 0x1u :
+                               (a.mrMode == sm8550_dpu9::rm::kTimeMx)   ? 0x3u : 0x0u;
+        st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, mrCtl);
+    } else {
+        // SmartDMA REC1 secondary rectangle.
+        st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcSize, (srcH << 16) | srcW);
+        st.io.wrMdp(st.io.cookie, base + kSsppRec1SrcXy,   (srcY << 16) | srcX);
+        st.io.wrMdp(st.io.cookie, base + kSsppRec1OutSize, (outH << 16) | outW);
+        st.io.wrMdp(st.io.cookie, base + kSsppRec1OutXy,   (lmY << 16) | lmX);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcYstride1, L.stride);
+    }
+
+    programPipeAddresses(st, a, L);
+}
+
+static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank) {
+    const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
+    uint32_t fetchActive = 0u;
+    uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1 | kCtlFlushActive;
+
+    for (unsigned s = 0; s < st.topo.mixers; ++s) {
+        uint32_t ext[5] = {};
+        if (!blank) {
+            for (unsigned i = 0; i < plan.count; ++i) {
+                const auto &a = plan.items[i];
+                if (a.slice != s) continue;
+                sm8550_dpu9::rm::encodeStage(a.pipe, a.rect, a.stage, ext);
+                fetchActive |= sm8550_dpu9::rm::fetchActiveBit(a.pipe);
+                flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+            }
+        } else {
+            uint32_t c0 = 0u, c1 = 0u;
+            sm8550_dpu9::packBorderColor(0xff000000u, c0, c1);
+            const uint32_t lm = sm8550_dpu9::lmBase(s);
+            st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor0, c0);
+            st.io.wrMdp(st.io.cookie, lm + sm8550_dpu9::kLmBorderColor1, c1);
+        }
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayer0 + s * 4u,    ext[0]);
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt0 + s * 4u, ext[1]);
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt1 + s * 4u, ext[2]);
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt2 + s * 4u, ext[3]);
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlLayerExt3 + s * 4u, ext[4]);
+    }
+
+    st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFetchPipeActive, fetchActive);
+    st.io.barrier(st.io.cookie);
+    st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlFlush, flushMask);
+    st.io.barrier(st.io.cookie);
+    st.pendingFlushMask = flushMask;
+}
+
+static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st) return false;
+    if (!width) width = kShengPanelWidth;
+    if (!height) height = kShengPanelHeight;
+    const uint8_t mixers = (width >= 2048u && (width % 2u) == 0u) ? 2u : 1u;
+    const sm8550_dpu9::PanelTopology topo{width, height, mixers};
+    if (!topo.valid()) return false;
+
+#ifndef SHENG_DPU9_HOST_TEST
+    if (!st->io.rdMdp) {
+        if (!gKernelMmio.mapAll()) return false;
+        st->io = {&gKernelMmio, kRdMdss, kWrMdss, kRdMdp, kWrMdp, kRdDsi, kWrDsi, kNowAbs, kFdtHbb, kBarrier};
+    }
+#else
+    if (!st->io.rdMdp) return false;
+#endif
+
+    st->topo = topo;
+    st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
+    const uint32_t mdss58 = st->io.rdMdss(st->io.cookie, sm8550_dpu9::kMdssUbwcStatic);
+    const uint32_t fdtHbb = st->io.fdtHbb ? st->io.fdtHbb(st->io.cookie) : 0u;
+    st->ubwc = sm8550_dpu9::resolveUbwcConfig(mdss58, fdtHbb);
+    st->ubwcErrors.reset();
+
+    // Capture bootloader's live VIG0 BGRA format/unpack pattern if valid.
+    const uint32_t liveFmt = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat);
+    const uint32_t livePat = st->io.rdMdp(st->io.cookie, sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat);
+    if (liveFmt) st->defaultBgraFmt = liveFmt;
+    if (livePat) st->defaultBgraPat = livePat;
+
+    st->started = true;
+    st->blanked = false;
+    st->hasLayout = false;
+    st->pendingFlushMask = 0u;
+    return true;
+}
+
+static void dpu9Stop(void *ctx) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st) return;
+    st->started = false;
+    st->hasLayout = false;
+    st->pendingFlushMask = 0u;
+    for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+    st->liveKeyCount = 0u;
+    st->stagedKeyCount = 0u;
+#ifndef SHENG_DPU9_HOST_TEST
+    if (st->io.cookie == &gKernelMmio) {
+        gKernelMmio.unmapAll();
+        st->io = {};
+    }
+#endif
+}
+
+static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount) {
+    auto *st = static_cast<const Dpu9State *>(ctx);
+    if (!st || !st->started) return false;
+    sm8550_dpu9::rm::Plan plan{};
+    return validateAndPlan(*st, layers, layerCount, plan);
+}
+
+static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t layerCount,
+                        bool fastFlip, uint64_t *outLatchHint) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started) return false;
+
+    const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
+    const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
+
+    if (reusePlan) {
+        uint32_t flushMask = kCtlFlushActive;
+        for (unsigned i = 0; i < st->lastPlan.count; ++i) {
+            const auto &a = st->lastPlan.items[i];
+            programPipeAddresses(*st, a, layers[a.layer]);
+            flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+        }
+        st->io.barrier(st->io.cookie);
+        st->io.wrMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush, flushMask);
+        st->io.barrier(st->io.cookie);
+        st->pendingFlushMask = flushMask;
+        ++st->fastFlips;
+    } else {
+        sm8550_dpu9::rm::Plan plan{};
+        if (!validateAndPlan(*st, layers, layerCount, plan)) return false;
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto &a = plan.items[i];
+            programPipeFull(*st, a, layers[a.layer]);
+        }
+        programCtl0Mixers(*st, plan, false);
+        st->lastPlan = plan;
+        st->lastLayout = nextLayout;
+        st->hasLayout = true;
+        st->blanked = false;
+        ++st->fullPrograms;
+    }
+
+    // Track staged surface keys so pollLatched promotes them to live scanout keys.
+    st->stagedKeyCount = 0u;
+    for (uint32_t i = 0; i < layerCount && st->stagedKeyCount < native_dpu::kMaxLayers; ++i) {
+        if (!layers[i].active) continue;
+        st->stagedKeys[st->stagedKeyCount++] = layers[i].surface;
+        const uint64_t key = layers[i].surface.first ? layers[i].surface.first : layers[i].iova;
+        st->waitCoord.setLiveSlot(st->stagedKeyCount - 1u, key);
+    }
+    for (uint32_t i = st->stagedKeyCount; i < native_dpu::kMaxLayers; ++i)
+        st->waitCoord.setLiveSlot(i, 0u);
+
+    // Observe per-pipe UBWC error status on active pipes.
+    for (unsigned i = 0; i < st->lastPlan.count; ++i) {
+        const unsigned p = st->lastPlan.items[i].pipe;
+        const uint32_t err = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ssppBase(p) + sm8550_dpu9::kSsppUbwcErrorStatus);
+        if (err) st->ubwcErrors.observe(p, err);
+    }
+
+    ++st->presents;
+    if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
+    return true;
+}
+
+static bool dpu9Blank(void *ctx, bool blankOn) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started) return false;
+    if (blankOn) {
+        programCtl0Mixers(*st, st->lastPlan, true);
+        st->blanked = true;
+        for (unsigned i = 0; i < native_dpu::kMaxLayers; ++i) st->waitCoord.setLiveSlot(i, 0u);
+        st->liveKeyCount = 0u;
+        st->stagedKeyCount = 0u;
+    } else {
+        st->blanked = false;
+        st->hasLayout = false; // force full re-program on next present
+    }
+    return true;
+}
+
+static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started) return false;
+    const uint32_t pending = st->io.rdMdp(st->io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
+    if ((pending & st->pendingFlushMask) != 0u) return false;
+
+    st->pendingFlushMask = 0u;
+    for (uint32_t i = 0; i < st->stagedKeyCount; ++i) st->liveKeys[i] = st->stagedKeys[i];
+    st->liveKeyCount = st->stagedKeyCount;
+    ++st->latches;
+    if (outConfirmAbs && st->io.nowAbs) *outConfirmAbs = st->io.nowAbs(st->io.cookie);
+    if (st->waitCoord.scanoutReleased()) {
+#ifndef SHENG_DPU9_HOST_TEST
+        if (&native_dpu_scanout_released) native_dpu_scanout_released();
+#endif
+    }
+    return true;
+}
+
+static bool dpu9QuerySurfaceFences(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count,
+                                   uint32_t *issued, uint32_t *retired, uint32_t *status) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started || !keys || !count) {
+        if (status) *status = native_dpu::kFenceUnavailable;
+        return false;
+    }
+    const uint32_t curIssued = issued ? *issued : 0u;
+    const uint32_t curRetired = retired ? *retired : 0u;
+    if (!st->recoveryDrain.ready(0u, curIssued, curRetired)) {
+        if (status) *status = native_dpu::kFenceRecoveryDrain;
+        return false;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!keys[i].pages || keys[i].pages > native_dpu::kMaxSlotPages || !keys[i].first) {
+            if (status) *status = native_dpu::kFenceInvalidKey;
+            return false;
+        }
+        if (keys[i].mappingSerial && !st->proofCache.contains(keys[i].mappingSerial)) {
+            st->proofCache.remember(keys[i].mappingSerial);
+        }
+    }
+    if (status) *status = native_dpu::kFenceReadySurface;
+    return true;
+}
+
+static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
+    auto *st = static_cast<const Dpu9State *>(ctx);
+    return st ? st->waitCoord.scanoutBusy(surfaceKey) : false;
+}
+
+static void dpu9ScanoutReleased(void *ctx) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (st) (void)st->waitCoord.scanoutReleased();
+}
+
+static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys, uint32_t maxKeys) {
+    auto *st = static_cast<const Dpu9State *>(ctx);
+    if (!st || !outKeys || !maxKeys) return 0u;
+    const uint32_t n = st->liveKeyCount < maxKeys ? st->liveKeyCount : maxKeys;
+    for (uint32_t i = 0; i < n; ++i) outKeys[i] = st->liveKeys[i];
+    return n;
+}
+
+static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started) return false;
+    if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) return false;
+    st->refreshHz = hz;
+    return true;
+}
+
+static uint32_t dpu9GetRefreshRate(void *ctx) {
+    auto *st = static_cast<const Dpu9State *>(ctx);
+    return st ? st->refreshHz : kShengDefaultHz;
+}
+
+static bool dpu9ScheduleVfpDcs(void *ctx, const uint8_t *packet, uint32_t length, uint32_t flags) {
+    (void)flags;
+    auto *st = static_cast<Dpu9State *>(ctx);
+    if (!st || !st->started || !packet || !length || length > 256u) return false;
+    const uint32_t sched = sm8550_dpu9::computeVfpDcsSchedule(kNt36532eVpw, kNt36532eVbp,
+                                                              st->topo.height, !st->blanked);
+    if (!sched) return false;
+    for (unsigned d = 0; d < st->topo.mixers && d < 2u; ++d) {
+        st->io.wrDsi(st->io.cookie, d, kDsiDmaSchedCtrl, sched);
+    }
+    st->io.barrier(st->io.cookie);
+    st->lastDsiSched = sched;
+    ++st->vfpDcsCount;
+    return true;
+}
+
+const NativeDpuBackendOps gShengDpu9Ops = {
+    native_dpu::kBackendAbiVersion,
+    sizeof(NativeDpuBackendOps),
+    native_dpu::kCapMultiLayer |
+        native_dpu::kCapSmartDma |
+        native_dpu::kCapQseed4 |
+        native_dpu::kCapYuvNv12P010 |
+        native_dpu::kCap10BitL10r |
+        native_dpu::kCapFp16Rgha |
+        native_dpu::kCapUbwcDirect |
+        native_dpu::kCapFastFlip |
+        native_dpu::kCapSmmuLeafAudit |
+        native_dpu::kCapDynamicRefresh |
+        native_dpu::kCapVfpDcs,
+    "sm8550-dpu9-sheng",
+    &gDpu9,
+    dpu9Start,
+    dpu9Stop,
+    dpu9CanScanout,
+    dpu9Present,
+    dpu9Blank,
+    dpu9PollLatched,
+    dpu9QuerySurfaceFences,
+    dpu9ScanoutBusy,
+    dpu9ScanoutReleased,
+    dpu9ActiveScanoutKeys,
+    dpu9SetRefreshRate,
+    dpu9GetRefreshRate,
+    dpu9ScheduleVfpDcs,
+};
+
+} // namespace
+
+extern "C" {
+// [0] registered (1=yes, 0=off, -1=failed), [1] presents, [2] fastFlips, [3] fullPrograms,
+// [4] latches, [5] ubwcHbb, [6] ubwcErrorEvents, [7] vfpDcsCount
+volatile int32_t native_dpu9_stats[8];
+
+void sheng_dpu9_backend_probe(void) {
+#ifndef SHENG_DPU9_HOST_TEST
+    unsigned enabled = 1u;
+    if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
+    unsigned scanout = 0u;
+    if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
+    if (!native_dpu_register_backend) {
+        native_dpu9_stats[0] = -1;
+        return;
+    }
+    const int rc = native_dpu_register_backend(&gShengDpu9Ops);
+    native_dpu9_stats[0] = (rc == 0) ? 1 : -2;
+#endif
+}
+
+const NativeDpuBackendOps *sheng_dpu9_backend_ops(void) {
+    return &gShengDpu9Ops;
+}
+}

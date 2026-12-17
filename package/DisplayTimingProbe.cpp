@@ -74,11 +74,14 @@ void dpuThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "dpu");
     // After the render server has taken the display (the first desktop frame comes at about two minutes).
     IOSleep(150000);
-    IODeviceMemory *memory = IODeviceMemory::withRange(kMdp, kMdpBytes);
+    const uint64_t pageMask = uint64_t(PAGE_SIZE) - 1u;
+    const uint64_t offset = kMdp & pageMask;
+    const uint64_t span = (kMdpBytes + offset + pageMask) & ~pageMask;
+    IODeviceMemory *memory = IODeviceMemory::withRange(kMdp - offset, span);
     IOMemoryMap *map = memory ? memory->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
     if (memory) memory->release();
     if (!map) {native_dpu_stats[0] = uint32_t(-1); return;}
-    volatile uint32_t *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    volatile uint32_t *mdp = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + offset);
     auto rd = [&](uint32_t offset) {return mdp[offset / 4];};
     native_dpu_stats[0] = 1;
     native_dpu_stats[1] = rd(0);

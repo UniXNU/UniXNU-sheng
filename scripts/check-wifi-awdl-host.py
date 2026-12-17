@@ -1394,6 +1394,8 @@ def main():
         raise SystemExit("FAIL: ShengEthernet.cpp must implement clientMemoryForType and sheng_ethernet_awdl_post_event")
     if "SHENG_A80211_IOC_GATEWAY_ADDRESS" not in eth_src:
         raise SystemExit("FAIL: ShengEthernet.cpp must accept APPLE80211_IOC_GATEWAY_ADDRESS (450) SET on en0 when awdl=1")
+    if "else if (sent) length = sent < room ? sent : room;" not in eth_src:
+        raise SystemExit("FAIL: ShengEthernet.cpp must preserve sent length for <=4 B buffer GETs (COUNTRY_CODE=3, CONNECTION_ID=4)")
     if re.search(r"\bvirtual\b", eth_src):
         raise SystemExit("FAIL: ShengEthernet.cpp must not declare new virtual methods (vtable ABI lock)")
     print("PASS: WifiAwdl.cpp & ShengEthernet.cpp static invariants check")

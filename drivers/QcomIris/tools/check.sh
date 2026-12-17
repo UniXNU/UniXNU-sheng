@@ -7,8 +7,16 @@ python3 "$root/tools/fetch-sources.py"
 out="$root/out/host"
 mkdir -p "$out"
 iris="$root/deps/linux/drivers/media/platform/qcom/iris"
-# The SMMU table kit of the UniXNU repository checked out next to this board repository (kit: in a test's sources).
-kit=${ARM_SMMU_4K_DIR:-$root/../../../UniXNU/kits/ArmSmmu4K}
+# Locate the ArmSmmu4K kit (standalone org/ArmSmmu4K or UniXNU/kits/ArmSmmu4K).
+if [ -n "${ARM_SMMU_4K_DIR:-}" ]; then
+    kit="$ARM_SMMU_4K_DIR"
+elif [ -f "$root/../ArmSmmu4K/ArmSmmu4KLive.h" ]; then
+    kit="$root/../ArmSmmu4K"
+elif [ -f "$root/../UniXNU/kits/ArmSmmu4K/ArmSmmu4KLive.h" ]; then
+    kit="$root/../UniXNU/kits/ArmSmmu4K"
+else
+    kit="$root/../../../UniXNU/kits/ArmSmmu4K"
+fi
 [ -f "$kit/ArmSmmu4KLive.h" ] || { echo "ArmSmmu4K kit missing: $kit (set ARM_SMMU_4K_DIR)" >&2; exit 1; }
 flags="-std=gnu11 -O1 -g -Wall -Werror -fsanitize=address,undefined -I$root/shim -I$root/include -I$iris -I$kit"
 clang $flags "$iris/iris_vpu_buffer.c" "$root/src/IrisBuffers.c" "$root/tests/buffers_host.c" -o "$out/buffers"

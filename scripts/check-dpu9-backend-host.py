@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Host ASan/UBSan test for package/ShengDpu9Backend.cpp."""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ORG = ROOT.parent
+
+
+def find_include(candidates, marker):
+    for cand in candidates:
+        if (cand / marker).is_file():
+            return cand
+    raise SystemExit(f'Missing required header {marker} in {candidates}')
+
+
+def main():
+    gop = find_include([
+        ROOT / 'drivers/GopFramebuffer',
+        ORG / 'GopFramebuffer',
+        ORG / 'UniXNU/drivers/GopFramebuffer',
+    ], 'NativeDpuBackend.h')
+    sm8550 = find_include([
+        ROOT / 'kits/Sm8550Platform',
+        ORG / 'UniXNU-sm8550-common/kits/Sm8550Platform',
+        ORG / 'UniXNU/kits/Sm8550Platform',
+    ], 'dpu/Sm8550Dpu9Catalog.h')
+
+    with tempfile.TemporaryDirectory(prefix='sheng-dpu9-') as td:
+        exe = Path(td) / 'sheng_dpu9_backend_host'
+        subprocess.run([
+            'clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+            '-O1', '-g', '-fsanitize=address,undefined',
+            '-I', str(gop),
+            '-I', str(sm8550),
+            str(ROOT / 'package/tests/sheng_dpu9_backend_host.cpp'),
+            '-o', str(exe),
+        ], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

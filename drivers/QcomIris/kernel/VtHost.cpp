@@ -149,6 +149,17 @@ constexpr uint32_t FinishMs = 2000;   // a dfin with no frame coming out for thi
 // its age once HardDeviceSessions are (makeRoom); a session closed so starts again at its next sync sample, or from the frames
 // since its last (MaxReplay).
 constexpr unsigned SoftDeviceSessions = 2, HardDeviceSessions = 3;
+// Light 8-bit sessions (e.g. AirPlay Screen Mirroring's 4 concurrent horizontal tiles, ~3.2-6.2 Mpx combined)
+// stay below the 4K aerial memory budget and can safely occupy up to 6 of IrisMedia's 8 hardware slots without
+// evicting one another on every frame.
+constexpr unsigned SoftLightDeviceSessions = 5, HardLightDeviceSessions = 6;
+constexpr uint64_t LightSessionPixelBudget = 12ULL * 1000 * 1000;
+
+void sessionLimits(uint64_t activePixels, bool anyTenBit, unsigned &softCap, unsigned &hardCap) {
+    const bool light = !anyTenBit && activePixels <= LightSessionPixelBudget;
+    softCap = light ? SoftLightDeviceSessions : SoftDeviceSessions;
+    hardCap = light ? HardLightDeviceSessions : HardDeviceSessions;
+}
 constexpr uint32_t EvictIdleMs = 500;
 // A session let go is drained first (its last frames, which the codec keeps for reordering till the stream ends, handed over with
 // pixels): for at most EvictDrainMs, and only one with at most EvictFrames still to hand over. The player gives no dfin till much
@@ -212,8 +223,8 @@ IOUserClient *openSurfaceClient(task_t task) {
     return client;
 }
 
-// IOSurface.framework's selectors (IOSurfaceRootUserClient, iPadOS 27).
-enum : uint32_t { SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };
+// IOSurface.framework's selectors (IOSurfaceRootUserClient, iPadOS 27 / macOS 27).
+enum : uint32_t { SurfaceRelease = 1, SurfaceLookup = 4, SurfaceLookupFromPort = 0x22, SurfaceCreatePort = 0x23 };
 
 IOReturn surfaceMethod(IOUserClient *client, uint32_t selector, const uint64_t *input, uint32_t inputCount, uint64_t *output,
                        uint32_t outputCount, void *structure, uint32_t structureSize) {
@@ -256,9 +267,18 @@ IOUserClient *processSurfaceClient(int pid) {
     return found;
 }
 
-bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr) {
+void releaseSurface(IOUserClient *client, uint32_t id) {
+    const uint64_t input = id;
+    if (client && id) {
+        const IOReturn r = surfaceMethod(client, SurfaceRelease, &input, 1, nullptr, 0, nullptr, 0);
+        if (r != kIOReturnSuccess) failed(43, r);
+    }
+}
+
+bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr,
+                   IOReturn *outStatus = nullptr) {
     uint8_t *result = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
-    if (!result) return false;
+    if (!result) { if (outStatus) *outStatus = kIOReturnNoMemory; return false; }
     IOReturn status;
     if (holder) {
         // A surface this process was given: a send right to it made by the client that holds it, in the process (whose thread
@@ -276,6 +296,7 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
         const uint64_t input = id;
         status = surfaceMethod(client, SurfaceLookup, &input, 1, nullptr, 0, result, LockResultBytes);
     }
+    if (outStatus) *outStatus = status;
     bool good = status == kIOReturnSuccess;
     if (good) {
         auto u64 = [&](uint32_t at) { uint64_t v; memcpy(&v, result + at, 8); return v; };
@@ -290,8 +311,11 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
             view.plane[p] = {u64(at), u64(at + 0x08), u64(at + 0x18), u64(at + 0x20)};
         }
         good = view.id == id && view.base && view.size && view.planes == 2;
-        if (!good) failed(40, int32_t(view.planes));
-    } else {
+        if (!good) {
+            failed(40, int32_t(view.planes));
+            releaseSurface(client, id);
+        }
+    } else if (holder || status != kIOReturnNotPermitted) {
         failed(41, status);
     }
     trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
@@ -317,6 +341,7 @@ struct Mapped {
     // A CAPTURE buffer that is one of the guest's pool surfaces (Session::direct): its pages in the guest process, wired; the
     // pixel buffer's UUID, which the frame decoded into it is handed over (Demt) with.
     IOMemoryDescriptor *memory = nullptr;
+    uint32_t surfaceId = 0;
     uint8_t uuid[16] = {};
 };
 
@@ -454,6 +479,7 @@ struct Session {
     uint64_t awaitedRequest = 0;
     bool replied = false;
     int32_t replyError = 0;
+    bool replyHasUuid = false;
     uint8_t replyUuid[16] = {};
     bool replyHasSurface = false;
     SurfaceView replySurface;
@@ -579,6 +605,7 @@ void unmapBuffer(Session *s, Mapped &m) {
     if (m.memory) { m.memory->complete(); m.memory->release(); }
     if (m.sharedSg && m.sg) { giveSgList(m.sg); m.sg = nullptr; }
     OSSafeReleaseNULL(m.sg);
+    __atomic_store_n(&m.surfaceId, 0u, __ATOMIC_RELEASE);
     m = Mapped();
 }
 
@@ -703,6 +730,7 @@ bool hostRequest(Session *s, Writer &w, const uint8_t *buffer, uint64_t request)
     IOLockLock(s->lock);
     s->awaitedRequest = request;
     s->replied = false;
+    s->replyHasUuid = false;
     s->replyHasSurface = false;
     IOLockUnlock(s->lock);
     if (!sendToGuest(s->client, w, buffer)) return false;
@@ -763,7 +791,12 @@ bool takeSurface(Session *s, unsigned index) {
     Writer w(message, sizeof message);
     w.header(cc("Dbuf"), FlagHostRequest, s->uuid, request);
     w.s64(cc(",frm"), 0);   // the guest answers from the pool whatever the frame (VTDecoderSessionCreatePixelBufferWithOptions)
-    if (!hostRequest(s, w, message, request) || s->replyError || !s->replyHasSurface) { failed(80, s->replyError); return false; }
+    const bool replied = hostRequest(s, w, message, request);
+    if (!replied || s->replyError || !s->replyHasSurface) {
+        if (replied && !s->replyError && s->replyHasUuid) forgetSurfaces(s, &s->replyUuid, 1);
+        failed(80, s->replyError);
+        return false;
+    }
     const SurfaceView view = s->replySurface;
     uint8_t uuid[16];
     memcpy(uuid, s->replyUuid, 16);
@@ -779,7 +812,9 @@ bool takeSurface(Session *s, unsigned index) {
     }
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withAddressRange(view.base + view.plane[0].offset, m.length,
                                                                        kIODirectionInOut, s->client->task);
+    __atomic_store_n(&m.surfaceId, view.id, __ATOMIC_RELEASE);
     if (!memory || memory->prepare() != kIOReturnSuccess) {
+        __atomic_store_n(&m.surfaceId, 0u, __ATOMIC_RELEASE);
         OSSafeReleaseNULL(memory);
         failed(81, 0);
         forgetSurfaces(s, &uuid, 1);
@@ -790,6 +825,7 @@ bool takeSurface(Session *s, unsigned index) {
         m.memory = nullptr;
         memory->complete();
         memory->release();
+        __atomic_store_n(&m.surfaceId, 0u, __ATOMIC_RELEASE);
         forgetSurfaces(s, &uuid, 1);
         return false;
     }
@@ -805,6 +841,7 @@ bool takeSurface(Session *s, unsigned index) {
 // physically contiguous allocation per frame being what a fragmented guest fails first.
 void dropSurface(Mapped &m) {
     if (m.memory) { m.memory->complete(); m.memory->release(); m.memory = nullptr; }
+    __atomic_store_n(&m.surfaceId, 0u, __ATOMIC_RELEASE);
     m.bytes = nullptr;
 }
 
@@ -986,6 +1023,7 @@ bool emitFrame(Session *s, unsigned index, int64_t frame, uint32_t bytesused) {
     w.s64(cc(",frm"), frame);
     const bool replied = hostRequest(s, w, message, request);
     if (!replied || s->replyError || !s->replyHasSurface) {
+        if (replied && !s->replyError && s->replyHasUuid) forgetSurfaces(s, &s->replyUuid, 1);
         failed(31, s->replyError);
         if (!replied) {
             uint64_t pause;
@@ -2145,6 +2183,15 @@ void closeDevice(Session *s) {
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = false;
     s->captureCount = 0;
+    // Drop cached IOSurface references when a decoder session idles out without dinv so lingering
+    // aerial sessions do not pin retired 4K pool surfaces; resume re-opens s->surfaces on demand.
+    if (!s->encoder && s->surfaces) {
+        IOLockLock(s->surfaceLock);
+        s->surfaces->clientClose();
+        OSSafeReleaseNULL(s->surfaces);
+        s->knownCount = 0;
+        IOLockUnlock(s->surfaceLock);
+    }
 }
 
 void teardown(Session *s) {
@@ -2438,10 +2485,14 @@ bool makeRoom(Session *self, bool force = false) {
         const uint64_t now = mach_absolute_time();
         IOLockLock(gTableLock);
         unsigned open = 0;
+        uint64_t activePixels = uint64_t(self->width) * self->height;
+        bool anyTenBit = self->tenBit;
         Session *oldest = nullptr, *oldestIdle = nullptr, *oldestDone = nullptr;
         for (Session *s : gTable) {
             if (!s || s == self || !s->open || !s->workerRunning || s->evict) continue;
             ++open;
+            activePixels += uint64_t(s->width) * s->height;
+            if (s->tenBit) anyTenBit = true;
             if (!oldest || s->lastInputAt < oldest->lastInputAt) oldest = s;
             const bool drainable = s->outstandingCount <= EvictFrames && s->inputHead == s->inputTail;
             if (drainable && (!oldestDone || s->lastInputAt < oldestDone->lastInputAt)) oldestDone = s;
@@ -2453,10 +2504,12 @@ bool makeRoom(Session *self, bool force = false) {
                  (s->finished == oldestIdle->finished && s->lastInputAt < oldestIdle->lastInputAt)))
                 oldestIdle = s;
         }
+        unsigned softCap = SoftDeviceSessions, hardCap = HardDeviceSessions;
+        sessionLimits(activePixels, anyTenBit, softCap, hardCap);
         // Never one with more than EvictFrames still to hand over, but for a device refusal: the player shows a clip seconds
         // after reading it in, and a clip on screen whose frames all came back without pixels killed it (11-04 on the reference device, v3:
-        // dropped or failed alike). Past HardDeviceSessions, the least recently fed of those, idle or not (it starts again).
-        Session *victim = force && !any ? oldest : open >= HardDeviceSessions ? oldestDone : open >= SoftDeviceSessions ? oldestIdle : nullptr;
+        // dropped or failed alike). Past hardCap, the least recently fed of those, idle or not (it starts again).
+        Session *victim = force && !any ? oldest : open >= hardCap ? oldestDone : open >= softCap ? oldestIdle : nullptr;
         if (victim) {
             IOLockLock(victim->lock);
             victim->evict = true;
@@ -2804,6 +2857,46 @@ void vt_host_client_close(void *host) {
     delete c;
 }
 
+bool findKnownSurface(Session *s, uint32_t id, SurfaceView &view) {
+    for (unsigned i = 0; i < s->knownCount; ++i) {
+        if (s->known[i].id == id) {
+            view = s->known[i].view;
+            if (i + 1 < s->knownCount) {
+                const auto hit = s->known[i];
+                memmove(&s->known[i], &s->known[i + 1], (s->knownCount - 1 - i) * sizeof s->known[0]);
+                s->known[s->knownCount - 1] = hit;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void rememberSurface(Session *s, uint32_t id, const SurfaceView &view) {
+    constexpr unsigned cap = sizeof s->known / sizeof s->known[0];
+    static_assert(MaxCaptureBuffers < cap, "known surface cache must exceed MaxCaptureBuffers");
+    if (s->knownCount >= cap) {
+        unsigned victim = 0;
+        for (; victim < s->knownCount; ++victim) {
+            bool busy = false;
+            for (unsigned c = 0; c < MaxCaptureBuffers; ++c) {
+                if (__atomic_load_n(&s->capture[c].surfaceId, __ATOMIC_ACQUIRE) == s->known[victim].id) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) break;
+        }
+        if (victim < s->knownCount) {
+            releaseSurface(s->surfaces, s->known[victim].id);
+            memmove(&s->known[victim], &s->known[victim + 1], (s->knownCount - 1 - victim) * sizeof s->known[0]);
+            --s->knownCount;
+        }
+    }
+    if (s->knownCount < cap) s->known[s->knownCount++] = {id, view};
+    else releaseSurface(s->surfaces, id);
+}
+
 // One message from the guest, on the guest's thread, with the IDs of the IOSurfaces that came with it.
 int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *surfaces, unsigned surfaceCount) {
     Client *c = static_cast<Client *>(host);
@@ -2819,32 +2912,42 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         Param uuid;
         SurfaceView view;
         bool surface = false;
-        if (h.type == cc("Dbuf") && !error && surfaceCount && param(m, n, cc(",uui"), uuid) && uuid.size >= 16) {
+        const bool hasUuid = h.type == cc("Dbuf") && !error && param(m, n, cc(",uui"), uuid) && uuid.size >= 16;
+        if (hasUuid && surfaceCount) {
             IOLockLock(s->surfaceLock);
-            for (unsigned i = 0; i < s->knownCount && !surface; ++i)
-                if (s->known[i].id == surfaces[0]) { view = s->known[i].view; surface = true; }
+            surface = findKnownSurface(s, surfaces[0], view);
             if (!surface) {
                 if (!s->surfaces) s->surfaces = openSurfaceClient(c->task);
-                surface = s->surfaces && !s->holder && lookupSurface(s->surfaces, surfaces[0], view);
+                IOReturn lookupErr = kIOReturnSuccess;
+                surface = s->surfaces && lookupSurface(s->surfaces, surfaces[0], view, nullptr, &lookupErr);
                 // A pool another process made (WebKit's: the task may not look it up by ID, kIOReturnNotPermitted): through the
                 // process's own client, as an efrm's frame.
-                if (!surface && s->surfaces) {
+                if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {
                     if (!s->holder) s->holder = processSurfaceClient(c->pid);
                     surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);
                 }
-                if (surface && s->knownCount < 48) s->known[s->knownCount++] = {surfaces[0], view};
+                if (surface) rememberSurface(s, surfaces[0], view);
             }
             IOLockUnlock(s->surfaceLock);
             if (!surface) failed(42, int32_t(surfaces[0]));
         }
+        bool matched = false;
         IOLockLock(s->lock);
         if (s->awaitedRequest == h.request) {
             s->replyError = error;
+            s->replyHasUuid = hasUuid;
             s->replyHasSurface = surface;
-            if (surface) { s->replySurface = view; memcpy(s->replyUuid, uuid.value, 16); }
+            if (hasUuid) memcpy(s->replyUuid, uuid.value, 16);
+            if (surface) s->replySurface = view;
             s->replied = true;
+            matched = true;
         }
         IOLockUnlock(s->lock);
+        if (!matched && hasUuid) {
+            uint8_t lateUuid[16];
+            memcpy(lateUuid, uuid.value, 16);
+            forgetSurfaces(s, &lateUuid, 1);
+        }
         IOLockWakeup(s->lock, &s->replied, false);
         if (h.type == cc("Demt")) {
             answerFrame(s, 0, 0, h.request);   // a dropped frame's sent from here (sendDemt)

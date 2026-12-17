@@ -14,7 +14,8 @@
 
 #define SHENG_AUDIO_CLASS "ShengAudio"
 #define SHENG_AUDIO_MAGIC 0x53484155u        /* 'SHAU' */
-#define SHENG_AUDIO_VERSION 1u
+#define SHENG_AUDIO_VERSION 2u
+#define SHENG_AUDIO_EFFECTS_PROPERTY 0x78736571u /* xseq, legacy CFPropertyList/CFNumber: read-only 0 (generic effects bypassed), not Dolby */
 #define SHENG_AUDIO_RATE 48000u
 #define SHENG_AUDIO_OUT_CHANNELS 2u
 #define SHENG_AUDIO_IN_CHANNELS 1u
@@ -32,7 +33,7 @@ typedef struct {
     uint32_t magic, version;
     uint32_t rate, out_channels, in_channels, period_frames, ring_frames, lead_frames;
     volatile uint32_t state;                 /* ShengAudio*Running / *Ready bits */
-    uint32_t reserved0;
+    volatile uint32_t effects_mode;         /* Retired generic control: keep 0, ignore nonzero; ABI slot formerly reserved0 */
     uint64_t ticks_per_frame_q32;            /* host ticks per frame, 32.32 fixed point */
     volatile uint64_t out_anchor_host, in_anchor_host;
     volatile uint64_t out_frames, in_frames; /* frames the service consumed / produced so far */
@@ -42,6 +43,7 @@ typedef struct {
     volatile uint64_t in_written;            /* the service: the sample time after the last captured frame in the ring */
     volatile uint64_t out_written_host;      /* the plug-in: host time of its last write */
     volatile uint32_t out_holes;             /* the service: written periods that held a run of 64 or more silent frames */
+    volatile uint32_t volume_gain_q24;       /* HAL linear gain, for level-independent dynamics thresholds */
 } ShengAudioControl;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id
@@ -85,4 +87,20 @@ typedef struct {
     volatile uint32_t entry[SHENG_AUDIO_TRACE_SLOTS][2];
 } ShengAudioTrace;
 
+/* First output failure of this boot, in the unused tail of the control page.
+ * magic is published last; no reader performs hardware I/O. */
+#define SHENG_AUDIO_FAULT_OFFSET 3648u
+#define SHENG_AUDIO_FAULT_MAGIC 0x53414631u
+/* stages: 1 amps/enable, 2 PREPARE, 3 START, 4 stream, 5 queue,
+ * 6 HALO start/play, 7 priming, 8 output, 9 health, 10 WRITE_DONE,
+ * 11 async DSP error, 12 stall/down. amp=UINT32_MAX means no single amp. */
+typedef struct {
+    uint32_t magic, stage, amp, phase, reg, value, io, dsp_status;
+    uint32_t done_periods, in_flight, dsp_up, recovery;
+    uint32_t hardware[24]; /* muted startup failure only; see HALO adapter */
+} ShengAudioFault;
+#if defined(__cplusplus)
+static_assert(SHENG_AUDIO_TRACE_OFFSET + sizeof(ShengAudioTrace) <= SHENG_AUDIO_FAULT_OFFSET);
+static_assert(SHENG_AUDIO_FAULT_OFFSET + sizeof(ShengAudioFault) <= 4096);
+#endif
 #endif
