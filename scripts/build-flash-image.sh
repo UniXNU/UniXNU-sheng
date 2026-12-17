@@ -9,9 +9,13 @@
 # bytes) and the script prints the flash commands. It never flashes anything.
 set -euo pipefail
 tag=${1:?usage: build-flash-image.sh <flash-tag> <payload-int-NNN.json> [partition-bytes]}; base=${2:?payload json}; limit=${3:-}
-ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd); cd "$ROOT"
+DEVICE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+UNIXNU_ROOT=${UNIXNU_ROOT:-$DEVICE/../UniXNU}
+cd "$UNIXNU_ROOT"
 [[ $tag =~ ^[a-z]+-[0-9]+$ ]] || { echo "tag must look like flash-001" >&2; exit 1; }
-export PATH=/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH
+LLVM_PREFIX=$(brew --prefix llvm 2>/dev/null || echo /opt/homebrew/opt/llvm)
+LLD_PREFIX=$(brew --prefix lld 2>/dev/null || echo /opt/homebrew/opt/lld)
+export PATH="$LLVM_PREFIX/bin:$LLD_PREFIX/bin:$PATH"
 if [[ -z $limit ]]; then
   limit=$(fastboot getvar partition-size:boot_b 2>&1 | sed -n 's/.*partition-size:boot_b: *\(0x[0-9A-Fa-f]*\).*/\1/p' | head -1 || true)
 fi
@@ -32,7 +36,7 @@ P
 SHENG_FAT_SIZE=176m python3 -c "import json,subprocess;subprocess.check_call(json.load(open('build/session-image/payload-$tag.json')))"
 python3 scripts/package-sheng-boot.py --skip-qemu
 python3 scripts/package-sheng-xnu-boot.py
-IMG=build/sheng/boot/sheng-flash-$tag.img
+IMG="build/sheng/boot/sheng-flash-$tag.img"
 cp build/sheng/boot/sheng-uefi-xnu.img "$IMG"
 size=$(stat -f %z "$IMG")
 (( size <= limit )) || { echo "image is $size bytes, the partition holds $limit" >&2; rm -f "$IMG"; exit 1; }

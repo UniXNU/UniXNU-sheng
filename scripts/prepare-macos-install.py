@@ -9,7 +9,8 @@ import sys
 import tomllib
 
 DEVICE = Path(__file__).resolve().parents[1]
-ROOT = (DEVICE / tomllib.loads((DEVICE / 'board.toml').read_text())['package']['unixnu']).resolve()
+ROOT = Path(os.environ.get('UNIXNU_ROOT') or
+            (DEVICE / tomllib.loads((DEVICE / 'board.toml').read_text())['package']['unixnu'])).resolve()
 sys.path.insert(0, str(ROOT / 'scripts'))
 from unixnu.cli import parser as cli_parser, prepare
 from unixnu.config import Context
@@ -44,14 +45,18 @@ def main():
                         '--user-stdin', '--auto-login'],
                        input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
         subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
-    policies = ctx.device / 'scripts/policies' / ctx.work.parent.name
+    policies = ctx.work / 'policies'
+    shipped_policies = ctx.device / 'scripts/policies' / ctx.work.parent.name
     if args.reuse_policies:
-        if any(not (policies / window['name'] / name).is_file()
-               for window in ctx.board['userdata']['windows']
-               for name in ('manifest.header.bin', 'trusted-key.bin', 'verification.json')):
+        def has_policy_files(base):
+            return all((base / window['name'] / name).is_file()
+                       for window in ctx.board['userdata']['windows']
+                       for name in ('manifest.header.bin', 'trusted-key.bin', 'verification.json'))
+        if not has_policy_files(policies) and not has_policy_files(shipped_policies):
             raise SystemExit('Import the selected boot image policies with scripts/import-root-policies.py before reusing them')
         print('Reusing the selected profile signed root policy inputs.')
         return
+    policies.mkdir(parents=True, exist_ok=True)
     for window in ctx.board['userdata']['windows']:
         name = window['name']
         image = source.disk_image(window['component'])

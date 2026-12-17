@@ -6,12 +6,21 @@ on:
       cache_key:
         type: string
         required: true
+      config_dir:
+        type: string
+        required: false
+        default: sheng_macos
   workflow_dispatch:
     inputs:
       cache_key:
         description: Kernel cache key from a successful macOS build
         type: string
         required: true
+      config_dir:
+        description: Configuration directory under macos-27.3-26C5035r (sheng_macos or sheng_macos_4k)
+        type: choice
+        options: ["sheng_macos", "sheng_macos_4k"]
+        default: "sheng_macos"
 
 permissions:
   contents: read
@@ -22,19 +31,43 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Select the kernel Xcode
-        run: sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          sudo xcode-select -s "$XCODE_DEV"
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          xcodebuild -version
+
       - uses: actions/cache/restore@v4
         with:
           key: ${{ inputs.cache_key }}
           fail-on-cache-miss: true
           path: |
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            UniXNU/out/sheng/macos-27.3-26C5035r/${{ inputs.config_dir }}/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/${{ inputs.config_dir }}/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/${{ inputs.config_dir }}/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/${{ inputs.config_dir }}/tree/build/xnu
+
       - name: Package build inputs
+        env:
+          CONFIG_DIR: ${{ inputs.config_dir }}
         run: |
-          tree=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree
-          mkdir export
+          work="UniXNU/out/sheng/macos-27.3-26C5035r/$CONFIG_DIR"
+          tree="$work/tree"
+          mkdir -p export
+          if [ -f "$work/xnu-inputs.json" ]; then
+            cp "$work/xnu-inputs.json" export/xnu-inputs.json
+          fi
           tar -C "$tree" -cf - .cache/xnu-work .cache/fakeroot build/xnu | zstd -T2 -3 -o export/kernel-cache.tar.zst
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           tar -C "$sdk" -cf - . | zstd -T2 -3 -o export/iphoneos-sdk.tar.zst
@@ -115,11 +148,13 @@ jobs:
               xcode=subprocess.check_output(['xcodebuild', '-version'], text=True)), indent=2) + '\n')
           PY
           tar -C export -cf - toolchain | zstd -T2 -3 -o export/compiler-toolchain.tar.zst
+
       - uses: actions/upload-artifact@v4
         with:
-          name: local-kernel-build-inputs
+          name: local-kernel-build-inputs-${{ inputs.config_dir }}
           path: |
             export/*.tar.zst
             export/build-paths.json
+            export/xnu-inputs.json
           retention-days: 1
           compression-level: 0

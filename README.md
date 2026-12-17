@@ -1,78 +1,99 @@
 # UniXNU sheng
 
-Device support for Xiaomi Pad 6S Pro 12.4, codename `sheng`, with Qualcomm
-SM8550. The device profile selects
-[UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common). One
-branch builds every OS profile; `--os 17|26|27` picks the target (the 27
-profile is the one under active maintenance).
+Device support for Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550).
+This board inherits from [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)
+and builds macOS 27.3 (`--os macos`), iPadOS 27 (`--os 27`), iPadOS 26 (`--os 26`),
+and iPadOS 17 (`--os 17`) from one branch.
 
-## Structure
+## Page Size and GPU Defaults
+
+- **16 KiB CPU + 4 KiB GPU hybrid (default)**: `configs/sheng_macos_defconfig` and
+  `configs/sheng_ipados27_defconfig` enable `CONFIG_XNU_ARM64_16K_PAGES=y` (and
+  `CONFIG_XNU_NATIVE_CS_HASH_CACHE=n`) while Adreno 740 keeps 4 KiB GPU SMMU
+  page tables. Default macOS `vm_compression_limit` is `163840` (2.5 GiB at 16 KiB/page).
+- **Optional 4 KiB CPU**: `configs/sheng_macos_4k_defconfig` and
+  `configs/sheng_ipados27_4k_defconfig` keep `CONFIG_XNU_ARM64_16K_PAGES=n` and
+  `CONFIG_XNU_NATIVE_CS_HASH_CACHE=y` (`scripts/package.sh --page-size 4k`).
+  iPadOS 26 and iPadOS 17 remain 4 KiB CPU (`configs/sheng_ipados26_defconfig`,
+  `configs/sheng_defconfig`).
+- **NativeMetal mainline GPU backend**: `board.toml` selects `gpu_backend = "native"`
+  (`NativeMetal`) by default. Pass `--gpu-backend m2v` only for legacy `metal2vulkan`/Turnip
+  comparison builds.
+
+## Repository Layout
 
 | Path | Contents |
 | --- | --- |
-| `porting.toml` | Subsystem inputs, findings, evidence and completion criteria |
-| `board.toml` | Device configuration and component selection |
-| `feeds.toml` | Pinned SoC source |
-| `configs/sheng_defconfig` | Device kernel settings |
-| `dts/sheng.dts` | Memory, CPU selection, and peripheral configuration |
-| `patches/xnu/series` | Board patches |
-| `proprietary-files.txt` | Firmware input paths |
-| `package/` | Device policy, display, input, and diagnostics |
-| `scripts/` | Device build and inspection tools |
+| `porting.toml` | Subsystem inputs, findings, evidence, and completion criteria |
+| `board.toml` | Board configuration, OS overrides, component list, and payload sizing |
+| `feeds.toml` | Pinned SoC source (`UniXNU-sm8550-common`) |
+| `configs/` | `sheng_macos[_4k]_defconfig`, `sheng_ipados27[_4k]_defconfig`, `sheng_ipados26_defconfig`, `sheng_defconfig` |
+| `dts/sheng.dts` | Memory map, CPU selection, display, and peripheral DTS |
+| `patches/` | Board kernel patches (`xnu-12377/series` for OS 27, `xnu/series` for OS 17) |
+| `proprietary-files.txt` | Pinned vendor firmware hashes (extracted locally, never committed) |
+| `package/` | Board probes, SM8550 DPU 9.0 backend, Focus Pen, keyboard cover, fingerprint, audio, battery, and diagnostics |
+| `hal/` | macOS CoreAudio AudioServerPlugIn (`ShengAudioPlugIn`) |
+| `scripts/` | Build, packaging, firmware staging, and host regression scripts |
 
-`Adreno740` and `AdrenoMetal` provide the GPU implementation. Shared GMU,
-command database, and GPU SMMU operations are in the SoC repository's
-`Sm8550Platform` kit. sheng supplies GPU votes, signed ZAP firmware,
-reserved memory, and display integration. GPU initialization uses the
-staged platform build. The hardware DTS contains GPU resources; the ADT
-exports nodes with `unixnu,adt-name`.
+## Submodules and Components
 
-`ShengUfs` includes the device's storage and persistence policy.
-`ShengHidInput` and `ShengNovatekTouch` provide the input integration.
-`QcomGeniSpi` provides the shared SPI controller interface.
-`Ath12kWifi` supplies the Wi-Fi stack through board PCIe, MSI, DMA,
-and network interfaces. The payload volume is 208 MiB. The device selects
-sRGB display properties and a 120 Hz display timing request.
+This repository carries the board driver submodules:
 
-## Development record
+- `drivers/ShengUfs` (UFS storage, RPMB transfer, WriteBooster, 16K-safe DPU SMMU)
+- `drivers/ShengHidInput` (HID touch, pen, buttons, and Consumer Control power/volume keys)
+- `drivers/ShengNovatekTouch` (NT36532E TDDI touch and Focus Pen transport)
+- `drivers/ShengPreflight` (UEFI preflight checks)
+- `drivers/Ath12kWifi` (WCN7850 Wi-Fi PCIe/MHI/net stack)
+- `drivers/QcaBluetooth` (WCN7850 Bluetooth UART14/HCI stack)
+- `drivers/QcomDwc3` (USB XDCI/XHCI controller)
+- `drivers/QcomIris` (SM8550 Iris VPU decoder and VideoToolbox paravirt host)
 
-Maintain [porting.toml](porting.toml) with every subsystem change. It records
-hardware, configuration, procedures, findings, evidence and completion criteria.
-The [device page](https://unixnu.com/devices/sheng) renders this record.
-Maintainers and agents follow the [same guide](https://unixnu.com/porting/records).
-The required `Porting record` CI check validates structure, component coverage
-and updates to findings or evidence for changed code.
+Shared components come from `UniXNU` and `UniXNU-sm8550-common`, including
+`NativeMetal`, `Adreno740`, `GopFramebuffer`, `NativeIOA2Audio` (pure-kernel
+IOAudio2 audio on iPadOS 27; macOS 27 uses stock Dolby DAP + CS35L43 HALO DSP +
+CoreAudio HAL), `AppleKeyStoreState`, `SoftwareAES`, `VerifiedRoot`, and `Sm8550Platform`.
 
-This repository owns the ShengUfs, ShengHidInput, ShengNovatekTouch and
-ShengPreflight submodules. Shared components come from the selected profiles
-and UniXNU catalog. Read the [UFS guide](https://unixnu.com/porting/ufs) before
-changing storage resources or policy.
+## Payload Sizes
 
-## Build
+- **macOS 27.3 (`macos-27.3-26C5035r`)**: 256 MiB FAT payload volume (`size_mib = 256`), 6 GiB managed high-memory window (`owned_memory_size = 0x180000000`) compatible across 8/12/16 GiB units.
+- **iPadOS 27 (`ipados-27.0.1-24A446`)**: 256 MiB FAT payload volume (`size_mib = 256`).
+- **iPadOS 26 (`ipados-26.2-23F84`)**: 192 MiB FAT payload volume (`size_mib = 192`).
+- **iPadOS 17 (`ipados-17.0-21A5248v`)**: 208 MiB FAT payload volume (`size_mib = 208`).
 
-One command from this repository builds everything: dependencies, preflight,
-patches, kernel, package, firmware, payload, boot image and the manifest.
+## Building and Packaging
+
+Run `scripts/package.sh` from this repository:
 
 ```sh
+# macOS 27.3 (default 16K/4K hybrid + NativeMetal)
+UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os macos --uefi ../uefi-sheng
+
+# iPadOS 27 (default 16K/4K hybrid + NativeMetal + pure-kernel NativeIOA2Audio)
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-sheng
+
+# Optional 4 KiB CPU build for macOS 27.3 or iPadOS 27
+UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os macos --page-size 4k --uefi ../uefi-sheng
+
+# Dry run or preflight check without building
+scripts/package.sh --os macos --dry-run
+scripts/package.sh --os 27 --check --no-deps
 ```
 
-- The firmware inputs come from the official fastboot archive pinned in
-  `board.toml` `[firmware.image]`: the preflight downloads it with concurrent
-  HTTP ranges, keeps only the porting inputs, deletes the archive and
-  generates the `Binaries/sheng` modules the firmware volume builds from.
-  Extracted firmware lives in no repository.
-- `UNIXNU_UNIQUE_CHIP_ID` is the platform seed of the device, 8 hex digits.
-  It is baked into the images and stays out of every repository.
-- The kernelcache, trust caches and OS volumes come from the IPSW the OS
-  profile pins; the generated GPU headers come from the pinned sources the
-  kernel archives fetch.
-- Outputs land under `out/sheng/<profile>/<config>/` of the UniXNU checkout:
-  `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
-  `package.manifest.json`.
-- `--check` stops after deps, preflight and patches; `--no-deps` skips
-  fetching on a machine whose sources are already pinned.
+Key options:
 
-See the [packaging script](https://unixnu.com/porting/packaging) page for the
-fixed steps, the board.toml keys and the verification the run performs.
+- `--os macos|27|26|17`: selects the OS profile (`macos` aliases `macos-27`).
+- `--page-size 16k|4k`: selects 16 KiB CPU + 4 KiB GPU hybrid (default for `macos`/`27`) or 4 KiB CPU.
+- `--gpu-backend native|m2v`: selects `NativeMetal` (default) or legacy `metal2vulkan`.
+- `--unixnu <path>`: overrides the `UniXNU` checkout path (or set `UNIXNU_ROOT`).
+- `--uefi <path>`: path to `uefi-sheng`.
+- `--init-data`: creates a new installation Data seed if none exists.
+- `--skip-extract`: skips `extract-files.py` and allows missing optional proprietary video/devauth/fingerprint firmware in clean OSS CI.
 
+Outputs are written under `<UniXNU>/out/sheng/<os_profile>/<config>/`:
+`boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho`, and `package.manifest.json`.
+
+## Development Record
+
+Maintain [porting.toml](porting.toml) with every subsystem change. Run
+`porting-record.py check` from `UniXNU` and the host test scripts under
+`scripts/check-*-host.py` before opening a pull request.
