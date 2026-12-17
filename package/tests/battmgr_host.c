@@ -214,13 +214,13 @@ int main(void)
     sheng_battmgr_init(&b);
     CHECK(b.keyboard_wanted == -1 && b.keyboard_acked == -1 && b.keyboard_in_flight == -1);
     sheng_battmgr_keyboard(&b, 1);
-    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 && le32(request + 16) == 0xe4 && le32(request + 20) == 1);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 && le32(request + 16) == 0xdc && le32(request + 20) == 1);
     CHECK(sheng_battmgr_next(&b, reply) == 0);
     sheng_battmgr_keyboard(&b, 0);  /* detach before the attach reply */
     answer(request, reply);
     put32(reply + 12, 0xe3);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored && b.keyboard_in_flight == 1);
-    put32(reply + 12, 0xe4);
+    put32(reply + 12, 0xdc);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0);
     answer(request, reply);
