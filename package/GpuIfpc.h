@@ -406,6 +406,53 @@ static inline int sheng_gpu_ifpc_gx_ready(
     return 0;
 }
 
+/* Verify LIVE GX power/clock and live AO AHB fence status (AO GMU registers only):
+ *   1) GMU_AO_AHB_FENCE_CTRL (0x23b10) polls to 0 within 100 us (AHB currently unfenced)
+ *   2) GMU_SPTPRAC_PWR_CLK_STATUS (0x1f8d0) bits [1:0] == 0 (GX GDSC + clock currently on)
+ * Deliberately ignores sticky historical drop bits in GMU_AHB_FENCE_STATUS (0x23b13) so a
+ * single prior dropped write (e.g. during preemption retry or cold boot) cannot permanently
+ * poison ringRead()/ringWrite()/gpuIrq() while GX is live and AHB is unfenced. */
+static inline int sheng_gpu_ifpc_gx_live_ready(
+    const struct sheng_gpu_ifpc_ops *ops,
+    void *cookie)
+{
+    if (!ops || !ops->read_gmu || !ops->delay_us) return -1;
+    const int fence_rc = sheng_gpu_ifpc_irq_poll_fence(ops, cookie);
+    if (fence_rc != 0) return fence_rc;
+    uint32_t gx = SHENG_GMU_GX_OFF_MASK;
+    if (ops->read_gmu(cookie, SHENG_GMU_REG_GX_STATUS, &gx) != 0) return -2;
+    if ((gx & SHENG_GMU_GX_OFF_MASK) != 0u) return -3;
+    return 0;
+}
+
+/* Fail-closed GX MMIO helper when IFPC is inactive or load-paused (gIfpc.active == 0):
+ * verifies live GMU_AO_AHB_FENCE_CTRL == 0 and GX power/clock on via AO GMU registers
+ * before touching any GX register so a hung/fenced GX bus never stalls a CPU core on AHB. */
+static inline int sheng_gpu_ifpc_guarded_mmio(
+    const struct sheng_gpu_ifpc_ops *ops,
+    void *cookie,
+    int is_write,
+    uint32_t reg,
+    uint32_t write_val,
+    uint32_t *read_out)
+{
+    if (read_out) *read_out = 0u;
+    if (!ops || !ops->read_gmu || !ops->barrier || !ops->delay_us) return -1;
+    if (is_write ? !ops->write_gpu : (!ops->read_gpu || !read_out)) return -1;
+    const int ready_rc = sheng_gpu_ifpc_gx_live_ready(ops, cookie);
+    if (ready_rc != 0) return ready_rc;
+    if (is_write) {
+        if (ops->write_gpu(cookie, reg, write_val) != 0) return -2;
+        ops->barrier(cookie);
+        return 0;
+    }
+    if (ops->read_gpu(cookie, reg, read_out) != 0) {
+        *read_out = 0u;
+        return -2;
+    }
+    return 0;
+}
+
 /* Shared IFPC-safe non-WPTR GX MMIO helper: holds refcounted GMU KEEPALIVE, checks AHB fence +
  * GX power/clock readiness, optionally wakes GX via OOB_GPU_SET if collapsed in IFPC, and fails
  * closed (ZERO raw GX MMIO access, *read_out = 0, returns <0) if GX cannot be woken cleanly. */

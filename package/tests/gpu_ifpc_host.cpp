@@ -264,6 +264,7 @@ struct GuardMock {
     bool oob_should_succeed = true;
     bool oob_already_held = false;
     bool oob_wakes_gx = true;
+    bool allow_sticky_ahb_status = false;
     /* Optional hook invoked during raw GX read to simulate a nested hard IRQ (gpuIrq). */
     void (*on_gx_read_irq)(GuardMock *m) = nullptr;
     sheng_gpu_ifpc_keepalive_t *ka_ptr = nullptr;
@@ -275,7 +276,9 @@ static int gmReadGpu(void *cookie, uint32_t reg, uint32_t *val)
     auto *m = static_cast<GuardMock *>(cookie);
     /* Hardware safety invariant: raw GX MMIO MUST NEVER happen while GX is off, fenced, or dirty. */
     CHECK((m->gx_status & SHENG_GMU_GX_OFF_MASK) == 0u);
-    CHECK((m->ahb_fence_status & SHENG_GMU_AHB_FENCE_DROP_MASK) == 0u);
+    if (!m->allow_sticky_ahb_status) {
+        CHECK((m->ahb_fence_status & SHENG_GMU_AHB_FENCE_DROP_MASK) == 0u);
+    }
     CHECK(m->fence_ctrl_final == 0u && m->fence_ctrl_polls == 0u);
     if (m->on_gx_read_irq) m->on_gx_read_irq(m);
     if (m->fail_gx_read) return 1;
@@ -290,7 +293,9 @@ static int gmWriteGpu(void *cookie, uint32_t reg, uint32_t val)
     auto *m = static_cast<GuardMock *>(cookie);
     /* Hardware safety invariant: raw GX MMIO MUST NEVER happen while GX is off, fenced, or dirty. */
     CHECK((m->gx_status & SHENG_GMU_GX_OFF_MASK) == 0u);
-    CHECK((m->ahb_fence_status & SHENG_GMU_AHB_FENCE_DROP_MASK) == 0u);
+    if (!m->allow_sticky_ahb_status) {
+        CHECK((m->ahb_fence_status & SHENG_GMU_AHB_FENCE_DROP_MASK) == 0u);
+    }
     CHECK(m->fence_ctrl_final == 0u && m->fence_ctrl_polls == 0u);
     if (m->fail_gx_write) return 1;
     ++m->raw_gx_writes;
@@ -707,6 +712,56 @@ static void testGpuRestartSafetyGate(void)
     }
 }
 
+static void testGuardedMmioWhenIfpcInactive(void)
+{
+    const sheng_gpu_ifpc_ops base{gmReadGpu, gmWriteGpu, gmReadGmu, gmBarrier, gmDelayUs};
+
+    /* 1. GX on + AHB clean + fence clear -> guarded read & write execute normally */
+    {
+        GuardMock m;
+        uint32_t out = 0u;
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 0, 0x0210u, 0u, &out) == 0);
+        CHECK(out == 0x74000210u && m.raw_gx_reads == 1u && m.raw_gx_writes == 0u);
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 1, 0x0807u, 0x20u, nullptr) == 0);
+        CHECK(m.raw_gx_writes == 1u && m.last_gx_reg == 0x0807u && m.last_gx_val == 0x20u);
+    }
+
+    /* 2. GX power collapsed while gIfpc.active == 0 -> fail closed, ZERO raw GX MMIO */
+    {
+        GuardMock m;
+        m.gx_status = 1u;
+        uint32_t out = 0xbeefu;
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 0, 0x0210u, 0u, &out) == -3);
+        CHECK(out == 0u && m.raw_gx_reads == 0u);
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 1, 0x0807u, 0x20u, nullptr) == -3);
+        CHECK(m.raw_gx_writes == 0u);
+    }
+
+    /* 3. Historical sticky AHB fence status (0x23b13 != 0) with GX live & fence_ctrl == 0 MUST NOT
+     *    permanently poison guarded MMIO (e.g. preemptWrite retry or boot-time sticky bit) */
+    {
+        GuardMock m;
+        m.ahb_fence_status = 2u;
+        m.allow_sticky_ahb_status = true;
+        uint32_t out = 0u;
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 0, 0x0210u, 0u, &out) == 0);
+        CHECK(out == 0x74000210u && m.raw_gx_reads == 1u);
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 1, 0x0807u, 0x20u, nullptr) == 0);
+        CHECK(m.raw_gx_writes == 1u);
+    }
+
+    /* 4. AO AHB fence ctrl stuck non-zero (0x23b10 != 0) -> fail closed, ZERO raw GX MMIO */
+    {
+        GuardMock m;
+        m.fence_ctrl_final = 2u;
+        uint32_t out = 0xbeefu;
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 0, 0x0210u, 0u, &out) == -3);
+        CHECK(out == 0u && m.raw_gx_reads == 0u && m.delay_us == 100u);
+        CHECK(sheng_gpu_ifpc_guarded_mmio(&base, &m, 1, 0x0807u, 0x20u, nullptr) == -3);
+        CHECK(m.raw_gx_writes == 0u);
+    }
+}
+
 int main(void)
 {
     testTableMatchesPinnedAdreno740();
@@ -718,6 +773,7 @@ int main(void)
     testKeepaliveSmpConcurrency();
     testFencedReadAndNonWptrWrite();
     testGpuRestartSafetyGate();
+    testGuardedMmioWhenIfpcInactive();
     printf("gpu_ifpc_host: %u checks PASS\n", gChecks);
     return 0;
 }
