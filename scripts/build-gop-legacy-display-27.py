@@ -6,6 +6,7 @@ legacy-display-24A446.json. The kernel is arm64e: every vtable entry of the owne
 callers authenticate with, so every original slot is declared under a name whose discriminator is that slot's diversity. Original
 code is bound at its fileset address plus the collection slide; no original instruction or vtable is changed.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -14,6 +15,13 @@ import struct
 import subprocess
 import sys
 from kernel_target import ARCH, IOS_VERSION, TRIPLE
+
+_parser = argparse.ArgumentParser(add_help=False)
+_parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
+_cli_args, _ = _parser.parse_known_args()
+PAGE_SIZE = int(_cli_args.pagesize)
+if PAGE_SIZE not in (4096, 16384):
+    raise SystemExit(f'Unsupported --pagesize {PAGE_SIZE} (expected 4096 or 16384)')
 # The OS profile's build selects the class fixtures: the reviewed iPadOS 27 ones, or the macOS 27.3 ones that
 # gen-board-abi.py writes from the symbols of the macOS collection.
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
@@ -310,7 +318,7 @@ def compile_cpp(src, dst, extra=()):
     run(cmd, cwd=r['directory'])
 
 
-def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json'):
+def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
     """A C board core with the flags of one kernel C file (osfmk for the cores, bsd for the VFS readers)."""
     rc = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837' / recipe).read_text().strip().rstrip(','))
     cmd, args, i = [], rc['arguments'], 0
@@ -327,8 +335,32 @@ def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json'):
         elif not value.startswith('-W'):
             cmd.append(value)
         i += 1
-    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng')]
+    cmd += ['-Wall', '-Wextra', '-Werror', '-mgeneral-regs-only', '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'kits/sheng'), *extra]
     run(cmd, cwd=rc['directory'])
+
+
+def compile_cpp_asm(src, dst, extra=()):
+    """Compile a kernel C++ source to assembly (-S) for post-processing."""
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-c':
+            cmd.append('-S')
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    run(cmd, cwd=r['directory'])
 
 
 compile_cpp(source, OUT / 'LegacyDisplayProbe.o')
@@ -348,7 +380,7 @@ extern "C" uint32_t native_legacy_surface_format(OSObject *),native_legacy_surfa
 extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_t width,uint32_t height) {
     if(!root || !width || !height || width>16384 || height>16384)return nullptr;
     const uint64_t stride=(uint64_t(width)*4+127)&~uint64_t(127);
-    const uint64_t bytes=(stride*height+4095)&~uint64_t(4095);
+    const uint64_t bytes=(stride*height+16383)&~uint64_t(16383);
     OSDictionary *properties=OSDictionary::withCapacity(6);
     if(!properties)return nullptr;
     const char *keys[]={"IOSurfaceWidth","IOSurfaceHeight","IOSurfaceBytesPerRow",
@@ -388,7 +420,7 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o')
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
@@ -527,12 +559,27 @@ require((WIFI / 'include/nw_abi.h').exists(), 'Ath12kWifi module directory')
 BLUETOOTH = Path(os.environ.get('QCA_BLUETOOTH_DIR') or
                  (ROOT / 'drivers/QcaBluetooth' if (ROOT / 'drivers/QcaBluetooth').is_dir() else DEVICE / 'drivers/QcaBluetooth'))
 require((BLUETOOTH / 'include/qbt.h').exists(), 'QcaBluetooth module directory')
+# Pure-kernel IOAudio2 driver for iPadOS 27 (no userspace HAL plugin required).
+IOA2 = Path(os.environ.get('NATIVE_IOA2_AUDIO_DIR') or
+            (ROOT / 'drivers/NativeIOA2Audio' if (ROOT / 'drivers/NativeIOA2Audio').is_dir() else DEVICE / 'drivers/NativeIOA2Audio'))
+USE_NATIVE_IOA2_AUDIO = (not MACOS) and (IOA2 / 'include/NativeIOA2Audio.h').is_file()
+# Upstream QcomDevAuth (#145) stays gated off while local ShengDevauth owns QTEE/RPMB/cover.
+USE_UPSTREAM_QCOM_DEVAUTH = False
 board_objects = []
+audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
+dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     *([('WifiAwdl', ('-I', str(WIFI / 'include')))] if MACOS else []),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
-                    ('AdspProbe', ()), ('AudioProbe', ()),
-                    ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()), ('BatteryProbe', ()), ('KeyboardProbe', ()), ('QcomDevAuth', ()), ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()),
+                    ('AdspProbe', ()), ('AudioProbe', audio_extra),
+                    ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
+                    ('ShengDpu9Backend', dpu9_extra),
+                    ('BatteryProbe', ()), ('KeyboardProbe', ()),
+                    *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ()),
+                    # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
+                    # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
+                    *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
@@ -543,10 +590,36 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
     board_objects.append(board_dir / (stem + '.late.o'))
+if USE_NATIVE_IOA2_AUDIO:
+    IOA2_OUT = board_dir / 'native-ioa2-audio'
+    IOA2_OUT.mkdir(parents=True, exist_ok=True)
+    compile_c(IOA2 / 'src/NativeIOA2Core.c', IOA2_OUT / 'NativeIOA2Core.o', extra=('-Oz', '-I', str(IOA2 / 'include')))
+    compile_cpp_asm(IOA2 / 'src/NativeIOA2Audio.cpp', IOA2_OUT / 'NativeIOA2Audio.raw.s', ('-Oz', '-I', str(IOA2 / 'include')))
+    patch_cmd = ['python3', IOA2 / 'scripts/patch_ioa2_asm.py',
+                 '--in', IOA2_OUT / 'NativeIOA2Audio.raw.s', '--out', IOA2_OUT / 'NativeIOA2Audio.s']
+    kc_env = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED')
+    if kc_env and Path(kc_env).is_file():
+        patch_cmd += ['--kernelcache', Path(kc_env)]
+    run(patch_cmd)
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2_OUT / 'NativeIOA2Audio.s', '-o', IOA2_OUT / 'NativeIOA2Audio.late.o'])
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
+    board_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
+    print('Audio: pure-kernel NativeIOA2Audio bound for iPadOS 27 (24A446)')
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
-             'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'MhiBoot', 'GeniI2c', 'Wn8030'):
+             'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ()):
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'))
     board_objects.append(board_dir / (stem + '.o'))
+# Local stock tuning is consumed by this existing board builder, never by a
+# second packager. An absent manifest emits an explicit empty descriptor.
+stock_generator = DEVICE / 'scripts/prepare-sheng-stock-audio.py'
+stock_args = ['python3', stock_generator, '--out', board_dir / 'stock-audio']
+stock_manifest = os.environ.get('SHENG_STOCK_AUDIO_MANIFEST')
+if stock_manifest:
+    stock_args += ['--manifest', Path(stock_manifest).resolve()]
+run(stock_args)
+stock_report = json.loads((board_dir / 'stock-audio/stock-audio.json').read_text())
+compile_c(board_dir / 'stock-audio/ShengStockAudioData.c', board_dir / 'stock-audio/ShengStockAudioData.o')
+board_objects.append(board_dir / 'stock-audio/ShengStockAudioData.o')
 # The keyboard controller's RAM image, the pinned file of proprietary-files.txt (scripts/extract-files.py --section Keyboard), as data.
 keyboard_firmware = next((path for path in (DEVICE / '.cache/firmware/nanosic/MCU_Upgrade.bin', ROOT / '.cache/firmware/nanosic/MCU_Upgrade.bin')
                           if path.is_file()), None)
@@ -725,7 +798,8 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 input_objects += [usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'UsbProbe.o']
 # The VPU: the iris driver's C parts, the SoC's video clock controller and apps SMMU domain, the board platform, the iris decoder as
 # a V4L2 decoder device, and VideoToolbox's paravirtualized codec transport and host over it (the transport's classes registered late).
-IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or DEVICE / 'drivers/QcomIris')
+IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or
+            (ROOT / 'drivers/QcomIris' if (ROOT / 'drivers/QcomIris').is_dir() else DEVICE / 'drivers/QcomIris'))
 require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParavirt.cpp').exists(), 'QcomIris module directory')
 IRIS_OUT = board_dir / 'qcom-iris'
 IRIS_OUT.mkdir(parents=True, exist_ok=True)
@@ -881,7 +955,11 @@ if MACOS:
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeAES.cpp',
          AES_OUT / 'NativeAES.o', aes_late])
     compile_cpp(KITS / 'SoftwareAesProbe.cpp', AES_OUT / 'SoftwareAesProbe.o', ())
-    input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o']
+    # FairPlay-only device identity: answers FairPlayIOKit's lookups of /chosen unique-device-id and the root serial-number
+    # through the XNU hook unixnu_dt_property_fallback (iokit-dt-property-miss-report.patch).
+    compile_cpp(KITS / 'FairPlayIdentity.cpp', AES_OUT / 'FairPlayIdentity.o', ())
+    input_objects += [aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o',
+                      AES_OUT / 'FairPlayIdentity.o']
     print(f'AES: {len(aes_used)} original bindings, {aes_vt} matches the original {len(aes_slots)} diversities')
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -890,32 +968,61 @@ run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'or
      OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
+           ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
            ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h', ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source,
-           ROOT / 'scripts' / ABI_PATH.name, keystore_source, ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           ROOT / 'scripts' / ABI_PATH.name, keystore_source, KITS / 'AksDiagExport.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
+sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
+            'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h',
+            'ShengCs35Halo.c', 'ShengCs35Halo.h', 'ShengStockAudio.h')]
+if USE_NATIVE_IOA2_AUDIO:
+    sources += [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'include/NativeIOA2Core.h', IOA2 / 'include/OriginalIOAudio2ABI.h',
+                IOA2 / 'src/NativeIOA2Core.c', IOA2 / 'src/NativeIOA2Audio.cpp', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S',
+                IOA2 / 'scripts/patch_ioa2_asm.py']
 sources += [ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH / 'tools/source-lock.json']
 sources += [Path(name) for name in json.loads((board_dir / 'qca-bluetooth/report.json').read_text())['source']]
 for directory in ('include', 'src', 'shim', 'out/linux'):
     sources += sorted((BLUETOOTH / directory).rglob('*.h'))
-sources += [ROOT / 'kits/Sm8550Platform' / name for name in ('Sm8550GeniUart.h', 'Sm8550QupDma.h')]
+sources += [ROOT / 'kits/Sm8550Platform' / name for name in ('Sm8550GeniUart.h', 'Sm8550QupDma.h',
+            'dpu/Sm8550Dpu9Catalog.h', 'dpu/Sm8550Dpu9Planes.h', 'dpu/Sm8550Dpu9Color.h', 'dpu/Sm8550Dpu9Sync.h')]
 sources += [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', ROOT / 'scripts/build-qcom-iris.py', IRIS / 'tools/source-lock.json',
             ROOT / 'kits/Sm8550Platform/Sm8550VideoCc.c', ROOT / 'kits/Sm8550Platform/Sm8550AppsSmmu.c']
 sources += [Path(name) for name in json.loads((IRIS_OUT / 'c/report.json').read_text())['source']]
 for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
-sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp', 'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h', 'ShengDscPps.h', 'ShengBattery.cpp', 'ShengBattmgr.c')]
-sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'QcomDevAuth.cpp', 'QcomTeeWire.h', 'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h', 'ShengSleep.cpp', 'ShengSleep.h', 'ShengLed.cpp', 'ShengLed.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
+sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
+            'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
+            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c',
+            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h')]
+sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
+# The secure world call lock of AdspProbe, VideoProbe, GpuPowerProbe and ShengDevauthProbe.
+sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
+sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
+            'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h',
+            'ShengSleep.cpp', 'ShengSleep.h', 'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
+            'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
+if USE_UPSTREAM_QCOM_DEVAUTH:
+    sources += [KITS / 'QcomDevAuth.cpp']
 if MACOS:
+    if not USE_UPSTREAM_QCOM_DEVAUTH:
+        sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
+                                             'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
-                KITS / 'SoftwareAesProbe.cpp',
+                KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
                 KITS / 'WifiAwdl.cpp', KITS / 'WifiAwdl.h', KITS / 'WifiAwdlCore.h',
                 KITS / 'WifiAwdlIoucRing.h', KITS / 'WifiLogExport.h',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
 sources += [keyboard_firmware]
+sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]
+sources += [Path(item['path']) for item in stock_report['inputs']]
+if stock_manifest:
+    sources += [Path(stock_manifest).resolve()]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
@@ -927,6 +1034,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
+    page_size=PAGE_SIZE,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,

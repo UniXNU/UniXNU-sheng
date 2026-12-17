@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       core_ref:
-        description: UniXNU core branch or commit
+        description: UniXNU core branch or commit (empty matches this branch if present, else main)
         type: string
-        default: main
+        default: ""
+      page_size:
+        description: CPU page size (16k default 16K/4K hybrid; 4k optional)
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -18,13 +23,13 @@ on:
       kernel_cache_key:
         description: Kernel cache to export
         type: string
-        default: sheng-macos27-kernel-v1-d509f7e4757a27f5-43684813634
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}
+  group: macos-lab-${{ github.ref }}-${{ inputs.export_build_inputs && 'inputs' || 'images' }}-${{ inputs.page_size }}
   cancel-in-progress: false
 
 jobs:
@@ -33,18 +38,51 @@ jobs:
     uses: ./.github/workflows/export-kernel-cache.yml
     with:
       cache_key: ${{ inputs.kernel_cache_key }}
+      config_dir: ${{ inputs.page_size == '4k' && 'sheng_macos_4k' || 'sheng_macos' }}
+
   images:
     if: ${{ !inputs.export_build_inputs }}
     runs-on: macos-26
     timeout-minutes: 360
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
     steps:
+      - name: Resolve refs and build target
+        id: refs
+        env:
+          INPUT_CORE_REF: ${{ inputs.core_ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          PAGE_SIZE: ${{ inputs.page_size }}
+        run: |
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            if [ -n "$override" ]; then
+              echo "$override"
+              return
+            fi
+            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
+              echo "$BRANCH_NAME"
+            else
+              echo "main"
+            fi
+          }
+          CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
+          DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
+          {
+            echo "core_ref=$CORE_REF"
+            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "cfg_dir=$CFG_DIR"
+            echo "defconfig=$DEFCONFIG"
+            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
@@ -54,9 +92,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ inputs.core_ref }}
+          ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
+      - name: Check out NativeMetal sources
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
@@ -67,70 +111,91 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
+      - name: Select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
       - name: Restore build inputs
         id: build-cache
         uses: actions/cache/restore@v4
         with:
-          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: sheng-macos27-build-v1-${{ runner.os }}-
+          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            NativeMetal/target
+            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
-      - name: Refresh pinned translator checkout
-        run: |
-          python3 - <<'PYTHON'
-          import hashlib, json, shutil, subprocess
-          from pathlib import Path
-          core = Path('UniXNU')
-          pin = json.loads((core / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
-          source = core / 'out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference/metal2vulkan'
-          signature = hashlib.sha256((pin + '\n').encode() + (core / 'scripts/build-adreno-metal-bridge.py').read_bytes() + b''.join(path.read_bytes() for path in sorted((core / 'drivers/AdrenoMetal/bridge/patches').glob('*.patch')))).hexdigest()
-          stamp = source.with_name('unixnu-translator-patch.sha256')
-          if source.exists():
-              actual = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
-              if actual != pin or not stamp.exists() or stamp.read_text().strip() != signature:
-                  shutil.rmtree(source)
-          stamp.parent.mkdir(parents=True, exist_ok=True)
-          stamp.write_text(signature + '\n')
-          PYTHON
+
       - name: Install build tools
         run: |
-          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
-            echo "/opt/homebrew/opt/bison/bin"
+            echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
-          python3 - <<'PYTHON'
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
           from pathlib import Path
-          toolchain = Path('uefi-toolchain').resolve()
-          toolchain.mkdir()
-          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
-              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
-              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
-          with Path(__import__('os').environ['GITHUB_ENV']).open('a') as output:
-              output.write('CLANG_BIN=' + str(toolchain) + '/\n')
-          PYTHON
-          rustup toolchain install 1.98.0 --profile minimal --component rust-src
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
       - name: Identify kernel SDK cache
         id: kernel-sdk
+        env:
+          PAGE_SIZE: ${{ inputs.page_size }}
         run: |
           python3 - <<'PYTHON'
           import hashlib, os, subprocess
           from pathlib import Path
-          version = subprocess.check_output(['xcodebuild', '-version']) + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
-          key = 'sheng-macos27-kernel-v1-' + hashlib.sha256(version).hexdigest()[:16]
+          version = (
+              subprocess.check_output(['xcodebuild', '-version'])
+              + subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-version'])
+              + os.environ['PAGE_SIZE'].encode()
+          )
+          key = f"sheng-macos27-kernel-v2-{os.environ['PAGE_SIZE']}-" + hashlib.sha256(version).hexdigest()[:16]
           with Path(os.environ['GITHUB_OUTPUT']).open('a') as output:
               output.write('key=' + key + '\n')
           PYTHON
+
       - name: Restore kernel compile records
         id: kernel-cache
         uses: actions/cache/restore@v4
@@ -138,33 +203,36 @@ jobs:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
           path: |
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
+
       - name: Prepare installation
         working-directory: UniXNU
+        env:
+          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
-          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
             python3 ../device/scripts/prepare-macos-install.py
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
+
       - name: Build images
         id: build-images
         working-directory: device
-        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
-      - name: Publish shader inventory
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: shader-inventory
-          path: |
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/prime-list.txt
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/prime-list.json
-          retention-days: 1
+        run: |
+          scripts/package.sh \
+            --os macos-27 \
+            --page-size "${{ inputs.page_size }}" \
+            --gpu-backend native \
+            --unixnu ../UniXNU \
+            --uefi ../uefi-sheng
+
       - name: Build root storage
         if: inputs.root_storage
         working-directory: UniXNU
@@ -181,58 +249,58 @@ jobs:
               objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
+
       - name: Stage device artifacts
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
-          mkdir artifacts
-          target=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
-          cp "$target/boot/boot.img" "$target/payload/payload.img" "$target/kernel/kernel.macho" "$target/package.manifest.json" artifacts/
-          cp "$target/runtime/data.dbr" artifacts/
-          cp "$target/tree/build/prime-list.txt" "$target/tree/build/prime-list.json" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ]; then
-            cp "$target/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$target/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+          mkdir -p artifacts
+          cp "$WORK_DIR/boot/boot.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
+          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
+          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
+            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
+
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27
+          name: sheng-macos-27-${{ inputs.page_size }}
           path: artifacts/
           compression-level: 0
           retention-days: 1
+
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: build-logs
+          name: build-logs-${{ inputs.page_size }}
           path: |
             UniXNU/out/sheng/*/*/logs/*.log
-            UniXNU/out/sheng/*/*/tree/build/adreno-metal-bridge/build-*.log
-            UniXNU/out/sheng/*/*/tree/build/prime-list.*
+            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
             UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
             UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
           retention-days: 1
+
       - name: Save build inputs
         if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            NativeMetal/target
+            ${{ steps.refs.outputs.work_dir }}/tree/build/native-metal
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
             device/drivers/Ath12kWifi/deps
             device/.cache/firmware
+
       - name: Save kernel compile records
         if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           path: |
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
-            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu

@@ -1,12 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The six CS35L43 speaker amplifiers of the sheng board (three on QUP1 SE5, three on QUP2 SE0, I2C addresses 0x40-0x42, one shared
- * reset line). Each amplifier takes 16-bit stereo I2S from the secondary MI2S as a clock slave and plays its slot straight from the serial
+ * reset line). The legacy route takes 16-bit stereo I2S from secondary MI2S as a clock slave and plays its slot straight from the serial
  * port: the amplifier's own DSP is bypassed, so no amplifier firmware is needed. The top three play slot 0, the bottom three slot 1.
  * Registers and values are 32-bit big-endian on the wire. A program is a list of steps; the runner turns each step into one bus transfer
  * (a read-modify-write takes two) and never waits: the owner performs the transfer and feeds the result back. */
 #ifndef SHENG_CS35L43_H
 #define SHENG_CS35L43_H
 #include <stdint.h>
+#include "ShengStockAudio.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -26,6 +27,7 @@ extern "C" {
 #define CS35_ASP_CONTROL2 0x0004808u
 #define CS35_ASP_CONTROL3 0x000480Cu
 #define CS35_ASP_FRAME_CONTROL5 0x0004820u
+#define CS35_ASP_DATA_CONTROL1 0x0004830u
 #define CS35_ASP_DATA_CONTROL5 0x0004840u
 #define CS35_DACPCM1_INPUT 0x0004C00u
 #define CS35_AMP_CTRL 0x0006000u
@@ -52,8 +54,14 @@ typedef struct {uint8_t op; uint32_t reg, mask, value;} Cs35Step;
 
 /* Programs: identify and configure one amplifier for the given ASP RX1 slot; power the amplifier up or down; read its interrupt status
  * (EINT1 then EINT2) and acknowledge it. Each returns the step count and writes at most CS35_MAX_STEPS steps. */
-#define CS35_MAX_STEPS 40
+#define CS35_MAX_STEPS 64
 unsigned cs35_init_program(Cs35Step *out, unsigned slot);
+/* Stock four-channel backend: DSP_A, 24-bit words in 32-bit slots. This
+ * configures a muted receiver only. HALO loading and qualified start are
+ * separate operations. RX2 positions 4..7 are preserved from the stock mixer;
+ * their bus semantics still require end-to-end qualification. */
+unsigned cs35_stock_transport_program(Cs35Step *out, unsigned rx1, unsigned rx2, unsigned gain);
+unsigned cs35_stock_amp_program(Cs35Step *, const Cs35StockAmp *);
 unsigned cs35_power_up_program(Cs35Step *out);
 unsigned cs35_power_down_program(Cs35Step *out);
 unsigned cs35_status_program(Cs35Step *out);

@@ -543,8 +543,11 @@ extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
+extern "C" void sheng_devauth_probe(void) __attribute__((weak_import));   // macOS builds only (ShengDevauthProbe.cpp), keyboard=1
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
+extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));
+extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
@@ -642,8 +645,11 @@ void native_legacy_display_late_probe(void) {
     sheng_audio_probe();
     sheng_buttons_probe();
     sheng_backlight_probe();
+    if (sheng_devauth_probe) sheng_devauth_probe();
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
+    if (sheng_fingerprint_probe) sheng_fingerprint_probe();
+    if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();
     sheng_dpu_probe();
     if (sheng_display_standby_probe) sheng_display_standby_probe();
     native_hid_input_probe();
@@ -744,5 +750,17 @@ void native_legacy_display_late_probe(void) {
     }
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
+}
+// Pre-launchd display publication barrier: ensures IOMobileFramebufferLegacy finishes publishing
+// before launchd starts WindowServer / backboardd (bounded wait, never blocks indefinitely).
+extern "C" void sheng_wait_display_ready(uint32_t timeout_ms) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("offline-legacy-register", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!timeout_ms) timeout_ms = 3000u;
+    for (uint32_t elapsed = 0; elapsed < timeout_ms; elapsed += 10u) {
+        const uint32_t st = __atomic_load_n(&native_legacy_stage, __ATOMIC_ACQUIRE);
+        if (st >= 8u) return;
+        IOSleep(10);
+    }
 }
 }

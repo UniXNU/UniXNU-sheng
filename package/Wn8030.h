@@ -42,15 +42,6 @@ enum {Wn8030RomIdle = 0, Wn8030RomHeader = 1, Wn8030RomVerified = 3};
 #define WN8030_LED_MIC_OFF 0xf3u
 #define WN8030_BACKLIGHT_MAX 100u
 
-/* MiAuth commands (66-byte frames {0x32, 0, 0x4f, 0x31, 0x80, 0x38, cmd, len, payload, checksum}). */
-#define WN8030_AUTH_UID_BYTES 16u
-#define WN8030_AUTH_KEY_META_BYTES 4u
-#define WN8030_AUTH_CHALLENGE_BYTES 16u
-#define WN8030_AUTH_TOKEN_BYTES 16u
-#define WN8030_AUTH_CMD_INIT 0x31u
-#define WN8030_AUTH_CMD_S3T1 0x32u
-#define WN8030_AUTH_CMD_S5T1 0x33u
-
 /* Input report sizes, report ID included. */
 #define WN8030_KEYBOARD_REPORT 9u
 #define WN8030_CONSUMER_REPORT 3u
@@ -82,9 +73,9 @@ typedef struct {
     uint32_t length;
     int attached;
     int16_t x, y, z;
-    uint8_t auth_state;
-    const uint8_t *auth_uid;
-    const uint8_t *auth_challenge;
+    uint8_t auth_param;         /* AuthRequest: frame byte 9 */
+    const uint8_t *uid;         /* AuthInit: the cover's 16-byte uid (inside the frame) */
+    const uint8_t *challenge;   /* AuthChallenge: the cover's 16-byte challenge (inside the frame) */
 } Wn8030Frame;
 
 uint8_t wn8030_sum8(const uint8_t *bytes, uint32_t length);
@@ -94,11 +85,37 @@ uint32_t wn8030_sum32(const uint8_t *bytes, uint32_t length);
 /* A control command with its register byte: out[0] = 0x5c, then the 66-byte frame. Returns the bytes to write (67), 0 for a payload
  * over 57 bytes. */
 uint32_t wn8030_control(uint8_t out[1 + WN8030_COMMAND_BYTES], uint8_t command, const uint8_t *payload, uint8_t length);
-/* MiAuth commands (route byte 0x4f): init ("MIAUTH"), step-3 challenge, step-5 pad token. */
+
+/* Authentication (the cover locks its input after 7 requests that go unanswered). A round: the cover asks (0x24), the host sends 0x31
+ * "MIAUTH", the cover answers with its uid (0x31), the host sends 0x32 with the key slot and a fixed challenge, the cover answers with
+ * its challenge (0x32), the host sends 0x33 with the 16-byte token computed from both. */
+#define WN8030_AUTH_INIT 0x31u
+#define WN8030_AUTH_S3T1 0x32u
+#define WN8030_AUTH_S5T1 0x33u
+#define WN8030_AUTH_BYTES 16u
+#define WN8030_AUTH_TIMEOUT_MS 5000u
+/* Authentication commands with the register byte (67 bytes): the control layout, but frame byte 2 is 0x4f, not 0x4e. */
 uint32_t wn8030_auth_init(uint8_t out[1 + WN8030_COMMAND_BYTES]);
-uint32_t wn8030_auth_s3t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t key_meta[WN8030_AUTH_KEY_META_BYTES],
-                          const uint8_t challenge[WN8030_AUTH_CHALLENGE_BYTES]);
-uint32_t wn8030_auth_s5t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t token[WN8030_AUTH_TOKEN_BYTES]);
+uint32_t wn8030_auth_s3t1(uint8_t out[1 + WN8030_COMMAND_BYTES]);
+uint32_t wn8030_auth_s5t1(uint8_t out[1 + WN8030_COMMAND_BYTES], const uint8_t token[WN8030_AUTH_BYTES]);
+enum wn8030_auth_stage {Wn8030AuthIdle, Wn8030AuthSentInit, Wn8030AuthSentChallenge, Wn8030AuthWaitingToken, Wn8030AuthDone};
+enum wn8030_auth_action {Wn8030AuthNothing, Wn8030AuthSendInit, Wn8030AuthSendS3t1, Wn8030AuthAskToken, Wn8030AuthSendToken};
+struct wn8030_auth {
+    uint32_t gen;                         /* bumped when a round starts, times out, or the cover goes away: a token for an older gen is dropped */
+    uint8_t stage;                        /* enum wn8030_auth_stage */
+    uint32_t since_ms;                    /* when the current stage began */
+    uint8_t uid[WN8030_AUTH_BYTES], challenge[WN8030_AUTH_BYTES], token[WN8030_AUTH_BYTES];
+    uint32_t requests, unanswered, rounds, done, timeouts, stale, failed;   /* counters for the log and ioreg */
+};
+/* One cover frame (kind AuthRequest/AuthInit/AuthChallenge; others return Nothing). ready: the token service can take a request. */
+enum wn8030_auth_action wn8030_auth_frame(struct wn8030_auth *a, const Wn8030Frame *f, uint32_t now_ms, int ready);
+/* The token service answered for gen; returns SendToken (a->token holds it) only for the current gen while WaitingToken and status 0.
+ * It keeps returning SendToken until wn8030_auth_sent_token is called (the caller is serial). A token that is not taken for gen or
+ * stage counts as stale; a failed one (status not 0 or no token) counts as failed and ends the round. */
+enum wn8030_auth_action wn8030_auth_token(struct wn8030_auth *a, uint32_t gen, int status, const uint8_t token[WN8030_AUTH_BYTES], uint32_t now_ms);
+void wn8030_auth_sent_token(struct wn8030_auth *a, uint32_t now_ms);   /* stage Done, ++done */
+void wn8030_auth_reset(struct wn8030_auth *a);                          /* detach / link interrupted: ++gen, stage Idle; since_ms and the counters stay */
+void wn8030_auth_tick(struct wn8030_auth *a, uint32_t now_ms);         /* a stage other than Idle/Done older than the timeout: Idle, ++timeouts */
 
 /* Checks a RAM image (size, header magic, code inside the file, the header's byte sum of the code); returns 0 and the code size, or a
  * negative step: -1 size, -2 magic, -3 code size, -4 code checksum. */
@@ -145,44 +162,92 @@ void wn8030_touchpad_census(struct wn8030_census *census, const uint8_t in[WN803
 /* The census of every report wn8030_touchpad_report has processed (one caller thread; the boot log reads it without a lock). */
 extern struct wn8030_census native_keyboard_census;
 
-/* The touchpad as a pointer, for a system without a driver for touchpad collections (macOS takes only Apple's own trackpads and HID
- * pointers): one finger moves the pointer, two or more scroll, the click is the left button and with two fingers down the right one.
- * A click keeps the button it began as until it ends, however many fingers are down by then: one press is one button. Movement is
- * taken between two reports with the same touching contacts only, so a finger that came, went or was replaced does not jump.
- * `touchpad` is a report wn8030_touchpad_report has already processed (palms lifted); its Y grows away from the user. `out` gets a pointer report: the
- * ID, the buttons, X and Y as signed 16-bit counts, then the vertical and horizontal scroll steps as signed bytes. Returns its length,
- * or 0 when nothing changed. */
-#define WN8030_POINTER_ID 0x1au
-#define WN8030_POINTER_REPORT 8u
 /* The bucket of a gap between two touchpad reports (wn8030_gap_bucket): under 10, 20, 30, 45, 60, 100, 250 ms, then the rest. */
 #define WN8030_GAP_BUCKETS 8u
-struct wn8030_pointer {
-    uint8_t fingers, buttons;
-    uint8_t click;                            /* the button the click held now began as (0: none held) */
-    uint8_t ids[WN8030_TOUCHPAD_FINGERS];     /* the touching fingers' contact ids, ascending */
-    int32_t x, y;            /* where the finger (or the fingers' centre) was */
-    int32_t move_x, move_y;  /* motion not yet sent, in controller counts */
-    int32_t scroll_x, scroll_y;
-    uint32_t at_ms;          /* when the report before arrived (wn8030_pointer_report_at) */
-    /* The timing record (wn8030_pointer_report_at): touchpad reports, pointer reports sent, touches the pause rule restarted, and
-     * the gaps before reports that follow one with a finger down, by wn8030_gap_bucket. */
-    uint32_t reports, sent, restarts;
-    uint32_t gaps[WN8030_GAP_BUCKETS];
-};
-unsigned wn8030_gap_bucket(uint32_t ms);
-unsigned wn8030_pointer_report(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT],
-                               uint8_t out[WN8030_POINTER_REPORT]);
-/* The same with the report's arrival time in milliseconds (any origin; the count may wrap). A report more than
- * WN8030_POINTER_GAP_MS after the one before starts from where the fingers are, like a new touch, and drops what was pending: the
- * controller can keep a finger's contact id across a lift and the next touch, and when the report of the lift is lost the touch
- * would read as one leap from where the finger lifted to where it landed. While a finger moves, reports come about every 13 ms. */
 #define WN8030_POINTER_GAP_MS 60u
-unsigned wn8030_pointer_report_at(struct wn8030_pointer *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
-                                  uint8_t out[WN8030_POINTER_REPORT]);
+unsigned wn8030_gap_bucket(uint32_t ms);
 
 /* The reports that release every key, consumer usage and finger (input gated off). */
 void wn8030_release_reports(uint8_t keyboard[WN8030_KEYBOARD_REPORT], uint8_t consumer[WN8030_CONSUMER_REPORT],
                             uint8_t touchpad[WN8030_TOUCHPAD_REPORT]);
+
+/* Native Apple Multitouch trackpad framing (MTCompactV7, report ID 0x31) for macOS: assembles 1..8-finger PTP hybrid packets,
+ * maps controller contacts onto slot IDs 1..15, retires contacts that jump across the pad after > 60 ms, and appends a 4-byte
+ * empty convergence frame whenever the last touching contact lifts with no button held. */
+#define WN8030_MT_ID 0x31u
+#define WN8030_MT_SLOTS 15u
+#define WN8030_MT_MAX_FINGERS 8u
+#define WN8030_MT_MAX_REPORT 144u
+#define WN8030_MT_MAX_OUT 3u
+#define WN8030_MT_JUMP_COUNTS 300
+#define WN8030_MT_STAGE_TIMEOUT_MS 8u
+
+struct wn8030_mt_slot {
+    uint8_t active, contact_id, touching;
+    uint16_t x, y;
+};
+struct wn8030_mt_finger {
+    uint8_t contact_id;
+    uint16_t x, y;
+};
+struct wn8030_mt {
+    struct wn8030_mt_slot slots[WN8030_MT_SLOTS];
+    struct wn8030_mt_finger staged[WN8030_MT_MAX_FINGERS];
+    uint8_t staged_count, staged_packets_left, staged_buttons;
+    uint32_t staged_at_ms;
+    uint8_t buttons, fingers_down, ts_started;
+    /* The slots the last frame sent lifted (state 7): a landing contact takes another while one is free. */
+    uint16_t retired_last;
+    uint32_t at_ms, last_ts21;
+    uint32_t reports, sent, restarts, wide;
+    uint32_t gaps[WN8030_GAP_BUCKETS];
+};
+struct wn8030_mt_batch {
+    unsigned count;
+    uint32_t length[WN8030_MT_MAX_OUT];
+    uint8_t data[WN8030_MT_MAX_OUT][WN8030_MT_MAX_REPORT];
+};
+unsigned wn8030_mt_report(struct wn8030_mt *state, const uint8_t touchpad[WN8030_TOUCHPAD_REPORT], uint32_t now_ms,
+                          struct wn8030_mt_batch *out);
+
+/* Keyboard backlight idle auto-off, mic indicator LED, typing palm window, and user-activity rate-limit policies. */
+#define WN8030_BACKLIGHT_IDLE_MS 30000u
+#define WN8030_TYPING_PALM_MS 250u
+#define WN8030_USER_ACTIVITY_MIN_MS 3000u
+
+static inline uint8_t wn8030_effective_backlight(uint32_t level, int input_enabled, int display_off, int sleeping, int idle_off)
+{
+    if (!input_enabled || display_off || sleeping || idle_off) return 0u;
+    return (uint8_t)(level > WN8030_BACKLIGHT_MAX ? WN8030_BACKLIGHT_MAX : level);
+}
+
+static inline int wn8030_backlight_idle_expired(uint32_t level, uint64_t last_input_ms, uint64_t now_ms)
+{
+    if (level == 0u || now_ms < last_input_ms) return 0;
+    return (now_ms - last_input_ms) >= WN8030_BACKLIGHT_IDLE_MS ? 1 : 0;
+}
+
+static inline uint8_t wn8030_effective_mic_led(int input_enabled, int display_off, int sleeping, uint32_t mic_active)
+{
+    return (input_enabled && !display_off && !sleeping && mic_active != 0u) ? WN8030_LED_MIC_ON : WN8030_LED_MIC_OFF;
+}
+
+static inline int wn8030_rate_limit_elapsed(uint64_t last_ms, uint64_t now_ms, uint32_t interval_ms)
+{
+    if (last_ms == 0u) return 1;
+    if (now_ms < last_ms) return 0;
+    return (now_ms - last_ms) >= interval_ms ? 1 : 0;
+}
+
+/* Returns 1 when a keyboard report has any non-modifier key pressed (bytes 3..8), leaving pure modifier holds alone for Cmd+click. */
+static inline int wn8030_is_typing_key(const uint8_t report[WN8030_KEYBOARD_REPORT])
+{
+    if (!report || report[0] != WN8030_KEYBOARD_ID) return 0;
+    for (unsigned i = 3u; i < WN8030_KEYBOARD_REPORT; ++i) {
+        if (report[i] != 0u) return 1;
+    }
+    return 0;
+}
 
 #ifdef __cplusplus
 }

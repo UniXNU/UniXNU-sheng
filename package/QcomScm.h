@@ -28,6 +28,18 @@ static inline uint32_t qcom_scm_args(unsigned count, unsigned t0, unsigned t1, u
     return (count & 0xf) | (t0 & 3) << 4 | (t1 & 3) << 6 | (t2 & 3) << 8;
 }
 
+/* Any owner and call type: bit 31 a fast call, bit 30 SMC64, the owner in bits 29:24 (the trusted OS, QTEE, is 50). */
+#define QCOM_SCM_OWNER_SIP 2u
+#define QCOM_SCM_OWNER_TRUSTED_OS 50u
+static inline uint32_t qcom_scm_fn_call(int fast, uint32_t owner, uint32_t svc, uint32_t cmd)
+{
+    return (fast ? 1u << 31 : 0u) | (1u << 30) | ((owner & 0x3f) << 24) | ((svc & 0xff) << 8) | (cmd & 0xff);
+}
+static inline uint32_t qcom_scm_args4(unsigned count, unsigned t0, unsigned t1, unsigned t2, unsigned t3)
+{
+    return qcom_scm_args(count, t0, t1, t2) | (t3 & 3) << 10;
+}
+
 /* IPCC (the inter-processor doorbells): a doorbell id is client << 16 | signal. */
 #define QCOM_IPCC_SEND 0x0cu
 #define QCOM_IPCC_RECV_ID 0x10u

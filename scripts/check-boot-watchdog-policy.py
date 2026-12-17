@@ -35,7 +35,7 @@ struct write_args {int fd;user_addr_t cbuf;size_t nbyte;};
 struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
-static unsigned char written_data[3072];static size_t written_size;
+static unsigned char written_data[8192];static size_t written_size;
 static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];static char enable_arg[200];
 static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
@@ -100,5 +100,27 @@ int main(void){
 (out/'test.c').write_text(prefix+body+main)
 subprocess.run(['clang','-std=c11','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(out/'test.c'),'-o',str(out/'test')],check=True,timeout=45)
 subprocess.run([str(out/'test')],check=True,timeout=10)
+osx_main=r'''
+static unsigned char scratch[4096];
+static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=unlink_error=unlinks=0;enable_arg[0]=0;}
+static int run(void){return sheng_boot_watchdog_policy(NULL,(uintptr_t)scratch);}
+int main(void){
+ /* macOS keeps cameracaptured and ReportMemoryException disabled even when command-line disable-jobs overrides PE_builtin_boot_args. */
+ reset();strcpy(jobs,"com.apple.CSCSupportd,com.apple.mdmclient.daemon.runatboot");
+ assert(!run()&&strstr((char*)written_data,"<key>com.apple.cameracaptured</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.CSCSupportd</key><true/>"));
+ /* Explicit enable-jobs overrides a default disabled job without duplicate keys. */
+ reset();strcpy(jobs,"com.apple.CSCSupportd");strcpy(enable_arg,"com.apple.ReportMemoryException,com.openssh.sshd");
+ assert(!run()&&!strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><false/>"));
+ /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */
+ reset();lite_arg=2;
+ for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}
+ jobs[199]=0;enable_arg[199]=0;
+ assert(!run()&&written_size>2048&&written_size<sizeof(policy)&&!strcmp((char*)written_data+written_size-strlen(policy_tail),policy_tail));
+ return 0;
+}
+'''
+(out/'test_osx.c').write_text(prefix+body+osx_main)
+subprocess.run(['clang','-std=c11','-DXNU_TARGET_OS_OSX=1','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(out/'test_osx.c'),'-o',str(out/'test_osx')],check=True,timeout=45)
+subprocess.run([str(out/'test_osx')],check=True,timeout=10)
 (out/'report.json').write_text(json.dumps(dict(passed=True,source_body_sha256=hashlib.sha256(body.encode()).hexdigest(),syscalls_substituted=True,hardware_policy_accepted=False),indent=2)+'\n')
 print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, no overwrite, partial-write/close failures, marker and cleanup')

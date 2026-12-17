@@ -19,6 +19,7 @@ extern "C" {
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
+#include "ShengScm.h"
 #include "Sm8550AppsSmmu.h"
 #include "Sm8550VideoCc.h"
 #include "ArmSmmu4KLive.h"
@@ -187,6 +188,8 @@ int kitWrite64(void *, size_t at, uint64_t value)
 int kitBarrier(void *) {barrier(); return 0;}
 
 // ---- secure world calls: SMCCC with up to four value arguments, interrupted calls resumed, busy ones retried ----
+// All yielding, from the core's ops under v.lock (a mutex) on a kernel thread: each attempt holds the board's SCM lock through its
+// resumes (ShengScm.h), not across the busy pause.
 struct ScmResult {int64_t x0; uint64_t x1;};
 ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64_t b, uint64_t c, uint64_t d, unsigned rwSecond = 0)
 {
@@ -194,6 +197,7 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
     const uint32_t arginfo = qcom_scm_args(count, 0, rwSecond ? QCOM_SCM_RW : 0, 0);
     for (unsigned busy = 0; busy < 20; ++busy) {
         uint64_t function = qcom_scm_fn(svc, command), session = 0;
+        sheng_scm_lock();
         for (unsigned resumes = 0;;) {
             register uint64_t x0 __asm__("x0") = function, x1 __asm__("x1") = arginfo, x2 __asm__("x2") = a, x3 __asm__("x3") = b,
                               x4 __asm__("x4") = c, x5 __asm__("x5") = d, x6 __asm__("x6") = session, x7 __asm__("x7") = 0;
@@ -204,6 +208,7 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
             function = QCOM_SCM_INTERRUPTED;
             session = x6;
         }
+        sheng_scm_unlock();
         if (result.x0 != QCOM_SCM_V2_EBUSY) break;
         IOSleep(30);
     }

@@ -9,6 +9,7 @@ static unsigned checks;
 struct Mock {
     uint64_t clock = 1;
     uint32_t edges = 0, reads = 0, powers = 0, applies = 0, wakes = 0, releases = 0, reloads = 0, consumedCount = 0;
+    uint64_t powerAt = 0, applyAt = 0;   // the clock when each was last called
     bool on = true, readOK = true, powerOK = true, applyOK = true, recoverOK = true, flood = false;
     KeyboardService *service = nullptr;
     uint64_t now() const {return clock;}
@@ -16,8 +17,8 @@ struct Mock {
     bool attached() const {return on;}
     bool read() {++reads; ++clock; if (flood) ++edges; return readOK;}
     void consumed(uint32_t seen) {consumedCount = seen;}
-    bool power() {++powers; ++clock; return powerOK;}
-    bool apply() {++applies; ++clock; return applyOK;}
+    bool power() {++powers; powerAt = clock++; return powerOK;}
+    bool apply() {++applies; applyAt = clock++; return applyOK;}
     void wake() {++wakes; clock += 35;}
     void release() {++releases;}
     bool recover() {++reloads; clock += 600; if (recoverOK) service->seen = edges; return recoverOK;}

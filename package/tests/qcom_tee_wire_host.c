@@ -83,10 +83,8 @@ int main(void)
     assert(memcmp(cmd + 9, "MIAUTH", 6) == 0);
     assert(cmd[15] == wn8030_sum8(cmd + 3, 12u));
 
-    const uint8_t km[4] = {0, 0, 0, 2};
-    assert(wn8030_auth_s3t1(cmd, km, chal) == 67u);
+    assert(wn8030_auth_s3t1(cmd) == 67u);
     assert(cmd[3] == 0x4fu && cmd[7] == 0x32u && cmd[8] == 0x14u);
-    assert(memcmp(cmd + 9, km, 4) == 0 && memcmp(cmd + 13, chal, 16) == 0);
     assert(cmd[29] == wn8030_sum8(cmd + 3, 26u));
 
     assert(wn8030_auth_s5t1(cmd, uid) == 67u);
@@ -98,11 +96,11 @@ int main(void)
     uint8_t f[WN8030_FRAME_BYTES] = {0};
     Wn8030Frame out;
     f[0] = 0x57; f[2] = 0x39; f[3] = 0x22; f[4] = 0x31; f[5] = 0x38; f[6] = 0x80; f[7] = 0x24; f[8] = 0x01; f[9] = 0x64;
-    assert(wn8030_parse(f, &out) == Wn8030AuthRequest && out.auth_state == 0x64u);
+    assert(wn8030_parse(f, &out) == Wn8030AuthRequest && out.auth_param == 0x64u);
     f[3] = 0x23; f[7] = 0x31; memcpy(f + 11, uid, 16);
-    assert(wn8030_parse(f, &out) == Wn8030AuthInit && memcmp(out.auth_uid, uid, 16) == 0);
+    assert(wn8030_parse(f, &out) == Wn8030AuthInit && out.uid && memcmp(out.uid, uid, 16) == 0);
     f[3] = 0x24; f[7] = 0x32; memcpy(f + 25, chal, 16);
-    assert(wn8030_parse(f, &out) == Wn8030AuthChallenge && memcmp(out.auth_challenge, chal, 16) == 0);
+    assert(wn8030_parse(f, &out) == Wn8030AuthChallenge && out.challenge && memcmp(out.challenge, chal, 16) == 0);
 
     puts("PASS qcom_tee_wire_host");
     return 0;

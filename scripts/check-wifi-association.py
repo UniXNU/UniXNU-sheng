@@ -47,13 +47,15 @@ prefix = r'''
 #include "nw_abi.h"
 #include "WifiScan.h"
 #include "WifiScanPolicy.h"
+#define SHENG_POWER_POLICY_IMPL 1
+#include "ShengPowerPolicy.h"
+volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
 static uint64_t gLastPsScanMs;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;
 static void nw_wifi_buffer_pool_trim_mock() { ++pool_trims; }
 #define nw_wifi_buffer_pool_trim nw_wifi_buffer_pool_trim_mock
-static void (*const sheng_wifi_awdl_radio_power)(int) = nullptr;
 using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
 struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kernel = 0; int32_t req_val = 0; };
@@ -75,6 +77,7 @@ static void nw_wifi_disconnect_mock() { ++disconnects; disconnect_queued = true;
 static int nw_wifi_teardown_pending_mock() { return disconnect_queued ? 1 : 0; }
 static int power_calls, last_power;
 static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
+static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
@@ -218,6 +221,11 @@ int main() {
     assert(gAssocResult == 1 && (if_flags & IFF_RUNNING));
     assert(sent.size() == 5 && sent[1].cls == 6 && sent[1].code == 9);
     assert(sent[1].data.size() == 564 && !memcmp(sent[1].data.data(), "en0\0", 4));
+    // APPLE80211_M_BSSID_CHANGED (code 3) carries the 28-byte payload with reason = 3 (LINK_UP_JOIN) at offset 0x18.
+    assert(sent[3].cls == 6 && sent[3].code == 3 && sent[3].data.size() == 16 + 28);
+    uint32_t bssid_reason = 0;
+    memcpy(&bssid_reason, sent[3].data.data() + 16 + 0x18, 4);
+    assert(bssid_reason == 3);
     // Offsets and result mapping are from the actual 26C5035r IO80211 / wifip2pd consumer (548 B).
     uint32_t actual, valid;
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
@@ -252,6 +260,9 @@ int main() {
     assert(sent[1].cls == 6 && sent[1].code == 4 && sent[1].data.size() == 48);
     assert(sent[1].data[16] == 1 && sent[1].data[32] == 0);
     assert(sent[2].code == 2 && sent[3].code == 3 && sent[4].code == 9 && sent[5].code == 1);
+    assert(sent[3].data.size() == 16 + 28);
+    memcpy(&bssid_reason, sent[3].data.data() + 16 + 0x18, 4);
+    assert(bssid_reason == 2);
     nw_wifi_status visible; visible_status(visible);
     assert(visible.state == NW_STA_IDLE && !visible.ssid_len && !visible.bssid[0]);
     sent.clear(); on_connect_done(NW_RES_OK);
@@ -336,31 +347,44 @@ int main() {
     uint32_t ch_ver = 0; uint16_t ch_cnt = 0xffff;
     memcpy(&ch_ver, chbuf, 4); memcpy(&ch_cnt, chbuf + 0xc, 2);
     assert(ch_ver == 1 && ch_cnt == 0);
-    // kPowerSave SET/GET, DMA trim on entry, and PS joined-scan throttle (never drops link/power).
+    // kPowerSave SET/GET, SHENG_PM_LOW_POWER policy integration, DMA trim on entry, and PS joined-scan throttle (never drops link/power).
     {
-        gPowerSaveMode = 0; pool_trims = 0;
+        gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_AUTO; pool_trims = 0;
         const int pcalls0 = power_calls, disc0 = disconnects;
         apple80211req psq = {0, 0, 0, 99};
         assert(powersave_get(psq) == 0 && psq.req_val == 0);
-        // Explicit SET via req_val, 4B buffer, 8B {version, val} buffer, and invalid >2 rejection.
+        // Low Power Mode enables effective power save without mutating explicit kPowerSave or dropping link/power.
+        sheng_power_mode = SHENG_PM_LOW_POWER;
+        assert(powersave_get(psq) == 0 && psq.req_val == 1);
+        sheng_power_mode = SHENG_PM_AUTO;
+        assert(powersave_get(psq) == 0 && psq.req_val == 0);
+        // Explicit SET via req_val, 4B buffer, 8B {version, val} buffer, Apple80211 MAX_THROUGHPUT (7), and invalid >7 rejection.
         apple80211req pss = {0, 0, 0, 1};
         assert(powersave_set(pss) == 0 && pool_trims == 1 && powersave_get(psq) == 0 && psq.req_val == 1);
         uint32_t ps8[2] = {1, 2}; apple80211req pss8 = {sizeof ps8, reinterpret_cast<user_addr_t>(ps8)};
         assert(powersave_set(pss8) == 0 && pool_trims == 1 && powersave_get(psq) == 0 && psq.req_val == 2);
-        uint32_t ps4 = 3; apple80211req pss4 = {sizeof ps4, reinterpret_cast<user_addr_t>(&ps4)};
-        assert(powersave_set(pss4) == EINVAL && powersave_get(psq) == 0 && psq.req_val == 2);
+        apple80211req pss7 = {0, 0, 0, 7};
+        assert(powersave_set(pss7) == 0 && powersave_get(psq) == 0 && psq.req_val == 7);
+        uint32_t ps4 = 8; apple80211req pss4 = {sizeof ps4, reinterpret_cast<user_addr_t>(&ps4)};
+        assert(powersave_set(pss4) == EINVAL && powersave_get(psq) == 0 && psq.req_val == 7);
         ps4 = 0; assert(powersave_set(pss4) == 0 && powersave_get(psq) == 0 && psq.req_val == 0);
         assert(power_calls == pcalls0 && disconnects == disc0);
-        // Joined background scan is served from cache for 60 s under PS when cache is populated.
+        // Joined background scan is served from cache for 60 s under PS (1/2) or LPM, but NOT throttled to 60 s under MAX_THROUGHPUT (7).
         gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; gScanning = 0;
         mock_bss_count = 3; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
-        gPowerSaveMode = 1;
+        sheng_power_mode = SHENG_PM_LOW_POWER;
         const unsigned sc0 = scan_calls;
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
-        mock_now_ms = 240000; gScanning = 0;          // 65 s >= 60 s -> on-air scan allowed
+        sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; gScanning = 0;
         memset(&gAir, 0, sizeof gAir);
-        assert(scan(sr) == 0 && scan_calls == sc0 + 1);
-        mock_bss_count = 0; gPowerSaveMode = 0;
+        assert(scan(sr) == 0 && scan_calls == sc0 + 1); // mode 7 (max throughput) scans on air and updates gLastPsScanMs = 200000
+        mock_now_ms = 240000; gScanning = 0; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
+        memset(&gAir, 0, sizeof gAir);
+        assert(scan(sr) == 0 && scan_calls == sc0 + 1); // 40 s < 60 s under LPM -> throttled to cache
+        mock_now_ms = 265000; gScanning = 0;
+        memset(&gAir, 0, sizeof gAir);
+        assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
+        mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }

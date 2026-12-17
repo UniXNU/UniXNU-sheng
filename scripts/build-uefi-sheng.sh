@@ -2,20 +2,26 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 UNIXNU_ROOT=${UNIXNU_ROOT:-$ROOT/../UniXNU}
+UEFI_DIR=${UEFI_DIR:-$([ -d "$ROOT/uefi-sheng" ] && echo "$ROOT/uefi-sheng" || echo "$ROOT/../uefi-sheng")}
+[ -d "$UEFI_DIR" ] || { echo "uefi-sheng directory not found: $UEFI_DIR (set UEFI_DIR)" >&2; exit 1; }
 cd "$ROOT"
-python3 scripts/check-sheng.py
-python3 - <<'PY'
+if [ -f "$ROOT/scripts/check-sheng.py" ]; then
+  python3 "$ROOT/scripts/check-sheng.py"
+  python3 - <<'PY'
 import json
 from pathlib import Path
-if json.loads(Path('build/sheng/check.json').read_text())['missing_vendor_inputs']:
+check = Path('build/sheng/check.json')
+if check.is_file() and json.loads(check.read_text()).get('missing_vendor_inputs'):
     raise SystemExit('Import verified sheng firmware inputs before building')
 PY
-export WORKSPACE=$ROOT/uefi-sheng
+fi
+export WORKSPACE=$UEFI_DIR
 export EDK_TOOLS_PATH=$UNIXNU_ROOT/package/Mu_Basecore/BaseTools
 export CONF_PATH=$ROOT/.cache/uefi-sheng-conf
 export CLANG_BIN=${CLANG_BIN:-$ROOT/.cache/toolchain/}
 export PYTHON_COMMAND=python3
-export PACKAGES_PATH=$ROOT/uefi-sheng:$ROOT/uefi-sheng/Platforms/Xiaomi:$UNIXNU_ROOT/package:$ROOT/drivers/DarwinBoot:$UNIXNU_ROOT/package/Mu_Basecore:$ROOT/uefi-sheng/Common/Mu:$ROOT/uefi-sheng/Common/Mu_OEM_Sample:$ROOT/uefi-sheng/Silicon/Qualcomm:$ROOT/uefi-sheng/Silicon/Silicium:$ROOT/uefi-sheng/Silicium-ACPI:$ROOT/uefi-sheng/Silicium-ACPI/Platforms/Xiaomi:$ROOT/uefi-sheng/Silicium-ACPI/Silicon/Qualcomm
+DARWIN_BOOT=$([ -d "$UNIXNU_ROOT/drivers/DarwinBoot" ] && echo "$UNIXNU_ROOT/drivers/DarwinBoot" || echo "$ROOT/drivers/DarwinBoot")
+export PACKAGES_PATH=$UEFI_DIR:$UEFI_DIR/Platforms/Xiaomi:$UNIXNU_ROOT/package:$DARWIN_BOOT:$UNIXNU_ROOT/package/Mu_Basecore:$UEFI_DIR/Common/Mu:$UEFI_DIR/Common/Mu_OEM_Sample:$UEFI_DIR/Silicon/Qualcomm:$UEFI_DIR/Silicon/Silicium:$UEFI_DIR/Silicium-ACPI:$UEFI_DIR/Silicium-ACPI/Platforms/Xiaomi:$UEFI_DIR/Silicium-ACPI/Silicon/Qualcomm
 export PATH=$EDK_TOOLS_PATH/BinWrappers/PosixLike:$EDK_TOOLS_PATH/Source/C/bin:$PATH
 mkdir -p "$CONF_PATH"
 for NAME in target tools_def build_rule; do
@@ -34,10 +40,12 @@ revert_patches() {
   return 0
 }
 trap revert_patches EXIT
-for PATCH in "$ROOT/uefi-sheng/Resources/MuPatches/Gic-Spurious.patch"; do
-  git -C "$MU_BASE" apply --check "$PATCH"
-  git -C "$MU_BASE" apply "$PATCH"
-  APPLIED_PATCHES+=("$PATCH")
+for PATCH in "$UEFI_DIR/Resources/MuPatches/Gic-Spurious.patch"; do
+  if [ -f "$PATCH" ]; then
+    git -C "$MU_BASE" apply --check "$PATCH"
+    git -C "$MU_BASE" apply "$PATCH"
+    APPLIED_PATCHES+=("$PATCH")
+  fi
 done
 cd "$WORKSPACE"
 build -p Platforms/Xiaomi/shengPkg/sheng.dsc -a AARCH64 -b "${TARGET:-DEBUG}" \

@@ -24,11 +24,17 @@ def main() -> None:
 #include <string.h>
 #include "FairPlayDiagExport.h"
 
+static const struct sheng_fairplay_diag kBusy = {
+    .aes_registered = 1, .vmm_hide_hits = 7, .fairplay_uses = 2, .fairplay_89c_uses = 4, .nonce_uses = 1,
+    .unsupported_uses = 3, .last_unsupported_selector = 2209, .last_unsupported_bits = 128,
+    .key_queries = 4294967295u, .refused_queries = 4294967295u, .last_refused_query = 0xffffffffu, .bad_requests = 4294967295u,
+};
+
 static void check_bounded(const char *vmm_hide, size_t cap) {
     char *buf = (char *)malloc(cap);
     assert(buf != NULL);
     memset(buf, 0x5a, cap);
-    size_t n = sheng_fairplay_diag_text(1, 7, 2, 1, 3, 2209, vmm_hide, buf, cap);
+    size_t n = sheng_fairplay_diag_text(&kBusy, vmm_hide, buf, cap);
     if (cap < 2) {
         assert(n == 0);
         if (cap == 1) {
@@ -46,27 +52,43 @@ static void check_bounded(const char *vmm_hide, size_t cap) {
 int main(void) {
     char out[SHENG_FAIRPLAY_DIAG_TEXT];
     memset(out, 0x7f, sizeof(out));
-    size_t n = sheng_fairplay_diag_text(
-        1, 14, 3, 2, 0, 0,
-        "adid,fairplayd,fairplaydeviceidentityd,akd",
-        out, sizeof(out));
+    const struct sheng_fairplay_diag counts = {
+        .aes_registered = 1, .vmm_hide_hits = 14, .fairplay_uses = 3, .fairplay_89c_uses = 5, .nonce_uses = 2,
+        .key_queries = 9, .refused_queries = 2, .last_refused_query = 0x8a1, .bad_requests = 6,
+    };
+    size_t n = sheng_fairplay_diag_text(&counts, "adid,fairplayd,fairplaydeviceidentityd,akd", out, sizeof(out));
+    /* The fields before key_queries keep their order and spelling, so older readers still match. */
     const char *expected =
-        "aes_registered=1 vmm_hide_hits=14 fairplay_0x899_uses=3 "
-        "nonce_0x8a4_uses=2 unsupported_uses=0 last_unsupported_selector=0x0 "
+        "aes_registered=1 vmm_hide_hits=14 fairplay_0x899_uses=3 fairplay_0x89c_uses=5 "
+        "nonce_0x8a4_uses=2 unsupported_uses=0 last_unsupported_selector=0x0 last_unsupported_bits=0 "
+        "key_queries=9 refused_queries=2 last_refused_query=0x8a1 bad_requests=6 "
         "vmm_hide=adid,fairplayd,fairplaydeviceidentityd,akd\n";
     assert(n == strlen(expected));
     assert(strcmp(out, expected) == 0);
 
     /* Empty and NULL vmm_hide fall back to "none"; 2209 formats as 0x8a1. */
-    n = sheng_fairplay_diag_text(1, 0, 0, 4, 1, 2209, "", out, sizeof(out));
+    const struct sheng_fairplay_diag refused = {
+        .aes_registered = 1, .nonce_uses = 4, .unsupported_uses = 1, .last_unsupported_selector = 2209, .last_unsupported_bits = 256,
+    };
+    n = sheng_fairplay_diag_text(&refused, "", out, sizeof(out));
     assert(n == strlen(out));
-    assert(strstr(out, "last_unsupported_selector=0x8a1 ") != NULL);
+    assert(strstr(out, "last_unsupported_selector=0x8a1 last_unsupported_bits=256 ") != NULL);
+    assert(strstr(out, "key_queries=0 refused_queries=0 last_refused_query=0x0 bad_requests=0 ") != NULL);
     assert(strstr(out, "vmm_hide=none\n") != NULL);
 
-    n = sheng_fairplay_diag_text(0, 0, 0, 0, 0, 0, NULL, out, sizeof(out));
+    /* No counters at all (the provider is missing) reads as zeros. */
+    n = sheng_fairplay_diag_text(NULL, NULL, out, sizeof(out));
     assert(n == strlen(out));
     assert(strstr(out, "aes_registered=0 ") == out);
-    assert(strstr(out, "vmm_hide=none\n") != NULL);
+    assert(strstr(out, " bad_requests=0 vmm_hide=none\n") != NULL);
+
+    /* The widest counters with the longest vmm-hide the kernel reads (255 bytes) fit whole. */
+    char long255[256];
+    memset(long255, 'h', 255);
+    long255[255] = '\0';
+    n = sheng_fairplay_diag_text(&kBusy, long255, out, sizeof(out));
+    assert(n == strlen(out));
+    assert(strstr(out, long255) != NULL && out[n - 1] == '\n');
 
     /* 300-byte and 480-byte long strings across tight and full capacities. */
     char long300[301];
@@ -82,7 +104,8 @@ int main(void) {
     check_bounded(long480, 64);
     check_bounded(long480, 2);
     check_bounded(long480, 1);
-    assert(sheng_fairplay_diag_text(1, 1, 1, 1, 0, 0, "akd", NULL, 64) == 0);
+    const struct sheng_fairplay_diag one = {.aes_registered = 1, .vmm_hide_hits = 1, .fairplay_uses = 1, .fairplay_89c_uses = 1, .nonce_uses = 1};
+    assert(sheng_fairplay_diag_text(&one, "akd", NULL, 64) == 0);
     return 0;
 }
 ''')
@@ -101,9 +124,18 @@ int main(void) {
                 '#include <assert.h>\n#include <string.h>\n'
                 + boot_args_decl + r'''
 int main(void) {
+    /* ReportMemoryException writes a diagnostic for every advisory memory-limit crossing (cd43: 62% CPU); off on both OSes. */
+    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException ") != NULL);
 #if XNU_TARGET_OS_OSX
-    assert(strstr(PE_builtin_boot_args, " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd") != NULL);
-    assert(sizeof(PE_builtin_boot_args) < 512);
+    assert(strstr(macos_disabled_jobs, "com.apple.ReportMemoryException") != NULL);
+    const char *vh = strstr(PE_builtin_boot_args, " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd");
+    assert(vh != NULL);
+    const char *vh_val = vh + strlen(" vmm-hide=");
+    const char *vh_end = strchr(vh_val, ' ');
+    size_t vh_len = vh_end ? (size_t)(vh_end - vh_val) : strlen(vh_val);
+    assert(vh_len > 0 && vh_len < 256);
+    assert(strstr(PE_builtin_boot_args, "Music") == NULL);
+    assert(sizeof(PE_builtin_boot_args) < 1024);
 #else
     assert(strstr(PE_builtin_boot_args, "vmm-hide") == NULL);
 #endif
@@ -118,7 +150,7 @@ int main(void) {
             )
             subprocess.run([str(ba_bin)], check=True, timeout=15)
 
-    print('PASS: FairPlayDiagExport.h formatting/truncation bounds and macOS PE_builtin_boot_args vmm-hide policy')
+    print('PASS: FairPlayDiagExport.h formatting (with question and malformed-request counters), truncation bounds and macOS PE_builtin_boot_args vmm-hide policy')
 
 
 if __name__ == '__main__':

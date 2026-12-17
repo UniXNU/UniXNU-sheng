@@ -8,13 +8,24 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import socket
 import struct
 import subprocess
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+_board_toml = ROOT / 'board.toml'
+if os.environ.get('UNIXNU_ROOT'):
+    CORE = Path(os.environ['UNIXNU_ROOT']).resolve()
+elif (ROOT / 'scripts/patch-xnu-entry-probe.py').is_file():
+    CORE = ROOT
+elif _board_toml.is_file():
+    CORE = (ROOT / tomllib.loads(_board_toml.read_text())['package']['unixnu']).resolve()
+else:
+    CORE = ROOT
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--candidate', type=Path, default=ROOT / 'build/xnu-prelink/native-owner-ufs-rootauth3-candidate.macho')
 p.add_argument('--message-file', type=Path, help='Bounded ASCII diagnostic fixture; no printf conversions')
@@ -32,14 +43,14 @@ if len(message) >= 2500 or '%' in message or any(c != '\n' and not 32 <= ord(c) 
     p.error('Diagnostic fixture must be printable ASCII, under 2500 bytes, without printf conversions')
 OUT = args.output.resolve()
 OUT.mkdir(parents=True, exist_ok=True)
-spec = importlib.util.spec_from_file_location('probe', ROOT / 'scripts/patch-xnu-entry-probe.py')
+spec = importlib.util.spec_from_file_location('probe', CORE / 'scripts/patch-xnu-entry-probe.py')
 probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 candidate = args.candidate
 data = candidate.read_bytes()
 probe.load_segments(data)
 names = probe.rebase(candidate, data)
-code, load, entry = probe.assemble_c(ROOT / 'scripts/xnu-panic-screen.c',
+code, load, entry = probe.assemble_c(CORE / 'scripts/xnu-panic-screen.c',
                                    probe.CAVES[2] + probe.CAVE_SIZE, OUT, names)
 assert load + len(code) <= probe.PANIC_CAVE_END
 

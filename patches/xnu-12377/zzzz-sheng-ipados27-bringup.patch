@@ -87,10 +87,10 @@ index a4f494d..52c1448 100644
  				goto bad;
  			}
  
-@@ -8141,6 +8182,8 @@ volatile int native_gpu_addon3_stage = 0;
+@@ -8139,6 +8180,8 @@ volatile int native_gpu_addon2_stage = 0;
+ volatile int native_gpu_addon2_status = -1;
+ volatile int native_gpu_addon3_stage = 0;
  volatile int native_gpu_addon3_status = -1;
- volatile int native_gpu_addon4_stage = 0;
- volatile int native_gpu_addon4_status = -1;
 +volatile int native_gpu_addon5_stage = 0;
 +volatile int native_gpu_addon5_status = -1;
  static void
@@ -1547,17 +1547,21 @@ index 1111ccf..069db94 100644
  static void
  stack_init(void)
  {
-@@ -173,8 +180,14 @@ stack_init(void)
+@@ -173,8 +180,18 @@ stack_init(void)
  		    (void *) kernel_stack_size, PAGE_SIZE);
  	}
  
 -	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#if !__ARM_16K_PG__
 +	/*
 +	 * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:
 +	 * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask
 +	 * never comes near zero inside a stack (see unixnu_kernel_stack_shift).
 +	 */
 +	stack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;
++#else
++	stack_addr_mask = roundup_pow2(kernel_stack_size) - 1;
++#endif
  	kernel_stack_mask = ~stack_addr_mask;
 +	unixnu_kernel_stack_shift = (uint32_t)__builtin_ctzl(stack_addr_mask + 1);
  }
