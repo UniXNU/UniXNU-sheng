@@ -1,0 +1,145 @@
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -455,27 +455,37 @@ sheng_try_takeover_prime(
+ }
+ #endif
+ 
++extern volatile uint32_t sheng_sched_low_power;
++volatile uint32_t sheng_sched_low_power = 0;
++
+ static inline int
+ sched_pick_idle_cpu(processor_set_t pset, uint64_t map, int last_chosen, bool use_next, thread_t thread)
+ {
+ #if __AMP__
+ 	if (pset->pset_type == PSET_AMP_P && sheng_edge_prime_cpu >= 0 && sheng_edge_prime_cpu < 64) {
+ 		const uint64_t prime_bit = 1ULL << sheng_edge_prime_cpu;
+ 		const uint32_t role = sheng_sched_thread_prime_role(thread);
+-		const bool avoid_prime = (role == 0u) || sheng_prime_reserved_for_render(pset, thread, role);
++		const bool low_power = __atomic_load_n(&sheng_sched_low_power, __ATOMIC_RELAXED) != 0 &&
++		    thread->sched_pri <= BASEPRI_DEFAULT;
++		const bool avoid_prime = (role == 0u) || low_power || sheng_prime_reserved_for_render(pset, thread, role);
+ 		if (!avoid_prime) {
+ 			if ((map & prime_bit) != 0) {
+ 				return sheng_edge_prime_cpu;
+ 			}
+ 		} else if ((map & ~prime_bit) != 0) {
+ 			/* Keep idle Prime X3 clear for active GPU render (or FG/critical when idle) when Gold is idle;
+ 			 * steer WindowServer (role == 2) onto A715 (cpu3-4) ahead of A710 (cpu5). */
+ 			map &= ~prime_bit;
+ 			if (role == 2u) {
+ 				const uint64_t a715_map = map & ((1ULL << 3) | (1ULL << 4));
+ 				if (a715_map != 0) {
+ 					map = a715_map;
+ 				}
++			} else if (low_power) {
++				const uint64_t a710_map = map & ((1ULL << 5) | (1ULL << 6));
++				if (a710_map != 0) {
++					map = a710_map;
++				}
+ 			}
+ 		}
+ 	}
+@@ -767,6 +777,8 @@ pset_type_to_name_char(pset_type_t pset_type);
+ 
+ #define KTRC KDBG_RELEASE
+ 
++extern int sched_avoid_cpu0;
++
+ __startup_func
+ static void
+ sched_init(void)
+@@ -855,6 +867,7 @@ sched_init(void)
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
+ 	}
++	(void)PE_parse_boot_argn("sched_rt_avoid_cpu0", &sched_avoid_cpu0, sizeof(sched_avoid_cpu0));
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (PE_parse_boot_argn("enable_skstsct", &enable_task_set_cluster_type, sizeof(enable_task_set_cluster_type))) {
+@@ -2428,11 +2441,8 @@ sched_vm_group_maintenance(void)
+ 	simple_unlock(&sched_vm_group_list_lock);
+ }
+ 
+-#if defined(__x86_64__)
++/* sheng: default avoid cpu0 for RT so boot core stays clear of RT contention (overridable via boot-arg/sysctl). */
+ #define SCHED_AVOID_CPU0 1
+-#else
+-#define SCHED_AVOID_CPU0 0
+-#endif
+ 
+ int sched_avoid_cpu0 = SCHED_AVOID_CPU0;
+ int sched_backup_cpu_timeout_count = 5; /* The maximum number of 10us delays to wait before using a backup cpu */
+@@ -9904,11 +9914,9 @@ bool
+ processor_is_fast_track_candidate_for_realtime_thread(processor_set_t pset, processor_t processor)
+ {
+ 	int cpuid = processor->cpu_id;
+-#if defined(__x86_64__)
+ 	if (sched_avoid_cpu0 && (cpuid == 0)) {
+ 		return false;
+ 	}
+-#endif
+ 
+ 	cpumap_t fasttrack_map = pset_available_cpumap(pset) & ~pset->pending_AST_URGENT_cpu_mask & ~pset->realtime_map;
+ 
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -1073,6 +1073,25 @@ skip_secondaries:
+ 	return PROCESSOR_NULL;
+ }
+ #else /* !CONFIG_SCHED_SMT*/
++extern int sched_avoid_cpu0;
++
++#if __AMP__
++static inline int
++sheng_rt_pick_p_cpu(cpumap_t map)
++{
++	if (map == 0) {
++		return -1;
++	}
++	if (bit_test(map, 7)) {
++		return 7;
++	}
++	if ((map & 0x18ULL) != 0) {
++		return lsb_first(map & 0x18ULL);
++	}
++	return lsb_first(map);
++}
++#endif /* __AMP__ */
++
+ /* pset is locked */
+ processor_t
+ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip_processor, bool skip_spills)
+@@ -1084,8 +1103,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 	if (skip_spills) {
+ 		cpu_map &= ~pset->rt_pending_spill_cpu_mask;
+ 	}
++	if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++		bit_clear(cpu_map, 0);
++	}
+ 
++#if __AMP__
++	int rotid = (pset->pset_type == PSET_AMP_P) ? sheng_rt_pick_p_cpu(cpu_map) : lsb_first(cpu_map);
++#else
+ 	int rotid = lsb_first(cpu_map);
++#endif
+ 	if (rotid >= 0) {
+ 		return processor_array[rotid];
+ 	}
+@@ -1099,8 +1125,15 @@ pset_choose_processor_for_realtime_thread(processor_set_t pset, processor_t skip
+ 	cpumap_t non_realtime_map = pset_available_cpumap(pset) & ~pset->realtime_map;
+ 	if (bit_count(non_realtime_map) > rt_runq_count(pset)) {
+ 		cpu_map = non_realtime_map;
++		if (sched_avoid_cpu0 && bit_test(cpu_map, 0) && (cpu_map & ~1ULL) != 0) {
++			bit_clear(cpu_map, 0);
++		}
+ 		assert(cpu_map != 0);
++#if __AMP__
++		int cpuid = (pset->pset_type == PSET_AMP_P) ? sheng_rt_pick_p_cpu(cpu_map) : bit_first(cpu_map);
++#else
+ 		int cpuid = bit_first(cpu_map);
++#endif
+ 		assert(cpuid >= 0);
+ 		return processor_array[cpuid];
+ 	}
