@@ -1,6 +1,6 @@
 # macOS keyboard cover and USB-C charge detection
 
-Xiaomi Pad 6S Pro 12.4 (sheng, SM8550), 8 GiB, macOS 27.3 build 26C5035r. Measurements were taken on 2026-12-17 CST.
+Xiaomi Pad 6S Pro 12.4 (sheng, SM8550), 16 GB, macOS 27.3 build 26C5035r. Measurements were taken on 2026-12-17 CST.
 
 ## Result
 
