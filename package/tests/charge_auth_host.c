@@ -35,24 +35,24 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     memset(reply,0,52); store(reply,32778); store(reply+4,1); store(reply+8,opcode); store(reply+12,property);
     if (opcode==0x51) {
         if (property==1) memcpy(f->gauge_challenge[request[48]],request+16,32);
-        else if (property==3 || property==0xa5) f->gauges|=property==3?1:2;
-        else if (property>=0x0d && property<=0x11) {
-            f->vdm=property-0x0c;
-            if (property==0x10) {
+        else if (property==3 || property==0x9d) f->gauges|=property==3?1:2;
+        else if (property>=0x09 && property<=0x0d) {
+            f->vdm=property-0x08;
+            if (property==0x0c) {
                 const uint8_t seed_wire[16]={0x05,0x77,0xe9,0xd6,0xf4,0xf5,0xc7,0x06,0x00,0x40,0x7a,0xdf,0xb8,0x67,0x74,0x8c};
                 require(!memcmp(request+16,seed_wire,16),"MiPPS session seed word order differs from Linux");
             }
-            if (property==0x11)
+            if (property==0x0d)
                 for (unsigned i=0;i<16;i++) f->adapter_challenge[i]=request[16+(i&~3u)+3-(i&3u)];
-        } else if (property==0x12) f->verified=word(request+20);
-        else if (property==0x14) f->vdm=8;
-        else if (property==0x18) f->pd_verified=word(request+20);
+        } else if (property==0x0e) f->verified=word(request+20);
+        else if (property==0x10) f->vdm=8;
+        else if (property==0x14) f->pd_verified=word(request+20);
         return 24;
     }
     if (property==1) {
         hmac(gauge_key,32,f->gauge_challenge[request[48]],32,reply+16); return 48;
     }
-    if (property==0x11) {
+    if (property==0x0d) {
         uint8_t message[20], digest[32];
         memcpy(message,f->adapter_challenge,16);
         memcpy(message+16,"\x12\x34\x56\x78",4);
@@ -63,11 +63,11 @@ static unsigned answer(struct firmware *f, const uint8_t *request, unsigned byte
     }
     uint32_t value=0;
     if (property==3) value=f->gauges&1;
-    else if (property==0xa5) value=(f->gauges>>1)&1;
-    else if (property==0x17) value=f->non_xiaomi?0x8086:0x2717;
-    else if (property==0x19) value=0xc0dc213c;
-    else if (property==0x1a) value=f->vdm;
-    else if (property==0x16) value=0x12345678;
+    else if (property==0x9d) value=(f->gauges>>1)&1;
+    else if (property==0x13) value=f->non_xiaomi?0x8086:0x2717;
+    else if (property==0x15) value=0xc0dc213c;
+    else if (property==0x16) value=f->vdm;
+    else if (property==0x12) value=0x12345678;
     store(reply+16,value); return 24;
 }
 static void complete(ShengChargeAuth *a, struct firmware *f, uint64_t *time) {

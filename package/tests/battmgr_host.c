@@ -148,22 +148,28 @@ int main(void)
     /* With the fuel gauges answering, the charge is their remaining over full: (1000 + 1000) / (5000 + 4800) = 20 %, whatever the
      * capacity property says; a gauge that stops answering falls back to the property. */
     board_answers = 1;
-    board[0x8a] = 1000; board[0x8b] = 5000; board[0xa6] = 1000; board[0xa7] = 4800;
+    board[0x86] = 1000; board[0x87] = 5000; board[0x9e] = 1000; board[0x9f] = 4800;
     battery[4] = 100;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 20 && s.charge_known && !s.critical);
-    board[0xa6] = 4800;  /* rounds: 5800 * 100 / 9800 = 59.18 */
+    board[0x9e] = 4800;  /* rounds: 5800 * 100 / 9800 = 59.18 */
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 59);
-    board[0x8a] = 5000; board[0xa6] = 4900;  /* more than full reads 100 */
+    board[0x86] = 5000; board[0x9e] = 4900;  /* more than full reads 100 */
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.percent == 100);
+    /* A gauge with zero full capacity is unusable: do not sum it. */
+    board[0x86] = 42; board[0x87] = 0; board[0x9e] = 23; board[0x9f] = 26;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    sheng_battmgr_snapshot(&b, &s);
+    CHECK(s.percent == 1 && s.charge_known && !s.fully_charged);
     board_answers = 0;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
@@ -338,8 +344,8 @@ int main(void)
 
     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
     board_answers = 1;
-    board[0x8a] = 3100000; board[0x8b] = 4600000; board[0xa6] = 3139000; board[0xa7] = 4487000;
-    board[0x33] = 33; board[0x18] = 0; board[0x07] = 0;
+    board[0x86] = 3100000; board[0x87] = 4600000; board[0x9e] = 3139000; board[0x9f] = 4487000;
+    board[0x2d] = 33; board[0x14] = 0; board[0x07] = 0;
     usb[0] = 1; usb[6] = 3; usb[7] = 3; usb[1] = 4572000; usb[4] = 900000; usb[3] = 900000;
     sheng_battmgr_init(&b);
     sheng_battmgr_refresh(&b, 1);
@@ -351,7 +357,7 @@ int main(void)
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.adapter_family == 0xe0004004u && s.adapter_watts == 26);
-    board[0x07] = 8; board[0x18] = 1; board[0x33] = 120;
+    board[0x07] = 8; board[0x14] = 1; board[0x2d] = 120;
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
