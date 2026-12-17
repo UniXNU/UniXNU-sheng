@@ -23,7 +23,7 @@ extern "C" {
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
-#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xdcu  /* XM_BATT_KEYBOARD_PLUGIN in the vendor module (qti_set_keyboard_plugin); not the old 0xe4 table entry */
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 
