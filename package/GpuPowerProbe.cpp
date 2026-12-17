@@ -563,6 +563,13 @@ __attribute__((noinline)) int ringMmioGuarded(bool isWrite, uint32_t reg, uint32
     }
     return 0;
 }
+extern "C" void boot_log_flush_now(void) __attribute__((weak));
+static volatile uint32_t gGpuIrqMasked;
+static volatile uint32_t gGpuUserPublished;
+static inline void flushBootLogNow() {
+    if (&boot_log_flush_now) boot_log_flush_now();
+}
+static inline void unmaskGpuIrqPaired();
 int ringWrite(void *, uint32_t reg, uint32_t value) {
     const int rc = (__atomic_load_n(&gIfpc.active, __ATOMIC_ACQUIRE) != 0u)
         ? ringMmioIfpc(true, reg, value, nullptr)
@@ -599,13 +606,6 @@ extern "C" {volatile uint32_t native_gpu_preempt[8];}
 // [5] GMU AHB_FENCE_STATUS, [6] Ring0 DRAM shadow rptr, [7] Ring0 DRAM completed fence.
 extern "C" {volatile uint32_t native_gpu_fault_irq[8];}
 extern "C" void native_gpu_trace_record(uint32_t event, uint32_t pid, const uint64_t *values, uint32_t count) __attribute__((weak));
-extern "C" void boot_log_flush_now(void) __attribute__((weak));
-static volatile uint32_t gGpuIrqMasked;
-static volatile uint32_t gGpuUserPublished;
-static inline void flushBootLogNow() {
-    if (&boot_log_flush_now) boot_log_flush_now();
-}
-static inline void unmaskGpuIrqPaired();
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_gpu_interrupt(uint32_t status) __attribute__((weak));   // NativeAdrenoPublish.cpp: asks for the completion pass
 // The ring, memptrs and lists are Normal non-cacheable on both sides (GPU PTE MAIR 0, CPU write-combine): no cache
