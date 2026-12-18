@@ -527,6 +527,10 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) {
   }
 }
 
+extern "C" void sheng_wifi_awdl_panel_power(int on) {
+  sheng_wifi_awdl_radio_power(on);
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 0;
   if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
@@ -590,5 +594,6 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
+extern "C" void sheng_wifi_awdl_panel_power(int) {}
 
 #endif

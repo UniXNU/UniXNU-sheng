@@ -569,7 +569,7 @@ board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
 dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
-                    *([('WifiAwdl', ('-I', str(WIFI / 'include')))] if MACOS else []),
+                    ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
@@ -1016,14 +1016,13 @@ sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', '
             'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']
+sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
 if MACOS:
     if not USE_UPSTREAM_QCOM_DEVAUTH:
         sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
-                KITS / 'WifiAwdl.cpp', KITS / 'WifiAwdl.h', KITS / 'WifiAwdlCore.h',
-                KITS / 'WifiAwdlIoucRing.h', KITS / 'WifiLogExport.h',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
