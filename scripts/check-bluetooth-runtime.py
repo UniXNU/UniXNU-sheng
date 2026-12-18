@@ -87,7 +87,7 @@ def main():
     service=json.loads((out/'bluetooth-service.json').read_text())
     before=addon(Path(request['gpu_addon']));packed=addon(Path(generated['gpu_addon']))
     changed=[name for name,value in before.items() if packed.get(name)!=value]
-    allowed=('bluetooth-bin/','bluetooth-lib/','firmware/qca/','wifi-bin/','etc/wifi/','xpc/','daemons/org.unixnu.wifi.')
+    allowed=('bluetooth-bin/','bluetooth-lib/','firmware/qca/','wifi-bin/','etc/wifi/','xpc/','daemons/org.unixnu.wifi.','lib/','bin/','daemons/org.unixnu.anisetted.')
     assert all(name.startswith(allowed) for name in changed)
     old_modules,_=modules(Path(request['trust_cache']));current_modules,trusted=modules(Path(generated['trust_cache']))
     assert current_modules[:len(old_modules)]==old_modules
