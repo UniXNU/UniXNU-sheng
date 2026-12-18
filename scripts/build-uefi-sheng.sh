@@ -47,8 +47,15 @@ for PATCH in "$UEFI_DIR/Resources/MuPatches/Gic-Spurious.patch"; do
     APPLIED_PATCHES+=("$PATCH")
   fi
 done
+SHENG_RAM_GB=${SHENG_RAM_GB:-8}
+case "$SHENG_RAM_GB" in
+  8|12|16) ;;
+  *) echo "error: SHENG_RAM_GB must be 8, 12, or 16 (got '$SHENG_RAM_GB')" >&2; exit 2 ;;
+esac
 cd "$WORKSPACE"
+rm -rf "Build/shengPkg/${TARGET:-DEBUG}_CLANGPDB/AARCH64/shengPkg/Library/MemoryMapLib"
 build -p Platforms/Xiaomi/shengPkg/sheng.dsc -a AARCH64 -b "${TARGET:-DEBUG}" \
   -t CLANGPDB -n "${JOBS:-4}" -D FD_BASE=0xA7100000 -D FD_SIZE=0x300000 \
   -D FD_BLOCKS=768 -D ENABLE_SECUREBOOT=1 -D DEVICE_MODEL=sheng \
-  -D MEMORY_PROTECTION=TRUE -D SHIP_MODE=FALSE -D BUILDID_STRING=sheng-research
+  -D MEMORY_PROTECTION=TRUE -D SHIP_MODE=FALSE -D BUILDID_STRING=sheng-research \
+  -D SHENG_RAM_GB="$SHENG_RAM_GB"

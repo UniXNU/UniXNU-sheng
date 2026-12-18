@@ -16,6 +16,9 @@ Options:
                           GPU SMMU always uses 4 KiB pages (16K/4K hybrid on 16k).
   --gpu-backend <native|m2v>
                           Metal GPU backend (default: native [NativeMetal]).
+  --ram <8gb|12gb|16gb|all>
+                          UEFI RAM memory-map target (default: 8gb; "all" builds
+                          boot-8gb.img, boot-12gb.img and boot-16gb.img).
   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
   --init-data             Create a new installation Data seed if none exists (forwarded).
   --vendor-source <path>  Optional vendor firmware dump directory/image for extract-files.py.
@@ -34,6 +37,7 @@ OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
 GPU_BACKEND="${UNIXNU_GPU_BACKEND:-native}"
+RAM_RAW="${SHENG_RAM_GB:-8gb}"
 UEFI_ARG="${UNIXNU_UEFI:-}"
 INIT_DATA=0
 SKIP_EXTRACT=0
@@ -75,6 +79,13 @@ while [ $# -gt 0 ]; do
       ;;
     --gpu-backend=*)
       GPU_BACKEND="${1#*=}"; shift
+      ;;
+    --ram)
+      [ $# -ge 2 ] || { echo "error: --ram requires 8gb, 12gb, 16gb, or all" >&2; exit 2; }
+      RAM_RAW="$2"; shift 2
+      ;;
+    --ram=*)
+      RAM_RAW="${1#*=}"; shift
       ;;
     --uefi)
       [ $# -ge 2 ] || { echo "error: --uefi requires a path" >&2; exit 2; }
@@ -165,6 +176,30 @@ case "$GPU_BACKEND" in
     ;;
 esac
 
+case "$RAM_RAW" in
+  8|8gb|8GB)
+    RAM_LABEL="8gb"
+    RAM_TARGETS=(8)
+    ;;
+  12|12gb|12GB)
+    RAM_LABEL="12gb"
+    RAM_TARGETS=(12)
+    ;;
+  16|16gb|16GB)
+    RAM_LABEL="16gb"
+    RAM_TARGETS=(16)
+    ;;
+  all|ALL)
+    RAM_LABEL="all"
+    RAM_TARGETS=(8 12 16)
+    ;;
+  *)
+    echo "error: unsupported --ram '${RAM_RAW}' (expected 8gb, 12gb, 16gb, or all)" >&2
+    exit 2
+    ;;
+esac
+PRIMARY_RAM_GB="${RAM_TARGETS[0]}"
+
 if [ "$OS_ARG" = "17" ] || [ "$OS_ARG" = "26" ]; then
   if [ "$PAGE_SIZE_LABEL" = "16k" ]; then
     echo "error: --page-size 16k is only supported for macOS 27 and iPadOS 27 (got --os ${OS_ARG})" >&2
@@ -201,6 +236,13 @@ esac
 
 export UNIXNU_PAGE_SIZE="$PAGE_SIZE_BYTES"
 export UNIXNU_GPU_BACKEND="$GPU_BACKEND"
+export SHENG_RAM_GB="$PRIMARY_RAM_GB"
+if [ -n "${UNIXNU_FIRMWARE_DEFINES:-}" ]; then
+  BASE_FW_DEFINES="${UNIXNU_FIRMWARE_DEFINES},"
+else
+  BASE_FW_DEFINES=""
+fi
+export UNIXNU_FIRMWARE_DEFINES="${BASE_FW_DEFINES}SHENG_RAM_GB=${PRIMARY_RAM_GB}"
 if [ "$SKIP_EXTRACT" = 1 ]; then
   export UNIXNU_ALLOW_MISSING_FIRMWARE=1
 fi
@@ -216,6 +258,7 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "os:            $OS_ARG ($OS_PROFILE)"
   echo "page_size:     $PAGE_SIZE_LABEL ($PAGE_SIZE_BYTES bytes)"
   echo "gpu_backend:   $GPU_BACKEND"
+  echo "ram_target:    $RAM_LABEL (SHENG_RAM_GB=${RAM_TARGETS[*]})"
   echo "defconfig:     ${DEFCONFIG_OVERRIDE:-<board.toml default>}"
   echo "skip_extract:  $SKIP_EXTRACT"
   echo "command:       python3 $ROOT/unixnu ${RELEASE_ARGS[*]}"
@@ -239,8 +282,9 @@ if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   fi
 fi
 
-if [ -n "$DEFCONFIG_OVERRIDE" ]; then
-  exec python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "${RELEASE_ARGS[@]}" <<'PY'
+run_unixnu() {
+  if [ -n "$DEFCONFIG_OVERRIDE" ]; then
+    python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
 import sys
 from pathlib import Path
 
@@ -267,6 +311,36 @@ def patched_load_toml(path):
 cfg.load_toml = patched_load_toml
 cli.main(argv)
 PY
-fi
+  else
+    python3 "$ROOT/unixnu" "$@"
+  fi
+}
 
-exec python3 "$ROOT/unixnu" "${RELEASE_ARGS[@]}"
+run_unixnu "${RELEASE_ARGS[@]}"
+
+# Resolve active work directory and emit explicit boot-<ram>gb.img target(s).
+CONFIG_DIR_NAME="${DEFCONFIG_OVERRIDE%_defconfig}"
+if [ -z "$CONFIG_DIR_NAME" ]; then
+  case "$OS_ARG" in
+    macos-27) CONFIG_DIR_NAME="sheng_macos" ;;
+    27) CONFIG_DIR_NAME="sheng_ipados27" ;;
+    26) CONFIG_DIR_NAME="sheng_ipados26" ;;
+    17) CONFIG_DIR_NAME="sheng" ;;
+  esac
+fi
+WORK_DIR="$ROOT/out/sheng/$OS_PROFILE/$CONFIG_DIR_NAME"
+if [ -f "$WORK_DIR/boot/boot.img" ]; then
+  cp -f "$WORK_DIR/boot/boot.img" "$WORK_DIR/boot/boot-${PRIMARY_RAM_GB}gb.img"
+  for RAM_GB in "${RAM_TARGETS[@]:1}"; do
+    export SHENG_RAM_GB="$RAM_GB"
+    export UNIXNU_FIRMWARE_DEFINES="${BASE_FW_DEFINES}SHENG_RAM_GB=${RAM_GB}"
+    FW_ARGS=(build firmware -D "$DEVICE" --os "$OS_ARG" --skip-preflight)
+    IMG_ARGS=(bootimg -D "$DEVICE" --os "$OS_ARG" -o "$WORK_DIR/boot/boot-${RAM_GB}gb.img")
+    if [ -n "$UEFI_ARG" ]; then
+      FW_ARGS+=(--uefi "$UEFI_ARG")
+      IMG_ARGS+=(--uefi "$UEFI_ARG")
+    fi
+    run_unixnu "${FW_ARGS[@]}"
+    run_unixnu "${IMG_ARGS[@]}"
+  done
+fi

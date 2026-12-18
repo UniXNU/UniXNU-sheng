@@ -18,6 +18,11 @@ on:
         type: choice
         options: ["16k", "4k"]
         default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "all"
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
@@ -125,7 +130,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: e0dcc1144a02979a356271fa620bddb945475460
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
           path: uefi-sheng
           submodules: false
 
@@ -264,11 +269,13 @@ jobs:
           INIT_DATA: ${{ inputs.init_data }}
           OS_PROFILE: ${{ inputs.os }}
           PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
         run: |
           args=(
             --os "$OS_PROFILE"
             --page-size "$PAGE_SIZE"
+            --ram "$RAM_TARGET"
             --gpu-backend native
             --unixnu ../UniXNU
             --uefi ../uefi-sheng
@@ -300,11 +307,11 @@ jobs:
       - name: images
         uses: actions/upload-artifact@v4
         with:
-          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
           retention-days: 1
           if-no-files-found: error
           path: |
-            ${{ steps.refs.outputs.work_dir }}/boot/boot.img
+            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
             ${{ steps.refs.outputs.work_dir }}/payload/payload.img
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
