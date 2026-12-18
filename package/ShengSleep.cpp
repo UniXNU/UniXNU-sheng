@@ -66,7 +66,9 @@ volatile uint32_t sheng_system_sleeping;
 
 namespace {
 constexpr uint32_t kIo = 0x4, kIntrCfg = 0x8, kIntrStatus = 0xc;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr IOOptionBits kWakeEventSource = 0x1;   // kIOPMWakeEventSource (IOPMPrivate.h)
+#endif
 
 IOMemoryMap *gTlmmMap;
 uintptr_t gTlmm;
@@ -133,6 +135,7 @@ const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, size
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
 void tickResume() {if (boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();}
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // The wake sources a sleep can count on: the keyboard probe past its interrupt step (stage 5 and on) holds the TLMM summary, the
 // buttons armed (stage 3) hold the SPMI line.
 bool lidArmed() {return &native_keyboard_stats && native_keyboard_stats[0] >= 5;}
@@ -143,7 +146,6 @@ uint64_t counterMs(uint64_t ticks) {
     return hz ? ticks / (hz / 1000) : 0;
 }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
