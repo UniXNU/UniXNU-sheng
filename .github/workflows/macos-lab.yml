@@ -12,6 +12,11 @@ on:
         type: choice
         options: ["16k", "4k"]
         default: "16k"
+      ram:
+        description: UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)
+        type: choice
+        options: ["all", "8gb", "12gb", "16gb"]
+        default: "all"
       root_storage:
         description: Build the userdata root image
         type: boolean
@@ -105,7 +110,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: e0dcc1144a02979a356271fa620bddb945475460
+          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
@@ -230,6 +235,7 @@ jobs:
           scripts/package.sh \
             --os macos-27 \
             --page-size "${{ inputs.page_size }}" \
+            --ram "${{ inputs.ram }}" \
             --gpu-backend native \
             --unixnu ../UniXNU \
             --uefi ../uefi-sheng
@@ -257,7 +263,7 @@ jobs:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           mkdir -p artifacts
-          cp "$WORK_DIR/boot/boot.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
