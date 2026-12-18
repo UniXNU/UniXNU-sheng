@@ -189,6 +189,9 @@ static const char d_touch_diag[] BDE_DC = "One frame of the touch thread: counte
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_touch_diag, "A",
             d_touch_diag);
 
+#define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
 #include "FairPlayDiagExport.h"
@@ -204,7 +207,6 @@ extern volatile uint32_t native_aes_refused_queries __attribute__((weak_import))
 extern volatile uint32_t native_aes_last_refused_query __attribute__((weak_import));
 extern volatile uint32_t native_aes_bad_requests __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
-#define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
 static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char hide[256];
@@ -231,6 +233,7 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 static const char d_fp_diag[] BDE_DC = "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             d_fp_diag);
+#endif
 
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
@@ -303,6 +306,7 @@ static const char d_aks_diag[] BDE_DC = "AppleKeyStoreState selector, per-user h
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_diag, "A",
             d_aks_diag);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Device-tree properties asked for by name and not found (the XNU patch iokit-dt-property-miss-report.patch records the
 // last 64). Read with `sysctl -n kern.unixnu_dt_miss`; empty when the kernel lacks the patch.
 #include "DtMissExport.h"
@@ -390,6 +394,7 @@ static int unixnu_fp_calls SYSCTL_HANDLER_ARGS {
 static const char d_fp_calls[] BDE_DC = "External-method calls to FairPlayIOKit user clients";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fp_calls, "A",
             d_fp_calls);
+#endif
 
 // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_charger_diag`.
