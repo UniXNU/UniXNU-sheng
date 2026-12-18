@@ -279,9 +279,9 @@ index a4f494d..52c1448 100644
 +	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/assets/Red Light.HEIC",
 +	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17-1032w-1376h@2x~ipad.wallpaper/"
 +	    "7570.iPadOS_17_Floating-1032w-1376h@2x~ipad.ca/Red-Light.png", &native_gpu_addon5_stage, &native_gpu_addon5_status);
- 	/* The board's audio server plug-in next to the system's (the audio server loads every driver bundle in this directory). */
- 	static const char audio_source[] = "/private/var/ngpu/audio", audio_point[] = "/System/Library/Audio/Plug-Ins/HAL";
- 	native_gpu_addon_mount(p, scratch, 0xa00, audio_source, sizeof(audio_source), audio_point, sizeof(audio_point),
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);
 @@ -8913,6 +9007,26 @@ native_staged_apps_prepare(proc_t p, user_addr_t scratch, mount_t data_mount)
  	vnode_put(vp);
  }
