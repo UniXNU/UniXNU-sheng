@@ -2,4 +2,4 @@
 kind = "soc"
 name = "sm8550"
 git = "https://github.com/UniXNU/UniXNU-sm8550-common.git"
-commit = "2dc650ca76ae38715cd0712e60a44b14fe251745"
+commit = "507be685956d29a7e0f256f44547b732618c5375"
