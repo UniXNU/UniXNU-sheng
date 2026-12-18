@@ -857,7 +857,7 @@ bool dspReady() {
 bool setupShared() {
     const IOOptionBits shared = static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
     const size_t page = PAGE_SIZE;
-    auto roundPage = [page](size_t bytes) { return (bytes + page - 1u) & ~(page - 1u); };
+    auto roundPage = [=](size_t bytes) { return (bytes + page - 1u) & ~(page - 1u); };
     const size_t ctlBytes = roundPage(4096u);
     const size_t outBytes = roundPage(kRingFrames * SHENG_AUDIO_OUT_CHANNELS * 2u);
     const size_t inBytes = roundPage(kRingFrames * SHENG_AUDIO_IN_CHANNELS * 2u);
