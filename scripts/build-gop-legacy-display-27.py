@@ -623,17 +623,24 @@ board_objects.append(board_dir / 'stock-audio/ShengStockAudioData.o')
 # The keyboard controller's RAM image, the pinned file of proprietary-files.txt (scripts/extract-files.py --section Keyboard), as data.
 keyboard_firmware = next((path for path in (DEVICE / '.cache/firmware/nanosic/MCU_Upgrade.bin', ROOT / '.cache/firmware/nanosic/MCU_Upgrade.bin')
                           if path.is_file()), None)
-require(keyboard_firmware, 'nanosic/MCU_Upgrade.bin: run scripts/extract-files.py --section Keyboard in the device repository')
-keyboard_pin = next(line.split('|', 1)[1].strip() for line in (DEVICE / 'proprietary-files.txt').read_text().splitlines()
-                    if line.lstrip('-').startswith('nanosic/MCU_Upgrade.bin|'))
-keyboard_bytes = keyboard_firmware.read_bytes()
-require(hashlib.sha256(keyboard_bytes).hexdigest() == keyboard_pin, f'{keyboard_firmware}: not the pinned image')
-# macOS: in __DATA, as the touch image (build-sheng-source-drivers.py).
 keyboard_placement = '__attribute__((section("__DATA,__firmware"))) ' if MACOS else ''
-(board_dir / 'Wn8030Firmware.c').write_text('/* Generated vendor firmware; build output only. */\n#include <stdint.h>\n'
-                                            f'const uint32_t native_keyboard_firmware_size = {len(keyboard_bytes)};\n'
-                                            f'{keyboard_placement}const uint8_t native_keyboard_firmware[{len(keyboard_bytes)}] = {{' +
-                                            ','.join(str(b) for b in keyboard_bytes) + '};\n')
+if keyboard_firmware is not None:
+    keyboard_pin = next(line.split('|', 1)[1].strip() for line in (DEVICE / 'proprietary-files.txt').read_text().splitlines()
+                        if line.lstrip('-').startswith('nanosic/MCU_Upgrade.bin|'))
+    keyboard_bytes = keyboard_firmware.read_bytes()
+    require(hashlib.sha256(keyboard_bytes).hexdigest() == keyboard_pin, f'{keyboard_firmware}: not the pinned image')
+    # macOS: in __DATA, as the touch image (build-sheng-source-drivers.py).
+    (board_dir / 'Wn8030Firmware.c').write_text('/* Generated vendor firmware; build output only. */\n#include <stdint.h>\n'
+                                                f'const uint32_t native_keyboard_firmware_size = {len(keyboard_bytes)};\n'
+                                                f'{keyboard_placement}const uint8_t native_keyboard_firmware[{len(keyboard_bytes)}] = {{' +
+                                                ','.join(str(b) for b in keyboard_bytes) + '};\n')
+elif os.environ.get('UNIXNU_ALLOW_MISSING_FIRMWARE') == '1':
+    print('Skipped optional keyboard MCU firmware (missing nanosic/MCU_Upgrade.bin; UNIXNU_ALLOW_MISSING_FIRMWARE=1)')
+    (board_dir / 'Wn8030Firmware.c').write_text('/* Empty stub when UNIXNU_ALLOW_MISSING_FIRMWARE=1. */\n#include <stdint.h>\n'
+                                                'const uint32_t native_keyboard_firmware_size = 0;\n'
+                                                f'{keyboard_placement}const uint8_t native_keyboard_firmware[1] = {{0}};\n')
+else:
+    require(keyboard_firmware, 'nanosic/MCU_Upgrade.bin: run scripts/extract-files.py --section Keyboard in the device repository')
 compile_c(board_dir / 'Wn8030Firmware.c', board_dir / 'Wn8030Firmware.o')
 board_objects.append(board_dir / 'Wn8030Firmware.o')
 # The audio DSP's firmware file reader goes through the VFS: BSD flags.
@@ -1018,7 +1025,8 @@ if MACOS:
                 KITS / 'WifiAwdl.cpp', KITS / 'WifiAwdl.h', KITS / 'WifiAwdlCore.h',
                 KITS / 'WifiAwdlIoucRing.h', KITS / 'WifiLogExport.h',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
-sources += [keyboard_firmware]
+if keyboard_firmware is not None:
+    sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
