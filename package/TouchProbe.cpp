@@ -1148,8 +1148,7 @@ static void touchThread(void *, wait_result_t) {
                     staleRedozed = false;
                     if (irqArmed) setTouchIrqEnabled(true);
                     nvt_touch_reset(s->core);
-                    dozeAsked = false;
-                    lastContact = mach_absolute_time();
+                    touch_doze_contact(&doze, mach_absolute_time());
                     IOLog("sheng touch: TDDI wake recovery rc=%d fw_ver=0x%x\n", wr, winfo.fw_ver);
                 }
                 skipWait = true;
