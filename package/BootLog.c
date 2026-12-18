@@ -84,7 +84,9 @@ static const char boot_log_dc_fmt_34[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_35[] __attribute__((section("__DATA_CONST,__const"))) = "KP reports=%u idle=%u fingers=%u mixed=%u palms=%u/%u/%u beyond=%u more=%u pairs=%u travel=%u x%d-%d y%d-%d kept=%u";
 static const char boot_log_dc_fmt_36[] __attribute__((section("__DATA_CONST,__const"))) = "L st=%d req=%d lvl=%d a=%d b=%d xerr=%d irq=%x ea=%x eb=%x err=%d goal=%d fade=%d";
 static const char boot_log_dc_fmt_37[] __attribute__((section("__DATA_CONST,__const"))) = "[idle] cleared=%u refused=%u enter=%u/%u/%u/%u/%u/%u/%u/%u disallowed=%u/%u/%u/%u/%u/%u/%u/%u";
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
 static const char boot_log_dc_fmt_38[] __attribute__((section("__DATA_CONST,__const"))) = "[cs sha] E %lluM/%llums/%llucpu P %lluM/%llums/%llucpu chunks %lu %llums record %llums";
+#endif
 static const char boot_log_dc_fmt_39[] __attribute__((section("__DATA_CONST,__const"))) = "REJ acc=%u rej=%u r=%u st=%x/%x/%x op=%x/%x/%x wh=%ux%u s=%llx/%llx/%llx/%llx cls=%.24s";
 static const char boot_log_dc_fmt_40[] __attribute__((section("__DATA_CONST,__const"))) = "REJ2 rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u surf %llux%llu fmt=%08llx planes=%llu stride=%llu alloc=%llu len=%llu";
 static const char boot_log_dc_fmt_41[] __attribute__((section("__DATA_CONST,__const"))) = "[vm %s] n=%llu us: observe=%llu %s=%llu batch=%llu %s=%llu %s=%llu max=%llu MiB=%llu";
@@ -458,6 +460,7 @@ extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import)), sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
 extern uint64_t cs_native4k_read_ticks __attribute__((weak_import)), cs_native4k_hash_ticks __attribute__((weak_import)),
   cs_native4k_bytes __attribute__((weak_import));
 extern unsigned long cs_native4k_ready_blobs __attribute__((weak_import));
@@ -465,6 +468,7 @@ extern uint64_t cs_native4k_digest_wall[2] __attribute__((weak_import)), cs_nati
   cs_native4k_digest_bytes[2] __attribute__((weak_import)), cs_native4k_chunk_ticks __attribute__((weak_import)),
   cs_native4k_record_ticks __attribute__((weak_import));
 extern unsigned long cs_native4k_chunks_made __attribute__((weak_import));
+#endif
 extern volatile uint32_t sheng_edge_idle_beside_queued[2][8] __attribute__((weak_import));
 extern volatile uint32_t native_touch_cost[9] __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
@@ -1106,6 +1110,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
     at = put(out, at, cap, row, sizeof row);
   }
+#if (!defined(XNU_ARM64_16K_PAGES) || !XNU_ARM64_16K_PAGES) && (!defined(__ARM_16K_PG__) || !__ARM_16K_PG__)
   // Code signatures with 16 KiB hash pages prepared for the 4 KiB kernel: files, bytes read, time reading and hashing. Printed in
   // every slot, so a phase (launchd's shared cache, an app launch) reads as a difference.
   if (&cs_native4k_bytes && &cs_native4k_read_ticks && &cs_native4k_hash_ticks && &cs_native4k_ready_blobs) {
@@ -1137,6 +1142,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (unsigned long long)(chunk_ns / 1000000), (unsigned long long)(record_ns / 1000000));
     at = put(out, at, cap, row, sizeof row);
   }
+#endif
   if (log_display_on && &native_legacy_swap_rejected_count && native_legacy_swap_rejected_count) {
     char row[220];
     snprintf(row, sizeof row, boot_log_dc_fmt_39,
