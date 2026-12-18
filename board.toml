@@ -107,6 +107,7 @@ wifi_bin_prefix = "wifi-bin"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
 appsync = true
+apple_auth_compat = true
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
 FORCE_SOFTWARE_RENDERER = "0"
@@ -376,6 +377,7 @@ ramdisk_max_bytes = 199229440
   "payload.runtime.wallpapers",
   "payload.runtime.wifi_launchd_cache",
   "payload.runtime.appsync",
+  "payload.runtime.apple_auth_compat",
   "payload.runtime.launchd_job_environment",
   "kernel.embedded_components.NativeIOA2Audio",
 ]
