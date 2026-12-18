@@ -230,15 +230,12 @@ if [ "$NO_DEPS" = 0 ] && [ -f "$WIFI_FETCH" ]; then
   fi
 fi
 
-# Handle proprietary vendor firmware extraction cleanly.
+# Handle proprietary vendor firmware extraction cleanly (uses @fetch mirror when VENDOR_SOURCE is unset).
 if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   if [ -n "$VENDOR_SOURCE" ]; then
     python3 "$DEVICE/scripts/extract-files.py" "$VENDOR_SOURCE" --device "$DEVICE"
-  elif [ ! -f "$DEVICE/.cache/firmware/qcom/sm8550/sheng/vpu30_4v.mbn" ] && \
-       [ ! -f "$DEVICE/.cache/firmware/qcom/sm8550/sheng/devauth.mbn" ]; then
-    # Clean OSS / CI checkout without local proprietary vendor dump: allow optional
-    # video/devauth/fingerprint firmware staging to skip cleanly.
-    export UNIXNU_ALLOW_MISSING_FIRMWARE="${UNIXNU_ALLOW_MISSING_FIRMWARE:-1}"
+  else
+    python3 "$DEVICE/scripts/extract-files.py" --device "$DEVICE"
   fi
 fi
 
