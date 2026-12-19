@@ -172,6 +172,13 @@ void testThermalHeadroomAndCoolingHysteresis() {
         d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
         CHECK(d.want == pt.expect && d.warm_capped && !d.cooling_sample && !st.cooling);
     }
+    // 1 C hysteresis holds L4 at 94.0 C (no jitter at boundary), then relaxes cleanly once >= 1 C below
+    in.gpu_mc = 94000;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 4 && d.warm_capped && !d.cooling_sample && !st.cooling);
+    in.gpu_mc = 92800;
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 6 && d.warm_capped && !d.cooling_sample && !st.cooling);
     // 95.0 C enters cooling latch -> floor L3
     in.gpu_mc = 95000;
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);

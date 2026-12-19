@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
 #include "GpuDcvsPolicy.h"
+#include "ThermalProbe.h"
+#include "ThermalPolicy.h"
 #include "GpuIfpc.h"
 #include "GpuLlcc.h"
 #include "ShengPowerPolicy.h"
@@ -2551,6 +2553,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
 uint64_t gDcvsLastDisplayWait = 0, gDcvsPendingDisplayWait = 0;
@@ -2842,8 +2845,20 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         int32_t gpuMc = SHENG_GPU_THERMAL_NONE;
-        if (&native_thermal_info && native_thermal_info[0] == 2 && &native_thermal_now)
+        if (&sheng_thermal_boost_snapshot) {
+            ShengThermalBoostSnapshot tsnap = {};
+            if (sheng_thermal_boost_snapshot(&tsnap)) {
+                uint64_t nowNs = 0;
+                absolutetime_to_nanoseconds(t, &nowNs);
+                if (nowNs < tsnap.sample_ns) nowNs = tsnap.sample_ns;
+                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, nowNs, 2000000000ull))
+                    gpuMc = tsnap.gpu_mc;
+                else if (dcvsState.cooling)
+                    gpuMc = cfg.max_mc; /* hold active cooldown on stale sampler snapshot */
+            }
+        } else if (&native_thermal_info && native_thermal_info[0] == 2 && &native_thermal_now) {
             gpuMc = native_thermal_now[SHENG_GPU_THERMAL_GROUP_GPU];
+        }
         const ShengGpuDcvsInput dcvsIn = {
             cur, hold, spanActive, active, busyActive,
             sumBusy, sumNs, need, peak, runNs, quietNs, dispAgeNs,
