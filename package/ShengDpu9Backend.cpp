@@ -88,10 +88,11 @@ constexpr uint32_t encodeMainlineMdssUbwcStatic(uint32_t swizzle, uint32_t hbb,
 }
 
 // Mainline qcom_ubwc_version_tag() encoding for MDSS_UBWC_CTRL_2 (0x150).
+// SM8550 uses UBWC 4.0 encoding (ubwc_config.c: ubwc_4_0_hbb16 -> tag 2),
+// even though MDSS_UBWC_DEC_HW_VERSION reports a 4.3-capable decoder (0x40030001).
 constexpr uint32_t mainlineUbwcCtrl2Tag(uint32_t decHwVer) {
-    const uint32_t majorMinor = decHwVer & 0xffff0000u;
-    if (majorMinor >= 0x40030000u) return 3u; // UBWC 4.3
-    return 2u;                                // UBWC 4.0
+    (void)decHwVer;
+    return 2u; // UBWC 4.0
 }
 
 // Mainline dpu_hw_sspp.c SSPP_FETCH_CONFIG (0x48) encoding for UBWC fetch.
@@ -368,7 +369,7 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
 
     if (a.rect == 0u) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize,    (srcH << 16) | srcW);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (srcH << 16) | srcW);
+        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcImgSize, (L.geom.sh << 16) | L.geom.sw);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy,      (srcY << 16) | srcX);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize,    (outH << 16) | outW);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutXy,      (lmY << 16) | lmX);
@@ -716,32 +717,6 @@ static bool dpu9PollLatched(void *ctx, uint64_t *outConfirmAbs) {
     return true;
 }
 
-static bool dpu9QuerySurfaceFences(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count,
-                                   uint32_t *issued, uint32_t *retired, uint32_t *status) {
-    auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st || !st->started || !keys || !count) {
-        if (status) *status = native_dpu::kFenceUnavailable;
-        return false;
-    }
-    const uint32_t curIssued = issued ? *issued : 0u;
-    const uint32_t curRetired = retired ? *retired : 0u;
-    if (!st->recoveryDrain.ready(0u, curIssued, curRetired)) {
-        if (status) *status = native_dpu::kFenceRecoveryDrain;
-        return false;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!keys[i].pages || keys[i].pages > native_dpu::kMaxSlotPages || !keys[i].first) {
-            if (status) *status = native_dpu::kFenceInvalidKey;
-            return false;
-        }
-        if (keys[i].mappingSerial && !st->proofCache.contains(keys[i].mappingSerial)) {
-            st->proofCache.remember(keys[i].mappingSerial);
-        }
-    }
-    if (status) *status = native_dpu::kFenceReadySurface;
-    return true;
-}
-
 static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {
     auto *st = static_cast<const Dpu9State *>(ctx);
     return st ? st->waitCoord.scanoutBusy(surfaceKey) : false;
@@ -811,7 +786,9 @@ const NativeDpuBackendOps gShengDpu9Ops = {
     dpu9Present,
     dpu9Blank,
     dpu9PollLatched,
-    dpu9QuerySurfaceFences,
+    // Delegate per-surface producer fence waiting to NativeLegacyDisplay's OPT-E1
+    // native_adreno_surface_fence() path (with lock-free ring-done fallback and IRQ wakes).
+    nullptr,
     dpu9ScanoutBusy,
     dpu9ScanoutReleased,
     dpu9ActiveScanoutKeys,

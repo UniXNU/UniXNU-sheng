@@ -50,7 +50,7 @@ int main() {
     assert(native_dpu_ubwc_ready() && native_adreno_dpu_ubwc_ready());
     // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
     assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
-    assert(mock.mdss[kMdssUbwcCtrl2Reg] == 3u);
+    assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);
 
     // 1. Fullscreen BGRA layer + overlay SmartDMA-eligible layer.
@@ -105,10 +105,9 @@ int main() {
     assert(mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppCsc10Offset] == 3u);
     assert((mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppQseed4OpMode] & 1u) == 1u);
 
-    // 4. Fence query, refresh rate, VFP-scheduled DCS, and blank/stop.
-    uint32_t issued = 5u, retired = 5u, fstatus = 0u;
-    assert(ops->querySurfaceFences(ops->context, &vid.surface, 1u, &issued, &retired, &fstatus));
-    assert(fstatus == native_dpu::kFenceReadySurface);
+    // 4. Fence query delegates to GopFramebuffer OPT-E1 (native_adreno_surface_fence),
+    //    refresh rate, VFP-scheduled DCS, and blank/stop.
+    assert(ops->querySurfaceFences == nullptr);
     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
     assert(!ops->setRefreshRate(ops->context, 75u));
 
@@ -141,6 +140,8 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == (1u << 30));
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] == (0x87u | (2u << 18)));
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & (kMdpOpBwcEn | kMdpOpPeOverride)) == (kMdpOpBwcEn | kMdpOpPeOverride));
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcSize] == ((2032u << 16) | 1524u));
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcImgSize] == ((2032u << 16) | 3048u));
     assert(mock.mdp[v0 + kSsppSwPixExtC0Req] == ((2032u << 16) | 1524u));
     assert(native_dpu9_ubwc_diag[5] == 1u);
 
