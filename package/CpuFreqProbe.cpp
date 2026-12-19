@@ -83,6 +83,7 @@ extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_lmh[3][8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 extern volatile uint32_t sheng_sched_low_power __attribute__((weak_import));
 extern volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
@@ -238,7 +239,11 @@ uint32_t readPowerMode() {
     return sheng_power_read_mode();
 }
 uint32_t readPanelOff() {
-    return (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t internalOff =
+        (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t extActive =
+        (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    return (internalOff && !extActive) ? 1u : 0u;
 }
 uint32_t readThermalLevel() {
     return &sheng_thermal_pressure_level ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;

@@ -2549,6 +2549,7 @@ extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 void sheng_gpu_note_display_wait(void);
 }
@@ -2804,8 +2805,10 @@ void gpuDcvsThread(void *, wait_result_t) {
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
         const uint32_t powerMode = sheng_power_read_mode();
-        const bool panelOff = &native_legacy_panel_off &&
-            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0;
+        const bool extActive = &native_external_display_active &&
+            __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0;
+        const bool panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
         const uint32_t thermLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
         const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&

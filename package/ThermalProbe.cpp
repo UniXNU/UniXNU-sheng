@@ -55,6 +55,7 @@ volatile int32_t native_thermal_limit[3][8];
 uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
 void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
@@ -185,7 +186,11 @@ IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initi
 ShengThermalBoostSnapshot gBoostSnap = {};
 
 uint32_t readPanelOff() {
-    return (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t internalOff =
+        (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    const uint32_t extActive =
+        (&native_external_display_active && __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
+    return (internalOff && !extActive) ? 1u : 0u;
 }
 
 uint32_t readSleeping() {
