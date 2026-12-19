@@ -67,8 +67,8 @@ CoreAudio HAL), `AppleKeyStoreState`, `SoftwareAES`, `VerifiedRoot`, and `Sm8550
 
 Forking and running `.github/workflows/package.yml` works **with zero required secrets**:
 
-- `unique_chip_id` (optional input / `UNIXNU_UNIQUE_CHIP_ID` secret): defaults to public `00000001`. On macOS 27.3, `aks-data-identity=2` generates and persists a unique per-device AKS identity in `/private/var/.unixnu-aks-identity-v1` on first boot. Set the input or secret to give a device its own Wi-Fi/Bluetooth MAC and platform seed.
-- `data_size_gib` (optional input): overrides `[payload.runtime] data_gib` (default `215` GiB) for the initial Data volume.
+- `unique_chip_id` (optional input / `UNIXNU_UNIQUE_CHIP_ID` secret): defaults to public `00000001` in both CI and `scripts/package.sh`. On macOS 27.3, `aks-data-identity=2` generates and persists a unique per-device AKS identity in `/private/var/.unixnu-aks-identity-v1` on first boot. Set the input or secret to give a device its own Wi-Fi/Bluetooth MAC and platform seed.
+- `data_size_gib` (optional input): overrides `[payload.runtime] data_gib` (default `210` GiB on macOS 27.3, `215` GiB on iPadOS 27) when creating a new installation Data seed. If a cached seed already exists for the same seed/OS/page-size key, CI preserves it instead of overwriting existing data.
 - `init_data` (default `true`): creates a new installation Data seed automatically when no cached seed exists, and preserves the cached seed on subsequent runs.
 - `header_version = 4` with `embed_ramdisk_in_kernel = true`: produces HyperOS 3 ABL-compatible Android boot header v4 images (`boot-8gb.img`, `boot-12gb.img`, `boot-16gb.img`).
 
@@ -104,7 +104,27 @@ Key options:
 - `--skip-extract`: skips `extract-files.py` (do not use for full hardware packages; Touch/Keyboard/Video/Auth firmware are fetched automatically via `proprietary-files.txt`).
 
 Outputs are written under `<UniXNU>/out/sheng/<os_profile>/<config>/`:
-`boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho`, and `package.manifest.json`.
+`boot/boot.img`, `boot/boot-<ram>gb.img`, `payload/payload.img`, `kernel/kernel.macho`, and `package.manifest.json`.
+
+## Flashing
+
+1. Prepare the tablet partitions following the [dual-system partition guide](https://unixnu.com/porting/dual-system-partition).
+2. From the completed GitHub Actions run, download the `images-<os>-<page_size>` artifact (or use the local outputs above) and choose the image matching your RAM SKU:
+   - `boot-8gb.img` (8 GiB RAM)
+   - `boot-12gb.img` (12 GiB RAM)
+   - `boot-16gb.img` (16 GiB RAM)
+   All three use Android boot header v4 with the `UNXNFAT1` payload embedded directly inside the kernel image.
+3. Reboot the tablet into fastboot mode and boot or flash the matching image:
+
+```sh
+# Temporary test boot without modifying the boot partition
+fastboot boot boot-8gb.img
+
+# Or flash to your active boot slot (replace boot_a with boot_b if needed)
+fastboot flash boot_a boot-8gb.img
+```
+
+4. On first boot, macOS skips Setup Assistant (OOBE), logs in automatically as `unixnu` (default password `password`), and persists a unique AKS identity in `/private/var/.unixnu-aks-identity-v1`. Change the account password right after login.
 
 ## Development Record
 
