@@ -913,6 +913,13 @@ revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "python3 tomllib check on board.toml"
 result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args; USB boot arguments and wiring remain unchanged (875 bytes total)."
 
+[[area.evidence]]
+kind = "host"
+reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
+revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
+command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
+result = "Added temporary workaround scoped strictly to dyld offset 0x120000 in parse_machfile(); USB paths unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1404,6 +1411,13 @@ revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "python3 tomllib check on board.toml"
 result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args (875 bytes, <1000 B)."
 
+[[area.evidence]]
+kind = "host"
+reference = "patches/xnu-12377/series"
+revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
+command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
+result = "Appended sheng-tmp-dyld-initial-page-workaround.patch (temporary, scoped to dyld offset 0x120000) to patches/xnu-12377/series."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1694,6 +1708,13 @@ reference = "patches/xnu-12377/sheng-psci-idle.patch"
 command = "python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-thermal-policy-host.py"
 revision = "28894cc75e8a8ea815b7ece6683a3bc674e0b14e"
 result = "Added XNU PSCI CPU_SUSPEND idle enter/resume hooks with timer migration and PoC cache cleaning of BootCpuData, CpuDataEntries, cpu_ttep, and wake_abstime before arm64_platform_sleep_hook(TRUE), plus refined edge-ep-bg-keep in sheng-edge-prime-cpu.patch; all host checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
+revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
+command = "git apply --check (base and +9 shifted) against xnu-12377.121.6 bsd/kern/mach_loader.c"
+result = "Temporary workaround for deterministic dyld arm64e slice offset 0x120000 initial-page CS mismatch on macOS 27.3 (26C5035r) so fsck/launchd can spawn while root cause is investigated. Logs once; all other binaries and pages keep full enforcement. Host patch check PASS; pending CI and device verification."
 
 [[area]]
 id = "video"
