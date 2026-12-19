@@ -2023,6 +2023,13 @@ revision = "da8e0a0622ea40bb23a1025b550e8cdf23471a97"
 command = "python3 scripts/check-sheng-dp-host.py"
 result = "Updated ShengExternalDisplay marker assertion in check-sheng-dp-host.py to extBackgroundOnlyState; all checks PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/BootLog.c"
+revision = "2b312fb569841bb39500164381d7a53bafe2bb83"
+command = "python3 scripts/check-boot-log-host.py && python3 scripts/check-boot-log-prev-host.py && python3 scripts/check-log-formats.py"
+result = "Moved 25 BootLog.c snprintf format strings (boot_log_dc_fmt_62..86, 2668 B) to __DATA_CONST,__const to clear the 1048 B __PRELINK_TEXT shortfall (0x1db418 vs 0x1db000 in CI run 50546752955); boot-log, prev-log, and 154 IOLog checks PASS."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
