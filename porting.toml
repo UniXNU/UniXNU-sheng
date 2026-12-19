@@ -135,6 +135,13 @@ revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "python3 tomllib check on board.toml"
 result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args (now 875 bytes, <1000 B) after decoupling the PR #75 WindowServer finishExternalUpdate: hook in NativeMetal#79. Host-verified only; awaiting on-device verification."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+result = "Added AppPredictionClient signed-text fixup (dyld_shared_cache_arm64e.11 +0x7389ac4) in macOS 27.3 board.toml so firmlinked user apps and Safari appear in Apps.app; TOML syntax validated."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -222,6 +229,13 @@ reference = "package/CpuFreqProbe.cpp"
 command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-thermal-policy-host.py"
 revision = "c3a70473c8895809b54ede6125962e810e260b7e"
 result = "Added panel-off P-core/SPI parking, Wave B1 bright-screen CPU/DDR idle saver (cpufreq-bright-save=1), bright-screen quiet L3 307 MHz scaling with SPI-burst debounce, desktop HID boost, and thermal/anti-LMh controls; 24/24 cpufreq snapshot host suites and thermal policy host suite PASS; CpuFreqProbe.cpp compiles cleanly with XNU flags and -Werror."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/CpuFreqProbe.cpp"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-cpufreq-snapshot-host.py"
+result = "Reported requested, capped, and failed mem_bcm tier votes in CpuFreqProbe.cpp; all 24/24 cpufreq snapshot host scenarios PASS."
 
 [[area]]
 id = "memory"
@@ -401,6 +415,13 @@ revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "GENI I2C host tests"
 result = "Added GENI_STATUS/GENI_M_CMD_ACTIVE/GENI_OP_STOP_ON_BUS, M_IRQ_CLEAR on start, 2-word RFR clock-stretch headroom, and geni_i2c_recover(); 3185 GENI I2C host checks PASS. Host-verified only."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDisplayStandby.cpp"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py"
+result = "Armed standby wait guard during debounce so active flips cancel wantOff, captured system-sleep state under lock for panel bias cut, and hardened NT36532E cold-init wake recovery; display_standby_host (210x2) and panel_power_host (221x2) PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -501,6 +522,13 @@ reference = "package/TouchProbe.cpp"
 command = "python3 scripts/check-display-standby-host.py"
 revision = "18528b19301b88071755c40ad6858134e26632ca"
 result = "Wired sheng_touch_post_display_wake() TDDI recovery verifying fw_info and advancing THP frames after display wake, reloading touch firmware with SPI waits disarmed and resetting touch core via nvt_touch_reset() when stalled, and exporting [touch] wake counters. TouchProbe.cpp compiles cleanly with XNU flags and -Werror against upstream ShengNovatekTouch and ShengHidInput."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-vmm-hide-policy-host.py"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-vmm-hide-policy-host.py"
+result = "Extended macOS vmm-hide host test coverage for Weather and WeatherWidget (16 names, 184/255 bytes); input paths unchanged."
 
 [[area]]
 id = "keyboard"
@@ -740,6 +768,13 @@ command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-gpu-
 revision = "c3a70473c8895809b54ede6125962e810e260b7e"
 result = "Added opt-in GPU IFPC with active-3D keepalive (GpuIfpc.h), SM8550 GPU LLCC v4.1 SCID 9/11 bring-up (GpuLlcc.h), sleep quiesce, and Wave B1 bright-screen desktop L1 (220 MHz) idle floor (GpuDcvsPolicy.h); gpu_ifpc_host (216 checks), gpu_llcc_host, check-gpu-power-host.py, and check-gpu-dcvs-policy-host.py ALL PASS; GpuPowerProbe.cpp compiles cleanly with XNU flags and -Werror."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuIfpc.h"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-gpu-dcvs-policy-host.py"
+result = "Added IRQ-safe keepalive spinlock/refcount, IFPC and non-IFPC GX MMIO/IRQ hang guards, level-IRQ livelock prevention, SMMU CB0 fault logging, paired SPI 332 unmask, and regression check keeping RBBM_SW_RESET_CMD recovery when gpu-ifpc=0 gpu-acd=0; gpu_ifpc_host (470 checks), gpu_llcc_host, and gpu_dcvs_policy_host PASS."
+
 [[area]]
 id = "bluetooth"
 status = "device-verified"
@@ -919,6 +954,13 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Added temporary workaround scoped strictly to dyld offset 0x120000 in parse_machfile(); USB paths unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+result = "Updated macOS 27.3 board.toml text_fixups with AppPredictionClient entry; USB boot arguments and wiring unchanged."
 
 [[area]]
 id = "network"
@@ -1163,6 +1205,13 @@ reference = "package/ShengLed.cpp"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "brace-balance check on package/ShengLed.cpp"
 result = "Dropped the 2 s sleep fallback wake in ShengLed.cpp once sleepNotifier is registered (infinite assert_wait). Host-verified only; awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengSleep.cpp"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-panel-power-host.py"
+result = "Defaulted platform-sleep PSCI deep wait to core-level 0x40000004 (avoiding cluster 0x41000044 fastboot reset on lid wake) and hardened panel bias sleep/wake state capture; 467 sleep checks and 221x2 panel power checks PASS."
 
 [[area]]
 id = "packaging"
@@ -1418,6 +1467,13 @@ revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Appended sheng-tmp-dyld-initial-page-workaround.patch (temporary, scoped to dyld offset 0x120000) to patches/xnu-12377/series."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+result = "Updated macOS 27.3 board.toml text_fixups with AppPredictionClient entry; packaging layout unchanged."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1620,6 +1676,13 @@ reference = "package/BootLog.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "log format check (126 IOLog calls) and brace balance check"
 result = "Added weak_import native_dpu9_stats[8] [dpu9] telemetry row to BootLog.c (__DATA_CONST,__const format). Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootWatchdogPolicy.c"
+revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
+command = "python3 scripts/check-vmm-hide-policy-host.py && python3 scripts/check-aks-diag-export-host.py && python3 scripts/check-log-formats.py"
+result = "Added Weather/WeatherWidget to vmm-hide (184/255 B), excluded AKSHandle.systemKeychain (-6) from per-user KeyStoreProbe counter, added synchronous UFS BootLog flush, and verified all host suites plus 136 IOLog format checks PASS."
 
 [[area]]
 id = "arm64e-os"
