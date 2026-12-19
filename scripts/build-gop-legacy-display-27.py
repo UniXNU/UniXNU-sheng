@@ -1005,8 +1005,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
-            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c',
-            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h')]
+            'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengBattery.cpp', 'ShengBattmgr.c')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
 # The secure world call lock of AdspProbe, VideoProbe, GpuPowerProbe and ShengDevauthProbe.
 sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]

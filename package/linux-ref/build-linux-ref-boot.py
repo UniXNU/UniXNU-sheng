@@ -43,8 +43,8 @@ def main():
     if boot[:8] != b'ANDROID!':
         raise SystemExit('not an Android boot image')
     kernel_size, kernel_addr, ramdisk_size, ramdisk_addr, second_size, second_addr, tags, page, version, os_version = struct.unpack_from('<10I', boot, 8)
-    if version != 0 or ramdisk_size or second_size:
-        raise SystemExit('expected the header v0 release image without ramdisk')
+    if version not in (0, 4) or ramdisk_size or second_size:
+        raise SystemExit('expected a header v0 or v4 release image without ramdisk')
     kernel = boot[page:page + kernel_size]
 
     dirs = ['bin', 'dev', 'proc', 'sys', 'run', 'tmp', 'lib', 'lib/firmware', 'lib/firmware/qcom', 'lib/firmware/qcom/sm8550',
@@ -59,16 +59,11 @@ def main():
         a.initrd_out.write_bytes(ramdisk)
 
     pad = lambda b: b + b'\0' * (-len(b) % page)
-    header = bytearray(page)
-    header[:8] = b'ANDROID!'
-    struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(ramdisk), 0x01000000, 0, 0x00f00000, tags, page, 0, os_version)
-    header[64:64 + len(CMDLINE)] = CMDLINE
-    digest = hashlib.sha1()
-    for blob in (kernel, ramdisk, b''):
-        digest.update(blob)
-        digest.update(struct.pack('<I', len(blob)))
-    header[576:596] = digest.digest()
-    image = bytes(header) + pad(kernel) + pad(ramdisk)
+    header = bytearray(4096)
+    struct.pack_into('<8sIIII', header, 0, b'ANDROID!', len(kernel), len(ramdisk), os_version, 1584)
+    struct.pack_into('<I', header, 40, 4)
+    header[44:44 + len(CMDLINE)] = CMDLINE
+    image = bytes(header) + (kernel + b'\0' * (-len(kernel) % 4096)) + (ramdisk + b'\0' * (-len(ramdisk) % 4096))
     a.out.write_bytes(image)
     print(f'BUILT {a.out} ({len(image)} bytes) sha256 {hashlib.sha256(image).hexdigest()} ramdisk {len(ramdisk)} cmdline {CMDLINE.decode()}')
 

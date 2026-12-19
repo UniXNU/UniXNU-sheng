@@ -39,13 +39,14 @@ def main():
                     help='add a relative initramfs path, preserving the source executable bit')
     ap.add_argument('--append', action='append', default=[], help='additional kernel command-line argument')
     ap.add_argument('--os-version', type=lambda v: int(v, 0), help='header os_version word (default: the release image\'s)')
+    ap.add_argument('--header-version', type=int, choices=(0, 4), default=4, help='output Android boot image header version (default: 4)')
     a = ap.parse_args()
     boot = a.boot.read_bytes()
     if boot[:8] != b'ANDROID!':
         raise SystemExit('not an Android boot image')
     kernel_size, kernel_addr, ramdisk_size, _, second_size, _, tags, page, version, os_version = struct.unpack_from('<10I', boot, 8)
-    if version != 0 or ramdisk_size or second_size:
-        raise SystemExit('expected the header v0 release image without ramdisk')
+    if version not in (0, 4) or ramdisk_size or second_size:
+        raise SystemExit('expected a header v0 or v4 release image without ramdisk')
     kernel = boot[page:page + kernel_size]
     dirs = ['bin', 'dev', 'proc', 'sys', 'run', 'tmp', 'lib', 'lib/modules']
     entries = [(d, 0o40755, b'') for d in dirs]
@@ -73,21 +74,29 @@ def main():
     entries += additions
     ramdisk = gzip.compress(cpio(entries), 9, mtime=0)
     pad = lambda b: b + b'\0' * (-len(b) % page)
-    header = bytearray(page)
-    header[:8] = b'ANDROID!'
     if a.os_version is not None:
         os_version = a.os_version
-    struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(ramdisk), 0x01000000, 0, 0x00f00000, tags, page, 0, os_version)
     cmdline = b' '.join([CMDLINE, *(value.encode() for value in a.append)])
     if len(cmdline) >= 512:
         ap.error('kernel command line exceeds the boot header field')
-    header[64:64 + len(cmdline)] = cmdline
-    digest = hashlib.sha1()
-    for blob in (kernel, ramdisk, b''):
-        digest.update(blob)
-        digest.update(struct.pack('<I', len(blob)))
-    header[576:596] = digest.digest()
-    image = bytes(header) + pad(kernel) + pad(ramdisk)
+    if a.header_version == 4:
+        # Android boot image v4 (4096-byte page, 1584-byte header).
+        header = bytearray(4096)
+        struct.pack_into('<8sIIII', header, 0, b'ANDROID!', len(kernel), len(ramdisk), os_version, 1584)
+        struct.pack_into('<I', header, 40, 4)
+        header[44:44 + len(cmdline)] = cmdline
+        image = bytes(header) + (kernel + b'\0' * (-len(kernel) % 4096)) + (ramdisk + b'\0' * (-len(ramdisk) % 4096))
+    else:
+        header = bytearray(page)
+        header[:8] = b'ANDROID!'
+        struct.pack_into('<10I', header, 8, len(kernel), kernel_addr, len(ramdisk), 0x01000000, 0, 0x00f00000, tags, page, 0, os_version)
+        header[64:64 + len(cmdline)] = cmdline
+        digest = hashlib.sha1()
+        for blob in (kernel, ramdisk, b''):
+            digest.update(blob)
+            digest.update(struct.pack('<I', len(blob)))
+        header[576:596] = digest.digest()
+        image = bytes(header) + pad(kernel) + pad(ramdisk)
     a.out.write_bytes(image)
     print(f'BUILT {a.out} ({len(image)} bytes) sha256 {hashlib.sha256(image).hexdigest()} ramdisk {len(ramdisk)}')
 

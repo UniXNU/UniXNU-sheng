@@ -20,7 +20,7 @@ struct sheng_touch_snapshot {
     uint32_t type;                // this frame's type, 2 or 4
     int32_t contacts;             // contacts reported for it; -1 while the startup reference is collected
     uint32_t have_reference;
-    uint32_t quiet_frames;        // frames since the last finger or palm, counted up to the settle time
+    uint32_t quiet_frames;        // quiet scans accumulated toward the next reference update
     uint32_t reference_frames;    // frames that moved the reference
     uint32_t frames_by_type[2];   // type 2, type 4
     uint32_t holds_bridged, ends[SHENG_TOUCH_DIAG_ENDS], merges, peaks_max, peak_overflows;

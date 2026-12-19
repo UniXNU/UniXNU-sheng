@@ -59,10 +59,13 @@ constexpr uint32_t kSsppRec1SrcXy     = 0x0168u;
 constexpr uint32_t kSsppRec1OutXy     = 0x016cu;
 constexpr uint32_t kSsppMultirectOp   = 0x0158u;
 
-// CTL flush bits for Layer Mixers 0..1 and CTL_ACTIVE.
+// CTL flush bits for Layer Mixers 0..1.
+// Note: BIT(31) in CTL_FLUSH is the CTL_INTF_FLUSH summary bit in DPU 9.0
+// (dpu_hw_ctl.c); it only clears once CTL_INTF_FLUSH is also written and cleared.
+// Setting it without programming CTL_INTF_FLUSH keeps CTL_FLUSH & pendingFlushMask
+// permanently non-zero, forcing every direct flip into the 50 ms latch timeout (20 FPS).
 constexpr uint32_t kCtlFlushLm0       = 1u << 6;
 constexpr uint32_t kCtlFlushLm1       = 1u << 7;
-constexpr uint32_t kCtlFlushActive    = 1u << 31;
 
 // MMIO abstraction (real IODeviceMemory in kernel, mock register bank in host tests).
 struct MmioOps {
@@ -384,7 +387,7 @@ static void programPipeFull(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
 static void programCtl0Mixers(Dpu9State &st, const sm8550_dpu9::rm::Plan &plan, bool blank) {
     const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
     uint32_t fetchActive = 0u;
-    uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1 | kCtlFlushActive;
+    uint32_t flushMask = kCtlFlushLm0 | kCtlFlushLm1;
 
     for (unsigned s = 0; s < st.topo.mixers; ++s) {
         uint32_t ext[5] = {};
@@ -488,7 +491,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
     const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
 
     if (reusePlan) {
-        uint32_t flushMask = kCtlFlushActive;
+        uint32_t flushMask = 0u;
         for (unsigned i = 0; i < st->lastPlan.count; ++i) {
             const auto &a = st->lastPlan.items[i];
             programPipeAddresses(*st, a, layers[a.layer]);
