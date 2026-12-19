@@ -28,7 +28,12 @@ typedef struct {
     int64_t z2[2][SHENG_FB_EQ_STAGES];
 } ShengFbEqState;
 
-static const ShengFbBiquadQ27 kShengFbEqStages[SHENG_FB_EQ_STAGES] = {
+#ifdef __APPLE__
+#define SHENG_FBEQ_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_FBEQ_RO_CONST
+#endif
+static const ShengFbBiquadQ27 kShengFbEqStages[SHENG_FB_EQ_STAGES] SHENG_FBEQ_RO_CONST = {
     {  133699076, -267398152,  133699076,  267396132, -133182445 }, /* HP   42 Hz  0.0 dB Q=0.71 */
     {  134517870, -265150748,  130733088,  265150748, -131033231 }, /* PK  210 Hz +1.5 dB Q=1.05 */
     {  130837764, -254640066,  124348676,  254640066, -120968712 }, /* PK  500 Hz -6.2 dB Q=0.90 */

@@ -38,7 +38,12 @@ static void rw_response(uint8_t *buf, uint32_t cmd, uint32_t version, int32_t st
 
 /* Request frames of a multi-batch READ whose request area overlaps the response data. File scope: the kernel thread's stack is small. */
 static uint8_t req_cache[(SHENG_RPMB_BUF_LEN - RSP_HDR) / SHENG_RPMB_FRAME * SHENG_RPMB_FRAME];
-static const uint8_t read_result_reg[SHENG_RPMB_FRAME] = {[510] = 0x00, [511] = 0x05};
+#ifdef __APPLE__
+#define SHENG_RPMB_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_RPMB_RO_CONST
+#endif
+static const uint8_t read_result_reg[SHENG_RPMB_FRAME] SHENG_RPMB_RO_CONST = {[510] = 0x00, [511] = 0x05};
 
 /* READ: the secure world supplies one request frame per batch, back to back at req_buff_offset (as the Linux listener consumes them);
  * each batch is SPO of that frame then SPI of up to rel frames into the response data. */

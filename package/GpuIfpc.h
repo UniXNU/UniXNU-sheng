@@ -44,8 +44,13 @@
 #define SHENG_GMU_OOB_GPU_SET_ACK (1u << 31)
 #define SHENG_GMU_OOB_GPU_SET_CLR (1u << 31)
 
+#ifdef __APPLE__
+#define SHENG_IFPC_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_IFPC_RO_CONST
+#endif
 /* a750_ifpc_reglist_regs[] (58 dwords, assigned to 0x43050a01 in a6xx_catalog.c). */
-static const uint32_t ShengA740IfpcRegs[SHENG_A740_IFPC_REG_COUNT] = {
+static const uint32_t ShengA740IfpcRegs[SHENG_A740_IFPC_REG_COUNT] SHENG_IFPC_RO_CONST = {
     0x0000b608u, 0x0000b609u, 0x0000b60au, 0x0000b60bu, 0x0000b60cu, /* TPL1_BICUBIC_WEIGHTS_TABLE(0..4) */
     0x00000500u, /* RBBM_PERFCTR_CNTL */
     0x0000b604u, /* TPL1_NC_MODE_CNTL */
@@ -62,7 +67,7 @@ static const uint32_t ShengA740IfpcRegs[SHENG_A740_IFPC_REG_COUNT] = {
 };
 
 /* a7xx_pwrup_reglist_regs[] (16 dwords, matches Adreno740/NativeAdrenoPwrupRegs.h). */
-static const uint32_t ShengA740PwrupRegs[SHENG_A740_PWRUP_REG_COUNT] = {
+static const uint32_t ShengA740PwrupRegs[SHENG_A740_PWRUP_REG_COUNT] SHENG_IFPC_RO_CONST = {
     0x00000e09u, 0x00000e0au, /* UCHE_TRAP_BASE lo/hi */
     0x00000e07u, 0x00000e08u, /* UCHE_WRITE_THRU_BASE lo/hi */
     0x00000e0bu, 0x00000e0cu, /* UCHE_GMEM_RANGE_MIN lo/hi */

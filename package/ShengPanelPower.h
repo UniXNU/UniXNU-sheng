@@ -112,8 +112,13 @@ static inline size_t sheng_dsi_pack_packet(uint8_t vc, uint8_t dt, const uint8_t
 typedef struct {uint8_t len; uint8_t bytes[7];} ShengPanelCmd;
 #define SHENG_NT36532E_PRE_PPS 88u
 #define SHENG_NT36532E_POST_PPS 3u
+#ifdef __APPLE__
+#define SHENG_PP_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_PP_RO_CONST
+#endif
 // sheng_tianma_init_sequence up to the PPS (the last one turns the panel's DSC on).
-static const ShengPanelCmd sheng_nt36532e_pre_pps[SHENG_NT36532E_PRE_PPS] = {
+static const ShengPanelCmd sheng_nt36532e_pre_pps[SHENG_NT36532E_PRE_PPS] SHENG_PP_RO_CONST = {
     {2, {0xff, 0x26}}, {2, {0xfb, 0x01}}, {3, {0xcd, 0x3a, 0x46}}, {3, {0xce, 0x39, 0x46}}, {2, {0xff, 0x25}}, {2, {0xfb, 0x01}},
     {2, {0x05, 0x00}}, {2, {0xff, 0x27}}, {2, {0xfb, 0x01}}, {2, {0xd0, 0x31}}, {2, {0xd1, 0x28}}, {2, {0xd2, 0x38}},
     {2, {0xde, 0x43}}, {2, {0xdf, 0x02}}, {2, {0x13, 0x00}}, {2, {0x14, 0x11}}, {2, {0xff, 0x23}}, {2, {0xfb, 0x01}},

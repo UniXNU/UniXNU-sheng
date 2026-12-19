@@ -234,7 +234,12 @@ enum { SHENG_DISP_CC_GATE_COUNT = 11 };
 
 static inline uint32_t sheng_disp_cc_gate_reg(unsigned index)
 {
-    static const uint32_t kGateOrder[SHENG_DISP_CC_GATE_COUNT] = {
+#ifdef __APPLE__
+#define SHENG_DS_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_DS_RO_CONST
+#endif
+    static const uint32_t kGateOrder[SHENG_DISP_CC_GATE_COUNT] SHENG_DS_RO_CONST = {
         SHENG_DISP_CC_PCLK0_CBCR,
         SHENG_DISP_CC_PCLK1_CBCR,
         SHENG_DISP_CC_BYTE0_INTF_CBCR,
