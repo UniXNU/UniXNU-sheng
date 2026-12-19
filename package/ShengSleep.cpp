@@ -56,6 +56,7 @@ extern "C" void boot_reset_watchdog_ping(void) __attribute__((weak_import));   /
 extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_import));   // BootReset.c
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
+extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));          // ArmCpu
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -210,6 +211,10 @@ void sleepThread(void *, wait_result_t) {
     sheng_sleep_stats[5] = rc;
     if (rc) {sheng_sleep_stats[0] = -3; IOLog("sheng sleep: ArmCpu refused the wake sources (%d)\n", rc); return;}
     if (armcpu_sleep_register_deep) (void)armcpu_sleep_register_deep(tickSuspend, tickResume);
+    // Default platform-sleep PSCI deep wait to core-level 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
+    uint32_t psciArg = 0;
+    if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
+        (void)armcpu_sleep_psci_control(1, 0x40000004u);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {

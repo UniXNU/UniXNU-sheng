@@ -668,7 +668,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -842,6 +842,29 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+
+static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
+  int value = (ready && &native_dpu9_ubwc_mode)
+      ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)
+      : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  if (value && !ready) return ENOTSUP;
+  if (!&native_dpu9_ubwc_mode) return ENOTSUP;
+  __atomic_store_n(&native_dpu9_ubwc_mode, (int32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_dpu_ubwc_scanout[] BDE_DC = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu_ubwc_scanout, "I", d_dpu_ubwc_scanout);
+
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);

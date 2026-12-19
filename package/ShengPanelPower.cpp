@@ -26,7 +26,8 @@ namespace {
 struct PanelPower {
     IOMemoryMap *map[3];
     uintptr_t va[3];
-    bool ready, off;
+    bool ready;
+    int state;   // ShengPanelPowerState (0 = Ready at boot)
     uint32_t stats[8];
 };
 PanelPower *gPanel;
@@ -95,27 +96,30 @@ extern "C" int sheng_panel_power_control(int set, int value) {
 // Whether a standby entered now (system_sleep: for a platform sleep) should take the bias off.
 extern "C" int sheng_panel_power_wanted(int system_sleep) {
     const int control = static_cast<int>(__atomic_load_n(&sheng_panel_bias_sleep, __ATOMIC_ACQUIRE));
-    return gPanel && gPanel->ready && !gPanel->off && sheng_panel_bias_cut(control, system_sleep);
+    return gPanel && gPanel->ready && sheng_panel_state_rails_on(gPanel->state) && sheng_panel_bias_cut(control, system_sleep);
 }
 
-extern "C" int sheng_panel_power_is_off(void) {return gPanel && gPanel->off;}
+extern "C" int sheng_panel_power_is_off(void) {return gPanel && !sheng_panel_state_rails_on(gPanel->state);}
+extern "C" int sheng_panel_power_needs_init(void) {return gPanel && sheng_panel_state_needs_init(gPanel->state);}
 
 // After SLEEP_IN, 120 ms and the timing engines stopped: reset asserted, AVEE off, AVDD off.
 extern "C" int sheng_panel_power_off(void) {
-    if (!gPanel || !gPanel->ready || gPanel->off) return -1;
+    if (!gPanel || !gPanel->ready || !sheng_panel_state_rails_on(gPanel->state)) return -1;
     runPlan(0);
-    gPanel->off = true;
+    gPanel->state = sheng_panel_state_after_off(gPanel->state);
     gPanel->stats[0] = gPanel->stats[0] + 1;
     return 0;
 }
 
 // The wake, before the sleep-out: the rails and the reset pulses, then every init packet through send (ShengDisplayStandby's command
-// DMA in LP mode; it returns 0 when both links sent it). Returns 0, or minus the packet that failed (the rails stay on either way).
+// DMA in LP mode; it returns 0 when both links sent it). Returns 0 only when the full init sequence succeeded; on failure the rails
+// stay on in ShengPanelStateUninited so callers never treat an uninitialized panel as ready.
 extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx) {
-    if (!gPanel || !gPanel->off || !send) return gPanel && !gPanel->off ? 0 : -1;
+    if (!gPanel || !send) return -1;
+    if (!sheng_panel_state_needs_init(gPanel->state)) return 0;
     const uint64_t t0 = mach_absolute_time();
     runPlan(1);
-    gPanel->off = false;
+    gPanel->state = ShengPanelStateUninited;
     gPanel->stats[1] = gPanel->stats[1] + 1;
     uint8_t packet[4 + 128];
     int failed = 0;
@@ -152,6 +156,7 @@ extern "C" int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet
         ++index;
         if (!bytes || send(ctx, packet, static_cast<uint32_t>(bytes))) failed = static_cast<int>(index);
     }
+    gPanel->state = sheng_panel_state_after_on(failed ? -failed : 0);
     if (failed) {
         gPanel->stats[3] = gPanel->stats[3] + 1;
         gPanel->stats[4] = static_cast<uint32_t>(failed);

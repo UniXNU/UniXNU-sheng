@@ -18,12 +18,15 @@ PATCH = (ROOT.parent / 'UniXNU' / 'profiles' / 'os' / 'macos-27.3-26C5035r' / 'p
          / 'macos-vmm-present-proc-filter.patch')
 
 # Processes the list must keep: the Apple ID, FairPlay, push/IDS/iMessage, AirPlay and Continuity daemons,
-# ControlCenter (whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1), and
-# wifip2pd (which rejects all XPC clients for AWDL/AirDrop while kern.hv_vmm_present reads 1).
+# ControlCenter (whose AirPlayReceiverKit refuses to start the receiver while kern.hv_vmm_present reads 1),
+# wifip2pd (which rejects all XPC clients for AWDL/AirDrop while kern.hv_vmm_present reads 1), and
+# Weather/WeatherWidget (whose VFX.framework disables Tier-2 argument-buffer encoding while kern.hv_vmm_present reads 1).
 REQUIRED = ('adid', 'fairplayd', 'fairplaydeviceidentityd', 'akd', 'corebrightnessd', 'apsd', 'identityservicesd',
-            'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter', 'wifip2pd')
+            'imagent', 'AirPlayXPCHelper', 'AirPlayUIAgent', 'sharingd', 'rapportd', 'ControlCenter', 'wifip2pd',
+            'Weather', 'WeatherWidget')
 # Readers that must keep seeing the virtual machine (AMFI reads the device tree; these read the sysctl).
-NOT_HIDDEN = ('WindowServer', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p')
+NOT_HIDDEN = ('WindowServer', 'watchdogd', 'launchd', 'ControlCenterHelper', 'Control', 'AirPlay Receiver', 'wifip2p',
+              'WeatherApp', 'WeatherIntents')
 
 
 def kernel_matcher() -> str | None:

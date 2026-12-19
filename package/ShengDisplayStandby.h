@@ -333,6 +333,66 @@ static inline struct sheng_disp_standby_decision sheng_disp_standby_plan(
     return d;
 }
 
+// Outcome of executeExitStandby() on wake: when cold panel init failed (panel_needs_init != 0), never mark the display
+// AWAKE on a transient error; stay ASLEEP for bounded recovery retries until SHENG_DISP_STANDBY_MAX_TIMEOUTS.
+struct sheng_disp_exit_result {
+    uint32_t next_state;
+    uint32_t next_consec_timeouts;
+    int need_retry;
+    int clear_wait_needed;
+};
+
+static inline struct sheng_disp_exit_result sheng_disp_standby_after_exit(
+    uint32_t action,
+    int ok,
+    int panel_needs_init,
+    uint32_t consec_timeouts)
+{
+    struct sheng_disp_exit_result r = {SHENG_DISP_STATE_AWAKE, consec_timeouts, 0, 1};
+    if (action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
+        r.next_state = SHENG_DISP_STATE_FAULTED;
+        return r;
+    }
+    if (ok && !panel_needs_init) {
+        r.next_state = SHENG_DISP_STATE_AWAKE;
+        r.next_consec_timeouts = 0u;
+        return r;
+    }
+    r.next_consec_timeouts = consec_timeouts + 1u;
+    if (r.next_consec_timeouts >= SHENG_DISP_STANDBY_MAX_TIMEOUTS) {
+        r.next_state = SHENG_DISP_STATE_FAULTED;
+        return r;
+    }
+    if (panel_needs_init) {
+        r.next_state = SHENG_DISP_STATE_ASLEEP;
+        r.need_retry = 1;
+        r.clear_wait_needed = 0;
+        return r;
+    }
+    r.next_state = SHENG_DISP_STATE_AWAKE;
+    return r;
+}
+
+// Decision for a display flip calling sheng_display_standby_wait_awake(): a late lockscreen frame arriving during
+// platform sleep (in_system_sleep != 0) must never cancel in_system_sleep or wake the panel back up; instead the
+// caller skips DPU MMIO and retires the swap cleanly until an explicit wake_async() clears in_system_sleep.
+enum sheng_disp_wait_action {
+    SHENG_DISP_WAIT_PROCEED   = 0u,
+    SHENG_DISP_WAIT_WAKE      = 1u,
+    SHENG_DISP_WAIT_SKIP_FLIP = 2u,
+};
+
+static inline uint32_t sheng_disp_wait_awake_plan(uint32_t mode, uint32_t state, int in_system_sleep)
+{
+    if (state == SHENG_DISP_STATE_FAULTED || mode < SHENG_DISP_MODE_SOFT) {
+        return SHENG_DISP_WAIT_PROCEED;
+    }
+    if (in_system_sleep) {
+        return SHENG_DISP_WAIT_SKIP_FLIP;
+    }
+    return state == SHENG_DISP_STATE_AWAKE ? SHENG_DISP_WAIT_PROCEED : SHENG_DISP_WAIT_WAKE;
+}
+
 // ---- Read-only hardware audit + Stage 1C/1D runtime telemetry snapshot ----
 struct sheng_disp_dsi_audit {
     uint32_t hw_version;
@@ -459,7 +519,7 @@ void sheng_display_standby_probe(void) __attribute__((weak_import));
 unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
 void sheng_display_standby_notify(bool off) __attribute__((weak_import));
-void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));

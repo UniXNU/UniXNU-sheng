@@ -207,6 +207,55 @@ static void test_vblank_constants(void)
     CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
 }
 
+static void test_panel_init_recovery_and_late_frame_interleavings(void)
+{
+    // 1. Panel cold-init failure during wake must never mark the display AWAKE; bounded retries stay ASLEEP until MAX_TIMEOUTS.
+    struct sheng_disp_exit_result r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 1, 0u);
+    CHECK(r.next_state == SHENG_DISP_STATE_ASLEEP && r.next_consec_timeouts == 1u && r.need_retry == 1 && r.clear_wait_needed == 0);
+    r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 1, 1u);
+    CHECK(r.next_state == SHENG_DISP_STATE_ASLEEP && r.next_consec_timeouts == 2u && r.need_retry == 1 && r.clear_wait_needed == 0);
+    // Recovery succeeds on retry #2 -> AWAKE, resets consec_timeouts, clears wait guard.
+    r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_EXIT_CLKGATE, 1, 0, 2u);
+    CHECK(r.next_state == SHENG_DISP_STATE_AWAKE && r.next_consec_timeouts == 0u && r.need_retry == 0 && r.clear_wait_needed == 1);
+    // Exhausted retries (3rd consecutive failure) -> FAULTED (wakes waiters, stops retry loop).
+    r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_EXIT_CLKGATE, 0, 1, 2u);
+    CHECK(r.next_state == SHENG_DISP_STATE_FAULTED && r.next_consec_timeouts == 3u && r.need_retry == 0 && r.clear_wait_needed == 1);
+    // Even if executeExitStandby returned ok=1 somehow while panel_needs_init=1, guard refuses AWAKE.
+    r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_EXIT_SOFT, 1, 1, 0u);
+    CHECK(r.next_state == SHENG_DISP_STATE_ASLEEP && r.need_retry == 1 && r.clear_wait_needed == 0);
+    // Explicit ABORT_TO_AWAKE always enters FAULTED and clears wait guard.
+    r = sheng_disp_standby_after_exit(SHENG_DISP_ACTION_ABORT_TO_AWAKE, 0, 1, 3u);
+    CHECK(r.next_state == SHENG_DISP_STATE_FAULTED && r.need_retry == 0 && r.clear_wait_needed == 1);
+
+    // 2. Interleaving A: sleep_quiesce sets inSystemSleep=1 while state==AWAKE; late lockscreen frame arrives before worker runs.
+    // wait_awake_plan must return SKIP_FLIP without clearing inSystemSleep, so standby_plan still enters CLKGATE.
+    int in_sys_sleep = 1, want_off = 0;
+    uint32_t state = SHENG_DISP_STATE_AWAKE;
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, state, in_sys_sleep) == SHENG_DISP_WAIT_SKIP_FLIP);
+    struct sheng_disp_standby_decision d = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, state, want_off, in_sys_sleep, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_ENTER_CLKGATE && d.next_state == SHENG_DISP_STATE_SLEEPING);
+
+    // 3. Interleaving B: worker is SLEEPING or ASLEEP with inSystemSleep=1; late lockscreen frame arrives.
+    // wait_awake_plan returns SKIP_FLIP, inSystemSleep stays 1, standby_plan stays ASLEEP (no redundant wake + 2nd bias cut).
+    state = SHENG_DISP_STATE_SLEEPING;
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, state, in_sys_sleep) == SHENG_DISP_WAIT_SKIP_FLIP);
+    state = SHENG_DISP_STATE_ASLEEP;
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, state, in_sys_sleep) == SHENG_DISP_WAIT_SKIP_FLIP);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, state, want_off, in_sys_sleep, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_NONE && d.next_state == SHENG_DISP_STATE_ASLEEP);
+
+    // 4. Explicit wake_async (WillNotSleep / HasPoweredOn) clears inSystemSleep=0; next frame wakes display cleanly.
+    in_sys_sleep = 0;
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, state, in_sys_sleep) == SHENG_DISP_WAIT_WAKE);
+    d = sheng_disp_standby_plan(SHENG_DISP_MODE_CLKGATE, state, 0, in_sys_sleep, 0u);
+    CHECK(d.action == SHENG_DISP_ACTION_EXIT_CLKGATE && d.next_state == SHENG_DISP_STATE_WAKING);
+
+    // 5. Normal screen-off (inSystemSleep=0): awake proceeds, asleep wakes; OFF/AUDIT/FAULTED always proceed.
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_AWAKE, 0) == SHENG_DISP_WAIT_PROCEED);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_AWAKE, 1) == SHENG_DISP_WAIT_PROCEED);
+    CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_FAULTED, 1) == SHENG_DISP_WAIT_PROCEED);
+}
+
 int main(void)
 {
     test_ktz8866_bl_en();
@@ -214,6 +263,7 @@ int main(void)
     test_disp_cc_order_and_clock_guard();
     test_standby_fsm_and_formatter();
     test_vblank_constants();
+    test_panel_init_recovery_and_late_frame_interleavings();
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }

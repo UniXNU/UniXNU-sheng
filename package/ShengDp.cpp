@@ -935,7 +935,8 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t 
                       uint32_t sw, uint32_t sh, uint32_t iova, uint32_t stride, bool solidBlack) {
     const uintptr_t m = st->mdss.va;
     // Clone firmware-tuned SM8550 QoS/LUT/CDP/CLK defaults from VIG0 (read-only), keeping linear fetch.
-    const uint32_t fetchCfg  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(3u << 18);
+    // Clear all 3 HBB bits [20:18] (UBWC 4.0 hbbEnc) when cloning VIG0 defaults for linear fetch.
+    const uint32_t fetchCfg  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
     uint32_t dangerLut       = rd32(m, SHENG_DPU_VIG0 + 0x060u);
     uint32_t safeLut         = rd32(m, SHENG_DPU_VIG0 + 0x064u);
     const uint32_t qosCtrl   = rd32(m, SHENG_DPU_VIG0 + 0x06cu);
