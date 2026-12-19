@@ -223,6 +223,13 @@ command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/che
 revision = "c3a70473c8895809b54ede6125962e810e260b7e"
 result = "Added panel-off P-core/SPI parking, Wave B1 bright-screen CPU/DDR idle saver (cpufreq-bright-save=1), bright-screen quiet L3 307 MHz scaling with SPI-burst debounce, desktop HID boost, and thermal/anti-LMh controls; 24/24 cpufreq snapshot host suites and thermal policy host suite PASS; CpuFreqProbe.cpp compiles cleanly with XNU flags and -Werror."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (cpu area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
+
 [[area]]
 id = "memory"
 status = "implemented"
@@ -400,6 +407,13 @@ reference = "package/GeniI2c.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "GENI I2C host tests"
 result = "Added GENI_STATUS/GENI_M_CMD_ACTIVE/GENI_OP_STOP_ON_BUS, M_IRQ_CLEAR on start, 2-word RFR clock-stretch headroom, and geni_i2c_recover(); 3185 GENI I2C host checks PASS. Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (display area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
 
 [[area]]
 id = "input"
@@ -611,6 +625,13 @@ revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "WN8030, GENI I2C, keyboard service, keyboard HID (iPadOS/macOS), keyboard link host tests"
 result = "Fixed SharkyWOA-aligned keyboard/trackpad hang causes: 400 kHz I2C (5/12/24), GPIO 62 TLMM_PULL_NONE + stuck-LOW heal + multi-frame drain, recoverController(), polled RPMh TCS 2, applyInputState() fail-fast, wn8030_keep_lone_contact=1 default with confidence bit promotion. All host checks PASS (GENI I2C 3185, WN8030 2851, service 123, iPadOS HID 5200, macOS HID 8189, link 25). Host-verified only; awaiting on-device verification."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (keyboard area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
+
 [[area]]
 id = "gpu"
 status = "implemented"
@@ -739,6 +760,13 @@ reference = "package/GpuPowerProbe.cpp"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-gpu-dcvs-policy-host.py"
 revision = "c3a70473c8895809b54ede6125962e810e260b7e"
 result = "Added opt-in GPU IFPC with active-3D keepalive (GpuIfpc.h), SM8550 GPU LLCC v4.1 SCID 9/11 bring-up (GpuLlcc.h), sleep quiesce, and Wave B1 bright-screen desktop L1 (220 MHz) idle floor (GpuDcvsPolicy.h); gpu_ifpc_host (216 checks), gpu_llcc_host, check-gpu-power-host.py, and check-gpu-dcvs-policy-host.py ALL PASS; GpuPowerProbe.cpp compiles cleanly with XNU flags and -Werror."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (gpu area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
 
 [[area]]
 id = "bluetooth"
@@ -919,6 +947,13 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Added temporary workaround scoped strictly to dyld offset 0x120000 in parse_machfile(); USB paths unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (usb area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
 
 [[area]]
 id = "network"
@@ -1163,6 +1198,13 @@ reference = "package/ShengLed.cpp"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "brace-balance check on package/ShengLed.cpp"
 result = "Dropped the 2 s sleep fallback wake in ShengLed.cpp once sleepNotifier is registered (infinite assert_wait). Host-verified only; awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (power area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
 
 [[area]]
 id = "packaging"
@@ -1418,6 +1460,13 @@ revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Appended sheng-tmp-dyld-initial-page-workaround.patch (temporary, scoped to dyld offset 0x120000) to patches/xnu-12377/series."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (packaging area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1620,6 +1669,13 @@ reference = "package/BootLog.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "log format check (126 IOLog calls) and brace balance check"
 result = "Added weak_import native_dpu9_stats[8] [dpu9] telemetry row to BootLog.c (__DATA_CONST,__const format). Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/legacy-display-26C5035r.json"
+revision = "548c70c0bf32b0f1f9fb71d986d23272c9f2e4d5"
+command = "python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-gpu-power-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py"
+result = "Wired IOMobileFramebufferLegacy::protectionBits() ABI/JSON (slot 367 macOS 26C5035r, slot 263 iPadOS 24A446, NATIVE_LEGACY_PROTECTION_BITS=1) and weak_import native_external_display_active clamshell guards in CpuFreqProbe, GpuPowerProbe, and ThermalProbe (diagnostics area). All host suites PASS (cpufreq panel-off-park 55 checks). Not run on hardware."
 
 [[area]]
 id = "arm64e-os"

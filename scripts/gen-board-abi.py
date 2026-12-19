@@ -45,6 +45,7 @@ LEGACY_PROTOTYPES = {
     'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
     'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
+    'protectionBits': 'uint64_t protectionBits()',
 }
 # The slots the macOS family leaves pure that the reference build's fixtures do not name, with the oracle's method name: the
 # backend implements them as the virtual-machine display does. Every other family slot keeps the family's own code.
