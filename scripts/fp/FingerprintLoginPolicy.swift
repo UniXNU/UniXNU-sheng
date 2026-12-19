@@ -1,11 +1,63 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Change only the screensaver right. Initial login mechanisms remain intact.
+// Manage screensaver and system.privilege.admin authorizationdb rules safely.
+// Initial console login mechanisms (system.login.console) remain untouched.
 import Foundation
 import Darwin
 
 enum LoginPolicyAction: String {
     case enable = "--enable"
     case disable = "--disable"
+    case enableScreensaver = "--enable-screensaver"
+    case disableScreensaver = "--disable-screensaver"
+    case enableAdmin = "--enable-admin"
+    case disableAdmin = "--disable-admin"
+}
+
+enum PolicyTarget {
+    case screensaver
+    case admin
+
+    var right: String {
+        switch self {
+        case .screensaver: return "system.login.screensaver"
+        case .admin: return "system.privilege.admin"
+        }
+    }
+
+    var fingerprintRight: String {
+        switch self {
+        case .screensaver: return "org.unixnu.sheng-fingerprint.unlock"
+        case .admin: return "org.unixnu.sheng-fingerprint.admin"
+        }
+    }
+
+    var fallbackRight: String {
+        switch self {
+        case .screensaver: return "org.unixnu.sheng-fingerprint.password-fallback"
+        case .admin: return "org.unixnu.sheng-fingerprint.admin-fallback"
+        }
+    }
+
+    var mechanisms: [String] {
+        switch self {
+        case .screensaver: return ["ShengFingerprint:unlock-ui", "ShengFingerprint:unlock,privileged"]
+        case .admin: return ["ShengFingerprint:admin-ui", "ShengFingerprint:admin,privileged"]
+        }
+    }
+
+    var defaultBackupURL: URL {
+        switch self {
+        case .screensaver: return URL(fileURLWithPath: "/var/db/sheng-fp/screensaver-original.plist")
+        case .admin: return URL(fileURLWithPath: "/var/db/sheng-fp/admin-original.plist")
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .screensaver: return "Screensaver"
+        case .admin: return "Admin"
+        }
+    }
 }
 
 enum LoginPolicyError: Error, LocalizedError {
@@ -78,14 +130,18 @@ enum PolicyOutcome: Equatable {
 }
 
 struct FingerprintLoginPolicy {
-    static let right = "system.login.screensaver"
-    static let fingerprint = "org.unixnu.sheng-fingerprint.unlock"
-    static let fallback = "org.unixnu.sheng-fingerprint.password-fallback"
+    static let right = PolicyTarget.screensaver.right
+    static let fingerprint = PolicyTarget.screensaver.fingerprintRight
+    static let fallback = PolicyTarget.screensaver.fallbackRight
+    static let adminRight = PolicyTarget.admin.right
+    static let adminFingerprint = PolicyTarget.admin.fingerprintRight
+    static let adminFallback = PolicyTarget.admin.fallbackRight
     static let stockRuleName = "use-login-window-ui"
-    static let defaultBackupURL = URL(fileURLWithPath: "/var/db/sheng-fp/screensaver-original.plist")
+    static let defaultBackupURL = PolicyTarget.screensaver.defaultBackupURL
+    static let defaultAdminBackupURL = PolicyTarget.admin.defaultBackupURL
     static let maxBackupBytes: off_t = 65536
 
-    // Stock macOS system.login.screensaver policy (matches /System/Library/Security/authorization.plist).
+    // Stock macOS system.login.screensaver policy.
     static let stockScreensaverRule: [String: Any] = [
         "class": "rule",
         "comment": "The owner or any administrator can unlock the screensaver, set rule to \"authenticate-session-owner-or-admin\" to enable SecurityAgent.",
@@ -93,17 +149,34 @@ struct FingerprintLoginPolicy {
         "version": 1,
     ]
 
+    // Stock macOS system.privilege.admin policy.
+    static let stockAdminRule: [String: Any] = [
+        "allow-root": true,
+        "authenticate-user": true,
+        "class": "user",
+        "comment": "Used by AuthorizationExecuteWithPrivileges(...).",
+        "group": "admin",
+        "session-owner": false,
+        "shared": false,
+        "timeout": 300,
+        "tries": 10000,
+        "version": 0,
+    ]
+
     let store: AuthorizationDBStore
+    let target: PolicyTarget
     let backupURL: URL
     let expectedOwnerUID: uid_t
 
     init(
         store: AuthorizationDBStore = SecurityAuthorizationDBStore(),
-        backupURL: URL = FingerprintLoginPolicy.defaultBackupURL,
+        target: PolicyTarget = .screensaver,
+        backupURL: URL? = nil,
         expectedOwnerUID: uid_t = 0
     ) {
         self.store = store
-        self.backupURL = backupURL
+        self.target = target
+        self.backupURL = backupURL ?? target.defaultBackupURL
         self.expectedOwnerUID = expectedOwnerUID
     }
 
@@ -119,21 +192,48 @@ struct FingerprintLoginPolicy {
         return nil
     }
 
-    static func isOurPolicy(_ policy: [String: Any]) -> Bool {
+    static func boolValue(_ raw: Any?) -> Bool? {
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return nil
+    }
+
+    static func isOurPolicy(_ policy: [String: Any], target: PolicyTarget = .screensaver) -> Bool {
         policy["class"] as? String == "rule"
-            && ruleNames(in: policy) == [fingerprint, fallback]
+            && ruleNames(in: policy) == [target.fingerprintRight, target.fallbackRight]
             && kOfN(in: policy) == 1
     }
 
-    static func isStockPolicy(_ policy: [String: Any]) -> Bool {
-        policy["class"] as? String == "rule"
-            && ruleNames(in: policy) == [stockRuleName]
+    static func isStockPolicy(_ policy: [String: Any], target: PolicyTarget = .screensaver) -> Bool {
+        switch target {
+        case .screensaver:
+            return policy["class"] as? String == "rule"
+                && ruleNames(in: policy) == [stockRuleName]
+        case .admin:
+            return policy["class"] as? String == "user"
+                && policy["group"] as? String == "admin"
+                && boolValue(policy["authenticate-user"]) == true
+                && policy["rule"] == nil
+                && policy["mechanisms"] == nil
+        }
     }
 
-    static func normalizedStockPolicy(_ policy: [String: Any]) -> [String: Any] {
+    static func normalizedStockPolicy(_ policy: [String: Any], target: PolicyTarget = .screensaver) -> [String: Any] {
         var copy = policy
-        copy["rule"] = [stockRuleName]
+        switch target {
+        case .screensaver:
+            copy["rule"] = [stockRuleName]
+        case .admin:
+            break
+        }
         return copy
+    }
+
+    static func factoryStockRule(for target: PolicyTarget) -> [String: Any] {
+        switch target {
+        case .screensaver: return stockScreensaverRule
+        case .admin: return stockAdminRule
+        }
     }
 
     private func isSafeRegularMetadata(_ st: stat) -> Bool {
@@ -183,8 +283,8 @@ struct FingerprintLoginPolicy {
               let dict = parsed as? [String: Any] else {
             return .corruptRegular("Backup plist is malformed or not a dictionary")
         }
-        guard Self.isStockPolicy(dict) else {
-            return .corruptRegular("Backup plist does not represent stock screensaver policy")
+        guard Self.isStockPolicy(dict, target: target) else {
+            return .corruptRegular("Backup plist does not represent stock \(target.label.lowercased()) policy")
         }
         return .valid(dict)
     }
@@ -232,23 +332,28 @@ struct FingerprintLoginPolicy {
     }
 
     private func fallbackOrStockPolicy() -> ([String: Any], PolicyOutcome) {
-        if let fb = try? store.read(right: Self.fallback), Self.isStockPolicy(fb) {
-            return (Self.normalizedStockPolicy(fb), .restoredFromFallback)
+        if let fb = try? store.read(right: target.fallbackRight), Self.isStockPolicy(fb, target: target) {
+            return (Self.normalizedStockPolicy(fb, target: target), .restoredFromFallback)
         }
-        return (Self.stockScreensaverRule, .restoredStockDefault)
+        return (Self.factoryStockRule(for: target), .restoredStockDefault)
+    }
+
+    private func isEnableAction(_ action: LoginPolicyAction) -> Bool {
+        switch action {
+        case .enable, .enableScreensaver, .enableAdmin: return true
+        case .disable, .disableScreensaver, .disableAdmin: return false
+        }
     }
 
     @discardableResult
     func run(_ action: LoginPolicyAction, log: ((String) -> Void)? = nil) throws -> PolicyOutcome {
-        let current = try store.read(right: Self.right)
-        let ours = Self.isOurPolicy(current)
+        let current = try store.read(right: target.right)
+        let ours = Self.isOurPolicy(current, target: target)
+        let enable = isEnableAction(action)
 
-        switch action {
-        case .disable:
+        if !enable {
             guard ours else {
-                // Already stock: clean up any stale safe regular backup left by older --disable runs.
-                // Custom third-party rules are never modified and their directory state is left untouched.
-                if Self.isStockPolicy(current) {
+                if Self.isStockPolicy(current, target: target) {
                     removeSafeRegularBackup()
                 }
                 return .unchanged
@@ -256,60 +361,78 @@ struct FingerprintLoginPolicy {
 
             switch inspectBackup() {
             case .valid(let original):
-                try store.write(right: Self.right, value: Self.normalizedStockPolicy(original))
+                try store.write(right: target.right, value: Self.normalizedStockPolicy(original, target: target))
                 removeSafeRegularBackup()
                 return .restoredFromBackup
             case .missing:
                 let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: Self.right, value: policy)
-                log?("Screensaver backup missing; restored stock screensaver policy")
+                try store.write(right: target.right, value: policy)
+                log?("\(target.label) backup missing; restored stock \(target.label.lowercased()) policy")
                 return outcome
             case .corruptRegular(let reason):
                 let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: Self.right, value: policy)
+                try store.write(right: target.right, value: policy)
                 removeSafeRegularBackup()
-                log?("Screensaver backup invalid (\(reason)); restored stock screensaver policy")
+                log?("\(target.label) backup invalid (\(reason)); restored stock \(target.label.lowercased()) policy")
                 return outcome
             case .unsafe(let reason):
                 let (policy, outcome) = fallbackOrStockPolicy()
-                try store.write(right: Self.right, value: policy)
-                log?("Screensaver backup unsafe (\(reason)); restored stock screensaver policy without reading backup")
+                try store.write(right: target.right, value: policy)
+                log?("\(target.label) backup unsafe (\(reason)); restored stock \(target.label.lowercased()) policy without reading backup")
                 return outcome
             }
-
-        case .enable:
-            if ours { return .unchanged }
-            // Preserve custom/managed policies: only migrate the observed stock rule.
-            guard Self.isStockPolicy(current) else {
-                throw LoginPolicyError.message("Custom screensaver policy retained; no automatic change")
-            }
-            var existing = stat()
-            if lstat(backupURL.path, &existing) == 0 {
-                throw LoginPolicyError.message("Existing backup with a different active policy; review before migration")
-            }
-            let original = try PropertyListSerialization.data(fromPropertyList: current, format: .xml, options: 0)
-            try writeBackupAtomically(original)
-            do {
-                try store.write(right: Self.fallback, value: current)
-                try store.write(right: Self.fingerprint, value: [
-                    "class": "evaluate-mechanisms",
-                    "mechanisms": ["ShengFingerprint:unlock,privileged"],
-                    "shared": false,
-                    "tries": 1,
-                ])
-                try store.write(right: Self.right, value: [
-                    "class": "rule",
-                    "rule": [Self.fingerprint, Self.fallback],
-                    "k-of-n": 1,
-                    "shared": false,
-                    "comment": "Sheng fingerprint or preserved original password policy",
-                ])
-            } catch {
-                removeSafeRegularBackup()
-                throw error
-            }
-            return .enabled
         }
+
+        if ours {
+            // Refresh mechanism list in-place so upgrading from headless unlock -> unlock-ui + unlock stays atomic.
+            let desiredMech: [String: Any] = [
+                "class": "evaluate-mechanisms",
+                "mechanisms": target.mechanisms,
+                "shared": false,
+                "tries": 1,
+            ]
+            let existing = try? store.read(right: target.fingerprintRight)
+            if (existing?["mechanisms"] as? [String]) != target.mechanisms {
+                try store.write(right: target.fingerprintRight, value: desiredMech)
+            }
+            return .unchanged
+        }
+
+        // Preserve custom/managed policies: only migrate the observed stock rule.
+        guard Self.isStockPolicy(current, target: target) else {
+            throw LoginPolicyError.message("Custom \(target.label.lowercased()) policy retained; no automatic change")
+        }
+        var existing = stat()
+        if lstat(backupURL.path, &existing) == 0 {
+            throw LoginPolicyError.message("Existing backup with a different active policy; review before migration")
+        }
+        let original = try PropertyListSerialization.data(fromPropertyList: current, format: .xml, options: 0)
+        try writeBackupAtomically(original)
+        do {
+            try store.write(right: target.fallbackRight, value: current)
+            try store.write(right: target.fingerprintRight, value: [
+                "class": "evaluate-mechanisms",
+                "mechanisms": target.mechanisms,
+                "shared": false,
+                "tries": 1,
+            ])
+            var ruleDict: [String: Any] = [
+                "class": "rule",
+                "rule": [target.fingerprintRight, target.fallbackRight],
+                "k-of-n": 1,
+                "shared": false,
+                "comment": "Sheng fingerprint or preserved original \(target.label.lowercased()) policy",
+            ]
+            if target == .admin {
+                ruleDict["allow-root"] = true
+                if let timeout = current["timeout"] { ruleDict["timeout"] = timeout }
+            }
+            try store.write(right: target.right, value: ruleDict)
+        } catch {
+            removeSafeRegularBackup()
+            throw error
+        }
+        return .enabled
     }
 }
 
@@ -321,18 +444,19 @@ enum FingerprintLoginPolicyCLI {
 
     static func main() {
         guard geteuid() == 0, CommandLine.arguments.count == 2 else {
-            fail("Root and --enable/--disable required")
+            fail("Root and --enable[-screensaver]|--disable[-screensaver]|--enable-admin|--disable-admin required")
         }
         guard let action = LoginPolicyAction(rawValue: CommandLine.arguments[1]) else {
             fail("Unknown action")
         }
+        let target: PolicyTarget = (action == .enableAdmin || action == .disableAdmin) ? .admin : .screensaver
         do {
-            let policy = FingerprintLoginPolicy()
+            let policy = FingerprintLoginPolicy(target: target)
             let outcome = try policy.run(action) { note in
                 FileHandle.standardError.write(Data((note + "\n").utf8))
             }
             if outcome == .enabled {
-                print("Screensaver fingerprint policy configured; original password rule retained")
+                print("\(target.label) fingerprint policy configured; original password rule retained")
             }
             exit(0)
         } catch {

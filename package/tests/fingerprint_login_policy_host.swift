@@ -374,5 +374,83 @@ func runFingerprintLoginPolicyHostTests() {
         assertTrue(store.rights[FingerprintLoginPolicy.right]!["rule"] as? [String] == ["use-login-window-ui"], "restored rule normalized to array")
     }
 
-    print("PASS login policy: stock default, valid/missing/corrupt/unsafe backup recovery, custom rule preservation, atomic rollback")
+    // 11. In-place upgrade of legacy headless unlock mechanism -> unlock-ui + unlock,privileged.
+    do {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let backup = dir.appendingPathComponent("screensaver-original.plist")
+        let store = MemoryAuthorizationDBStore([
+            FingerprintLoginPolicy.right: sampleOurPolicy(),
+            FingerprintLoginPolicy.fingerprint: [
+                "class": "evaluate-mechanisms",
+                "mechanisms": ["ShengFingerprint:unlock,privileged"],
+                "shared": false,
+                "tries": 1,
+            ],
+        ])
+        let policy = FingerprintLoginPolicy(store: store, target: .screensaver, backupURL: backup, expectedOwnerUID: uid)
+        let outcome = try! policy.run(.enableScreensaver)
+        assertTrue(outcome == .unchanged, "already-our rule stays unchanged at top level")
+        let mechs = store.rights[FingerprintLoginPolicy.fingerprint]!["mechanisms"] as? [String]
+        assertTrue(mechs == ["ShengFingerprint:unlock-ui", "ShengFingerprint:unlock,privileged"], "legacy headless mechanism upgraded to UI+privileged")
+    }
+
+    // 12. Admin policy (system.privilege.admin) full roundtrip, custom-rule protection, and corrupt/missing backup recovery.
+    let stockAdmin: [String: Any] = [
+        "allow-root": true,
+        "authenticate-user": true,
+        "class": "user",
+        "comment": "Stock admin (roundtrip)",
+        "group": "admin",
+        "session-owner": false,
+        "shared": false,
+        "timeout": 300,
+        "tries": 10000,
+        "version": 0,
+    ]
+    assertTrue(FingerprintLoginPolicy.isStockPolicy(stockAdmin, target: .admin), "stock admin recognized")
+    assertTrue(!FingerprintLoginPolicy.isStockPolicy(sampleStockPolicy(), target: .admin), "screensaver stock not admin stock")
+
+    do {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let backup = dir.appendingPathComponent("admin-original.plist")
+        let store = MemoryAuthorizationDBStore([FingerprintLoginPolicy.adminRight: stockAdmin])
+        let policy = FingerprintLoginPolicy(store: store, target: .admin, backupURL: backup, expectedOwnerUID: uid)
+
+        assertTrue((try! policy.run(.enableAdmin)) == .enabled, "admin enable succeeds")
+        assertTrue(FingerprintLoginPolicy.isOurPolicy(store.rights[FingerprintLoginPolicy.adminRight]!, target: .admin), "active admin rule is ours")
+        assertTrue(FingerprintLoginPolicy.boolValue(store.rights[FingerprintLoginPolicy.adminRight]!["allow-root"]) == true, "allow-root preserved on admin rule")
+        let adminMechs = store.rights[FingerprintLoginPolicy.adminFingerprint]!["mechanisms"] as? [String]
+        assertTrue(adminMechs == ["ShengFingerprint:admin-ui", "ShengFingerprint:admin,privileged"], "admin uses admin-ui + admin,privileged")
+        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.adminFallback]!, target: .admin), "admin fallback preserves stock")
+        assertTrue(pathExistsLstat(backup), "admin backup created")
+
+        let wBefore = store.writeCount
+        assertTrue((try! policy.run(.enableAdmin)) == .unchanged && store.writeCount == wBefore, "repeat admin enable is no-op")
+
+        assertTrue((try! policy.run(.disableAdmin)) == .restoredFromBackup, "admin disable restores from valid backup")
+        let restored = store.rights[FingerprintLoginPolicy.adminRight]!
+        assertTrue(FingerprintLoginPolicy.isStockPolicy(restored, target: .admin), "restored admin is stock")
+        assertTrue(restored["comment"] as? String == "Stock admin (roundtrip)", "original admin metadata preserved")
+        assertTrue(!pathExistsLstat(backup), "admin backup removed after restore")
+
+        // Missing admin backup falls back to stockAdminRule when fallback also missing
+        assertTrue((try! policy.run(.enableAdmin)) == .enabled, "admin re-enable succeeds")
+        _ = unlink(backup.path)
+        store.rights.removeValue(forKey: FingerprintLoginPolicy.adminFallback)
+        assertTrue((try! policy.run(.disableAdmin)) == .restoredStockDefault, "missing admin backup+fallback restores factory stock")
+        assertTrue(FingerprintLoginPolicy.isStockPolicy(store.rights[FingerprintLoginPolicy.adminRight]!, target: .admin), "factory admin stock valid")
+
+        // Custom admin rule is never modified
+        let customAdmin: [String: Any] = ["class": "user", "group": "wheel", "authenticate-user": true]
+        store.rights[FingerprintLoginPolicy.adminRight] = customAdmin
+        let wCustom = store.writeCount
+        assertTrue((try! policy.run(.disableAdmin)) == .unchanged && store.writeCount == wCustom, "custom admin untouched on disable")
+        var adminThrew = false
+        do { _ = try policy.run(.enableAdmin) } catch { adminThrew = true }
+        assertTrue(adminThrew && store.writeCount == wCustom, "custom admin rejected on enable")
+    }
+
+    print("PASS login policy: screensaver + admin stock/backup/fallback/custom-rule/upgrade/rollback verified")
 }
