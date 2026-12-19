@@ -549,6 +549,18 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_rejected_count __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_reason __attribute__((weak_import));
+extern volatile uint64_t native_legacy_rej_surfaces[4] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_rej_surface[7] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_state[3] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_options[3] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_size[2] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_rej_rects[2][4] __attribute__((weak_import));
+extern char native_legacy_rej_class[32] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
@@ -1377,6 +1389,46 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       if (!armcpu_stats_row(ci, crow, sizeof crow)) break;
       DD_PUT(f_crow, crow);
     }
+  }
+  if (&native_legacy_swap_rejected_count && native_legacy_swap_rejected_count) {
+    static const char f_rej[] BL_DC_STR =
+      "[swap rejected] acc=%u rej=%u r=%u st=%x/%x/%x op=%x/%x/%x wh=%ux%u s=%llx/%llx/%llx/%llx cls=%.24s\n";
+    static const char f_rej2[] BL_DC_STR =
+      "[swap rejected 2] rect0=%u,%u,%u,%u rect1=%u,%u,%u,%u surf=%llux%llu fmt=%08llx planes=%llu stride=%llu alloc=%llu len=%llu\n";
+    DD_PUT(f_rej,
+           &native_legacy_swap_accepted_count ? native_legacy_swap_accepted_count : 0u,
+           native_legacy_swap_rejected_count,
+           &native_legacy_rej_reason ? native_legacy_rej_reason : 0u,
+           &native_legacy_rej_state ? native_legacy_rej_state[0] : 0u,
+           &native_legacy_rej_state ? native_legacy_rej_state[1] : 0u,
+           &native_legacy_rej_state ? native_legacy_rej_state[2] : 0u,
+           &native_legacy_rej_options ? native_legacy_rej_options[0] : 0u,
+           &native_legacy_rej_options ? native_legacy_rej_options[1] : 0u,
+           &native_legacy_rej_options ? native_legacy_rej_options[2] : 0u,
+           &native_legacy_rej_size ? native_legacy_rej_size[0] : 0u,
+           &native_legacy_rej_size ? native_legacy_rej_size[1] : 0u,
+           &native_legacy_rej_surfaces ? (unsigned long long)native_legacy_rej_surfaces[0] : 0ull,
+           &native_legacy_rej_surfaces ? (unsigned long long)native_legacy_rej_surfaces[1] : 0ull,
+           &native_legacy_rej_surfaces ? (unsigned long long)native_legacy_rej_surfaces[2] : 0ull,
+           &native_legacy_rej_surfaces ? (unsigned long long)native_legacy_rej_surfaces[3] : 0ull,
+           &native_legacy_rej_class ? native_legacy_rej_class : "");
+    if (&native_legacy_rej_rects && &native_legacy_rej_surface) {
+      DD_PUT(f_rej2,
+             native_legacy_rej_rects[0][0], native_legacy_rej_rects[0][1], native_legacy_rej_rects[0][2], native_legacy_rej_rects[0][3],
+             native_legacy_rej_rects[1][0], native_legacy_rej_rects[1][1], native_legacy_rej_rects[1][2], native_legacy_rej_rects[1][3],
+             (unsigned long long)native_legacy_rej_surface[0], (unsigned long long)native_legacy_rej_surface[1],
+             (unsigned long long)native_legacy_rej_surface[2], (unsigned long long)native_legacy_rej_surface[3],
+             (unsigned long long)native_legacy_rej_surface[4], (unsigned long long)native_legacy_rej_surface[5],
+             (unsigned long long)native_legacy_rej_surface[6]);
+    }
+  }
+  if (&native_backlight_stats) {
+    static const char f_bl[] BL_DC_STR =
+      "[backlight] st=%d req=%d lvl=%d a=%d b=%d xerr=%d irq=%x last=%x mode=%d to=%d done=%d\n";
+    DD_PUT(f_bl, native_backlight_stats[0], native_backlight_stats[1], native_backlight_stats[2],
+           native_backlight_stats[3], native_backlight_stats[4], native_backlight_stats[5],
+           native_backlight_stats[6], &native_backlight_request ? (unsigned)native_backlight_request[5] : 0u,
+           native_backlight_stats[12], native_backlight_stats[13], native_backlight_stats[15]);
   }
   if (&native_backlight_bl_en) {
     static const char f_blen[] BL_DC_STR =

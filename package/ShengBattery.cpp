@@ -125,12 +125,19 @@ class ShengBattery : public IOPMPowerSource {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
-    volatile uint32_t wakePending = 0;
+    volatile uint32_t wakePending = 0, systemSleeping = 0;
 
     static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
         ShengBattery *self = static_cast<ShengBattery *>(target);
         if (!self || !self->inbox) return kIOReturnSuccess;
-        if (message == kIOMessageSystemHasPoweredOn) {
+        if (message == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&self->systemSleeping, 1u, __ATOMIC_RELEASE);
+            self->inbox->interruptOccurred(nullptr, nullptr, 0);
+        } else if (message == kIOMessageSystemWillNotSleep) {
+            __atomic_store_n(&self->systemSleeping, 0u, __ATOMIC_RELEASE);
+            self->inbox->interruptOccurred(nullptr, nullptr, 0);
+        } else if (message == kIOMessageSystemHasPoweredOn) {
+            __atomic_store_n(&self->systemSleeping, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
@@ -229,8 +236,16 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
+            const bool panelOff = (&native_legacy_panel_off &&
+                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            const bool sleeping = __atomic_load_n(&systemSleeping, __ATOMIC_ACQUIRE) != 0;
+#else
+            const bool sleeping = false;
+#endif
+            const int bypassAllowed = (thermalBypassEnabled && !panelOff && !sleeping) ? 1 : 0;
             limit = sheng_battery_thermal_bypass_update(
-                &thermalBypassActive, thermalBypassEnabled ? 1 : 0, userLimit,
+                &thermalBypassActive, bypassAllowed, userLimit,
                 (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1, maxSocMc);
         } else {
             thermalBypassActive = 0u;
@@ -666,6 +681,14 @@ public:
         uint32_t thermalBypass = 1;
         PE_parse_boot_argn(kArgThermalBypass, &thermalBypass, sizeof thermalBypass);
         thermalBypassEnabled = thermalBypass != 0;
+        static const char kArgChargeLimit[] SHENG_BAT_DC = "charge-limit";
+        uint32_t chargeLimit = 0;
+        if (PE_parse_boot_argn(kArgChargeLimit, &chargeLimit, sizeof chargeLimit) &&
+            sheng_power_charge_limit_valid(chargeLimit) && chargeLimit != SHENG_CHARGE_LIMIT_OFF &&
+            &sheng_charge_limit_pct &&
+            __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_store_n(&sheng_charge_limit_pct, chargeLimit, __ATOMIC_RELEASE);
+        }
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
