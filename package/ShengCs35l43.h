@@ -21,6 +21,7 @@ extern "C" {
 #define CS35_REFCLK_INPUT 0x0002C04u
 #define CS35_GLOBAL_SAMPLE_RATE 0x0002C0Cu
 #define CS35_FS_MON_0 0x0002D10u
+#define CS35_VBST_CTL_2 0x0003804u
 #define CS35_BST_IPK_CTL 0x0003808u
 #define CS35_BST_RSVD_1 0x0003850u
 #define CS35_ASP_ENABLES1 0x0004800u
@@ -47,7 +48,10 @@ extern "C" {
 #define CS35_EINT1_ERRORS 0x1c400000u   /* DC watchdog, amplifier, temperature, boost short */
 
 #define CS35_AMPS 6
-#define CS35_GAIN_DB 18u                 /* the board's playback gain */
+#define CS35_GAIN_DB 18u                 /* the board's playback gain (+18.5 dB) */
+#define CS35_LEGACY_TWEETER_GAIN_DB 12u  /* -6 dB protective trim without Halo 2.5 kHz crossover */
+#define CS35_AMP_GAIN_ZC (1u << 10)      /* zero-cross gain update (SharkyWOA 1:1) */
+#define CS35_AMP_HPF_EN (1u << 15)       /* amplifier DC high-pass filter enable (SharkyWOA 1:1) */
 
 enum {Cs35Write = 1, Cs35Update = 2, Cs35Read = 3, Cs35DelayMs = 4};
 typedef struct {uint8_t op; uint32_t reg, mask, value;} Cs35Step;
@@ -56,6 +60,7 @@ typedef struct {uint8_t op; uint32_t reg, mask, value;} Cs35Step;
  * (EINT1 then EINT2) and acknowledge it. Each returns the step count and writes at most CS35_MAX_STEPS steps. */
 #define CS35_MAX_STEPS 64
 unsigned cs35_init_program(Cs35Step *out, unsigned slot);
+unsigned cs35_init_program_amp(Cs35Step *out, unsigned slot, unsigned amp);
 /* Stock four-channel backend: DSP_A, 24-bit words in 32-bit slots. This
  * configures a muted receiver only. HALO loading and qualified start are
  * separate operations. RX2 positions 4..7 are preserved from the stock mixer;
@@ -67,6 +72,8 @@ unsigned cs35_power_down_program(Cs35Step *out);
 unsigned cs35_status_program(Cs35Step *out);
 /* The slot an amplifier plays (index 0-2 on SE5 = top right/high/left, 3-5 on SE0 = bottom). */
 static inline unsigned cs35_slot(unsigned amp) {return amp < 3 ? 0u : 1u;}
+/* Tweeters (TLH = bus0@0x41 = idx 1, BLH = bus1@0x40 = idx 3) match SharkyWOA's speaker map. */
+static inline int cs35_is_tweeter(unsigned amp) {return amp == 1u || amp == 3u;}
 
 /* The runner. */
 typedef struct {

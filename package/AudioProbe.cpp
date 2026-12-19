@@ -32,6 +32,7 @@ extern "C" {
 #include "ShengAudioOob.h"
 #include "ShengCs35l43.h"
 #include "ShengCs35Halo.h"
+#include "ShengStockFallbackEq.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
 #include "SmmuBypass.h"
@@ -201,6 +202,7 @@ struct Audio {
     bool micHardwareReady;
     uint32_t micGraphMask, inputRecoveryAttempts;
     Cs35HaloRuntime *ampRuntime;
+    ShengFbEqState legacyEq;
     uint32_t recoveryAttempts;
     uint64_t ampProgress;
     uint64_t outputProgress, inputProgress, outputRetry, inputRetry;
@@ -782,7 +784,7 @@ bool setupAmps() {
     int32_t found = 0;
     for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
         const unsigned n = native_stock_audio.available ?
-            cs35_stock_amp_program(steps, &native_stock_audio.amps[amp]) : cs35_init_program(steps, cs35_slot(amp));
+            cs35_stock_amp_program(steps, &native_stock_audio.amps[amp]) : cs35_init_program_amp(steps, cs35_slot(amp), amp);
         if (!n || !runProgram(amp, steps, n, run) || !run.reads[0] || run.reads[0] == UINT32_MAX) continue;
         native_audio_amps[amp][0] = run.reads[0];
         native_audio_amps[amp][1] = run.reads[1];
@@ -973,6 +975,9 @@ bool submit(uint64_t n) {
         memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
         if (head < kPeriodFrames) memcpy(dst + head * kChannels, gAudio.out, (kPeriodFrames - head) * kChannels * 2);
     }
+    if (!gAudio.stockGraphs && !gAudio.tone && !gAudio.priming) {
+        sheng_fb_eq_process(&gAudio.legacyEq, dst, kPeriodFrames);
+    }
     if (!gAudio.tone && !gAudio.priming) {
         memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
         if (head < kPeriodFrames) memset(gAudio.out, 0, (kPeriodFrames - head) * kChannels * 2);
@@ -1101,7 +1106,7 @@ void stopOutput() {
     // A timeout leaves DMA ownership unknown. Do not reuse these slots on this boot.
     if (!stopped) {gAudio.playback.poisoned = 1; gAudio.outputBlocked = true;}
     if (failed && gAudio.stockGraphs) gAudio.outputBlocked = true;
-    if (!gAudio.stockGraphs) powerDownAmps();
+    if (!gAudio.stockGraphs) { powerDownAmps(); sheng_fb_eq_reset(&gAudio.legacyEq); }
     gAudio.outputRetry = nowMs() + 1000;
     gAudio.outputFault = false;
     __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);

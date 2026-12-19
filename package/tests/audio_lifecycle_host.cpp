@@ -10,6 +10,7 @@
 #include "ShengCs35l43.h"
 #include "ShengStockAudio.h"
 #include "ShengCs35Halo.h"
+#include "ShengStockFallbackEq.h"
 #include "ShengAudioOob.h"
 #include "ShengAudioAbi.h"
 static unsigned checks;
@@ -71,6 +72,7 @@ static struct {
     ArStream playback,capture;
     ArOobLease configuration;
     Cs35HaloRuntime ampRuntime[CS35_AMPS];
+    ShengFbEqState legacyEq;
 } gAudio;
 static ShengStockAudio descriptor;
 #define native_stock_audio descriptor
