@@ -502,6 +502,13 @@ command = "python3 scripts/check-display-standby-host.py"
 revision = "18528b19301b88071755c40ad6858134e26632ca"
 result = "Wired sheng_touch_post_display_wake() TDDI recovery verifying fw_info and advancing THP frames after display wake, reloading touch firmware with SPI waits disarmed and resetting touch core via nvt_touch_reset() when stalled, and exporting [touch] wake counters. TouchProbe.cpp compiles cleanly with XNU flags and -Werror against upstream ShengNovatekTouch and ShengHidInput."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-fingerprint-app.py"
+command = "python3 scripts/check-fingerprint-app-host.py && python3 scripts/build-fingerprint-app.py /tmp/fp-pr-verify"
+revision = "5caed94aed8c202467da9b9cd1eff56462c7e9f5"
+result = "Moved fingerprint settings UI to System Settings PreferencePane (/Library/PreferencePanes/ShengFingerprint.prefPane), dropped legacy sudo PAM module, and added SFAuthorizationPluginView lock/admin auth plugin with single-use tickets while preserving UNIXNU_PAGE_SIZE codesign support. Host build, strict codesign, and all fingerprint host tests PASS. Not run on hardware."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
@@ -1620,6 +1627,13 @@ reference = "package/BootLog.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "log format check (126 IOLog calls) and brace balance check"
 result = "Added weak_import native_dpu9_stats[8] [dpu9] telemetry row to BootLog.c (__DATA_CONST,__const format). Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-fingerprint-app-host.py"
+revision = "5caed94aed8c202467da9b9cd1eff56462c7e9f5"
+command = "python3 scripts/check-fingerprint-app-host.py && python3 scripts/check-log-formats.py"
+result = "Updated fingerprint_authorization_host.c, fingerprint_ipc_host.swift, and fingerprint_login_policy_host.swift for System Settings PreferencePane, SFAuthorizationPluginView lock/admin auth, UID-92 role isolation, and single-use ticket replay/expiry/symlink guards; all suites and 126 IOLog format checks PASS. Not run on hardware."
 
 [[area]]
 id = "arm64e-os"
