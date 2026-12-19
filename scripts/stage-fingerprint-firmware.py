@@ -27,14 +27,14 @@ for name, expected in manifest['files'].items():
         raise SystemExit(f'Fingerprint TA identity mismatch: {name}')
     verified[name] = data
 if missing:
-    if os.environ.get('UNIXNU_ALLOW_MISSING_FIRMWARE') == '1':
-        (a.output / 'report.json').write_text(json.dumps(dict(
-            staged=False, skipped_reason='proprietary fingerprint TAs not provided',
-            directory=manifest['prefix'], firmware_prefix=manifest['prefix'],
-            files=manifest['files']), indent=2) + '\n')
-        print(f'Skipped optional fingerprint TAs (missing {len(missing)} file(s); UNIXNU_ALLOW_MISSING_FIRMWARE=1)')
-        raise SystemExit(0)
-    raise SystemExit(f'Missing {missing[0]}: provide the stock signed TA from your sheng firmware dump; see scripts/fp/README.md')
+    if os.environ.get('UNIXNU_REQUIRE_FINGERPRINT_TA') == '1':
+        raise SystemExit(f'Missing {missing[0]}: provide the stock signed TA from your sheng firmware dump; see scripts/fp/README.md')
+    (a.output / 'report.json').write_text(json.dumps(dict(
+        staged=False, skipped_reason='proprietary fingerprint TAs not provided',
+        directory=manifest['prefix'], firmware_prefix=manifest['prefix'],
+        files=manifest['files']), indent=2) + '\n')
+    print(f'Skipped optional fingerprint TAs (missing {len(missing)} file(s)); supply fpcsheng.mbn and keymint.mbn from your dump to enable fingerprint auth (see scripts/fp/README.md)')
+    raise SystemExit(0)
 for name, data in verified.items():
     (out / name).write_bytes(data)
 (a.output / 'report.json').write_text(json.dumps(dict(
