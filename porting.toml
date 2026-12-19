@@ -343,6 +343,12 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "host"
+reference = "package/ShengDpu9Backend.cpp"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Aligned ShengDpu9Backend MDSS/SSPP UBWC 4.0/4.3 registers with ianchb/sm8550-mainline (MDSS+0x58 read-only version, MDSS+0x144/0x150/0x154 with readback rollback, SSPP FETCH_CONFIG/UBWC_STATIC_CTRL/FETCH_MODE/WZYX/PE_OVERRIDE/W1C), implemented UBWC companion/DPUQ hooks and hw.unixnu_dpu_ubwc_scanout sysctl, enabled dpu-ubwc=2 and log-display=1 on feat/ubwc-scanout-4, and verified 2-LM 3048x2032 UBWC4/linear/registry tests pass with ASan/UBSan."
+
+[[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
 result = "Added ThermalPolicy.h, ThermalProbe.{h,cpp}, ThermalLevel.{h,cpp}, and GpuPowerProbe.cpp to the board archive source_sha256 fingerprint; display pipelines unchanged."
