@@ -1461,7 +1461,7 @@ void governorThread(void *, wait_result_t) {
                 ? sheng_mem_bcm_effective_max_tier(
                       &memBcmCapSt, !gThermalLegacy ? 1 : 0, renderFraming ? 1 : 0, gpuBusyPm,
                       (gGameKneeEnabled && gameKneeActive) ? 1 : 0, pHotMc, gMemThermalActive,
-                      liveThermLevel, policy.mem_bcm_max_tier)
+                      effPressure, policy.mem_bcm_max_tier)
                 : sheng_game_knee_mem_bcm_max_tier(
                       (!gThermalLegacy && gGameKneeEnabled) ? 1 : 0, gameKneeActive ? 1 : 0,
                       policy.mem_bcm_max_tier);
