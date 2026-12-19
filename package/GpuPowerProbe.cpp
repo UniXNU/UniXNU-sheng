@@ -565,6 +565,18 @@ __attribute__((noinline)) int ringMmioGuarded(bool isWrite, uint32_t reg, uint32
 }
 extern "C" void boot_log_flush_now(void) __attribute__((weak));
 static volatile uint32_t gGpuIrqMasked;
+static volatile uint32_t gGpuIrqMaskLock;
+static inline boolean_t gpuIrqMaskLockAcquire() {
+    const boolean_t prev = ml_set_interrupts_enabled(FALSE);
+    while (__atomic_exchange_n(&gGpuIrqMaskLock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        __asm__ volatile("yield");
+    }
+    return prev;
+}
+static inline void gpuIrqMaskLockRelease(boolean_t prev) {
+    __atomic_store_n(&gGpuIrqMaskLock, 0u, __ATOMIC_RELEASE);
+    (void)ml_set_interrupts_enabled(prev);
+}
 static volatile uint32_t gGpuUserPublished;
 static inline void flushBootLogNow() {
     if (&boot_log_flush_now) boot_log_flush_now();
@@ -593,7 +605,7 @@ int preemptWrite(void *, uint32_t reg, uint32_t value) {
         uint32_t status = 0;
         if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(0x23b13), &status)) return 1;
         if (!(status & 2)) return 0;
-        gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x7u);
+        gmuWr(SHENG_GMU_REG_AHB_FENCE_STATUS_CLR, 0x2u);
         ringBarrier(nullptr);
         IODelay(10);
     }
@@ -1022,15 +1034,18 @@ static uint32_t gBlockedIrqStreak;
 static inline void unmaskGpuIrqPaired() {
     if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_ACQUIRE) == 0u) return;
     if (sheng_gpu_ifpc_gx_live_ready(&kIfpcOps, nullptr) != 0) return;
+    const boolean_t irqPrev = gpuIrqMaskLockAcquire();
     gBlockedIrqStreak = 0u;
-    if (__atomic_exchange_n(&gGpuIrqMasked, 0u, __ATOMIC_ACQ_REL) != 0u &&
-        gIrqAttached && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(332u, false);
+    if (__atomic_load_n(&gGpuIrqMasked, __ATOMIC_RELAXED) != 0u) {
+        __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
+        if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
     }
+    gpuIrqMaskLockRelease(irqPrev);
 }
 static void recordFaultIrqBlocked(uint32_t sentinel) {
     const uint32_t drops = native_gpu_ifpc[8] + 1u;
     native_gpu_ifpc[8] = drops;
+    const boolean_t irqPrev = gpuIrqMaskLockAcquire();
     const uint32_t streak = gBlockedIrqStreak + 1u;
     gBlockedIrqStreak = streak;
     if (streak >= 4u && armcpu_spi_mask) {
@@ -1039,6 +1054,7 @@ static void recordFaultIrqBlocked(uint32_t sentinel) {
         __atomic_store_n(&gGpuIrqMasked, 1u, __ATOMIC_RELEASE);
         (void)armcpu_spi_mask(332u, true);
     }
+    gpuIrqMaskLockRelease(irqPrev);
     if (!gFaultIrqEnabled || drops > 4u) return;
     uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
     gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
@@ -2323,9 +2339,13 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     if (gIfpc.lock) IOLockLock(gIfpc.lock);
     ifpcSetFlag(kIfpcFlagRecovering, false);
     if (gIfpc.lock) IOLockUnlock(gIfpc.lock);
-    gBlockedIrqStreak = 0u;
-    __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
-    if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
+    {
+        const boolean_t irqPrev = gpuIrqMaskLockAcquire();
+        gBlockedIrqStreak = 0u;
+        __atomic_store_n(&gGpuIrqMasked, 0u, __ATOMIC_RELEASE);
+        if (gIrqAttached && armcpu_spi_mask) (void)armcpu_spi_mask(332u, false);
+        gpuIrqMaskLockRelease(irqPrev);
+    }
     IOLog("[adreno recovery] gpuRestart done rbbm=%x c=%u\n", r[3], completed);
     flushBootLogNow();
     return kIOReturnSuccess;
