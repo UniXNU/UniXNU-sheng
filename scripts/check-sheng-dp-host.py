@@ -143,7 +143,7 @@ for marker in (
     'extCleanDcachePoC',
     'sheng_external_display_allocate',
     'native_legacy_ioav_color(2, 8, 0, 0, 0, 1,',
-    'native_legacy_background_only_state',
+    'extBackgroundOnlyState',
     'native_legacy_surface_bounds_bpp',
     'sheng_display_standby_wait_awake',
     'sheng_system_sleeping',
