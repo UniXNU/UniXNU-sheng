@@ -532,6 +532,13 @@ revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
 command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c && size"
 result = "Compiled cold audio graph/DSP-init files ShengAudioReach.c (-17724 B: 24736 -> 7012) and ShengCs35Halo.c (-1924 B: 8515 -> 6591) with -Oz, freeing 19648 B vs the 872 B (0x368) __PRELINK_TEXT shortfall in CI run 50539415963."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengPanelPower.h"
+revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
+command = "cc -std=c11 -Os -Wall -Wextra -Werror -c package/ShengRpmb.c && size -m && python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py"
+result = "Moved ShengPanelPower.h (704 B), ShengRpmb.c (512 B), GpuIfpc.h (296 B), ShengStockFallbackEq.h (140 B), and ShengDisplayStandby.h (48 B) read-only tables to __DATA_CONST,__const (-1700 B from __TEXT/__PRELINK_TEXT vs 872 B shortfall); display_standby_host (212x2) and panel_power_host (221x2) PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -772,6 +779,13 @@ result = "Switched ShengDp, ShengExternalDisplay, and FingerprintProbe to -Oz fo
 
 [[area.evidence]]
 kind = "host"
+reference = "package/ShengRpmb.c"
+revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
+command = "cc -std=c11 -Os -Wall -Wextra -Werror -c package/ShengRpmb.c && size -m"
+result = "Moved read_result_reg[512] (512 B) to __DATA_CONST,__const under __APPLE__ (verified via size -m); keyboard behavior unchanged."
+
+[[area.evidence]]
+kind = "host"
 reference = "scripts/build-gop-legacy-display-27.py"
 revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
 command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c"
@@ -940,6 +954,13 @@ reference = "package/GpuPowerProbe.cpp"
 revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
 command = "CI run 50521553106 archive-18 error log check + grep native_gpu_acd"
 result = "Removed undeclared native_gpu_acd[0] references in gpuRestart() (lines 2212 and 2259), leaving gVoteInputs.enable_acd as the single ACD flag source; fixes macOS 27.3 kernel compile break."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuIfpc.h"
+revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
+command = "cc -std=c11 -Os -Wall -Wextra -Werror (size -m section check)"
+result = "Moved ShengA740IfpcRegs (232 B) and ShengA740PwrupRegs (64 B) to __DATA_CONST,__const under __APPLE__ to free __PRELINK_TEXT; register lists unchanged."
 
 [[area]]
 id = "bluetooth"
@@ -1304,6 +1325,13 @@ revision = "532d4a8c1ac122cde7fe7522ac2d65428a5789eb"
 command = "python3 scripts/check-cs35l43-host.py && python3 scripts/check-audio-stock-host.py && python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-audio-enhancement-host.py && cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage package/tests/stock_fallback_eq_host.c"
 result = "Added SharkyWOA-aligned CS35L43 VBST_CTL_2/AMP_GAIN_ZC/AMP_HPF_EN on both routes, legacy-only -6 dB tweeter trim (amps 1/3), and legacy-only 7-stage Q5.27 biquad EQ + -2.16 dB pregain + softclip (ShengStockFallbackEq.h; stock AudioReach/Dolby DAP route is never double-EQ'd). All host suites PASS (cs35l43 1073, stock 321+59559, lifecycle 26635, enhancement, ASan/UBSan stock_fallback_eq)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengStockFallbackEq.h"
+revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
+command = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage package/tests/stock_fallback_eq_host.c"
+result = "Moved kShengFbEqStages (140 B) to __DATA_CONST,__const under __APPLE__ to free __PRELINK_TEXT; stock_fallback_eq_host ASan/UBSan PASS."
+
 [[area]]
 id = "power"
 status = "implemented"
@@ -1455,6 +1483,13 @@ reference = "package/GpuPowerProbe.cpp"
 revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
 command = "CI run 50521553106 archive-18 error log check + grep native_gpu_acd"
 result = "Removed undeclared native_gpu_acd[0] references in gpuRestart() (power area); gVoteInputs.enable_acd remains the single ACD state source."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengPanelPower.h"
+revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
+command = "python3 scripts/check-panel-power-host.py && python3 scripts/check-display-standby-host.py"
+result = "Moved ShengPanelPower.h (704 B) and ShengDisplayStandby.h (48 B) read-only tables to __DATA_CONST,__const under __APPLE__ to clear __PRELINK_TEXT; all host tests PASS."
 
 [[area]]
 id = "packaging"
