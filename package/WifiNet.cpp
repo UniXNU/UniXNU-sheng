@@ -1027,7 +1027,18 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (!gSleepRadioOff) return;
   gSleepRadioOff = false;
   sheng_wifi_sleep_stats[3] = 0;
-  if (gSleepM3 && wifiM3Available()) { nw_wifi_m3_request(0); sheng_wifi_wake(); }
+  if (gSleepM3 && wifiM3Available()) {
+    nw_wifi_m3_request(0);
+    int state = NW_M3_BUSY;
+    // Wait for M3 exit (m3_run(0) only returns AWAKE or < 0) before queueing power-on,
+    // so nw_mainline_run() cannot run nw_cfg80211_set_power(true) while still in M3.
+    for (unsigned ms = 0; ms < 8000 && ((state = nw_wifi_m3_state()) == NW_M3_BUSY || state == NW_M3_SUSPENDED); ms += 10) {
+      sheng_wifi_wake();
+      IOSleep(10);
+    }
+    sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+    log(6, "wifi-net: woke from M3 (m3 %d)", state);
+  }
   gSleepM3 = false;
   if (!gPower) return;
   log(6, "wifi-net: radio on after sleep");
