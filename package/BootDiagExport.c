@@ -668,7 +668,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 

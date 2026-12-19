@@ -308,9 +308,12 @@ int main() {
     }
     assert(native_aks_ring_seq == 0);
 
-    /* Device handle -3 on 17 -> Success (0); user handle -501 on 17 and 160 -> tracked in 0..255 + ring; 1000 -> overflow. */
+    /* Device handle -3 and systemKeychain handle -6 on 17 -> Success (0, non-user); user handle -501 on 17 and 160 -> tracked in 0..255 + ring; 1000 -> overflow. */
     native_aks_call(17, 0);
     native_aks_call_detail(17, 1, static_cast<uint64_t>(static_cast<int64_t>(-3)), 0);
+
+    native_aks_call(17, 0);
+    native_aks_call_detail(17, 1, static_cast<uint64_t>(static_cast<int64_t>(-6)), 0);
 
     g_mock_pid = 602;
     native_aks_call(17, static_cast<int32_t>(0xe00002f0u));
@@ -323,21 +326,22 @@ int main() {
     native_aks_call_detail(1000, 1, static_cast<uint64_t>(static_cast<int64_t>(-501)), static_cast<int32_t>(0xe00002c7u));
 
     assert(native_aks_opens == 1);
-    assert(native_aks_calls == 44);
+    assert(native_aks_calls == 45);
     assert(native_aks_user_calls == 2);
     assert(native_aks_overflow_calls == 1);
     assert(native_aks_last_overflow_sel == 1000);
     assert(native_aks_sel_count[10] == 40);
-    assert(native_aks_sel_count[17] == 2 && native_aks_user_sel_count[17] == 1);
+    assert(native_aks_sel_count[17] == 3 && native_aks_user_sel_count[17] == 1);
     assert(native_aks_user_sel_rc[17] == static_cast<int32_t>(0xe00002f0u));
     assert(native_aks_sel_count[160] == 1);
-    assert(native_aks_ring_seq == 4);
+    assert(native_aks_ring_seq == 5);
     assert(native_aks_ring[0].pid == 515 && native_aks_ring[0].selector == 17 && native_aks_ring[0].in0_i32 == -3);
-    assert(native_aks_ring[1].pid == 602 && native_aks_ring[1].selector == 17 && native_aks_ring[1].in0_i32 == -501);
-    assert(native_aks_ring[2].selector == 160 && native_aks_ring[2].in_count == 0);
-    assert(native_aks_ring[3].selector == 1000 && native_aks_ring[3].in0_i32 == -501);
-    assert(strstr(boot_progress_ext[0], "AKS opens=1 calls=44") == boot_progress_ext[0]);
-    assert(strstr(boot_progress_ext[1], "17:2e") != nullptr);
+    assert(native_aks_ring[1].pid == 515 && native_aks_ring[1].selector == 17 && native_aks_ring[1].in0_i32 == -6);
+    assert(native_aks_ring[2].pid == 602 && native_aks_ring[2].selector == 17 && native_aks_ring[2].in0_i32 == -501);
+    assert(native_aks_ring[3].selector == 160 && native_aks_ring[3].in_count == 0);
+    assert(native_aks_ring[4].selector == 1000 && native_aks_ring[4].in0_i32 == -501);
+    assert(strstr(boot_progress_ext[0], "AKS opens=1 calls=45") == boot_progress_ext[0]);
+    assert(strstr(boot_progress_ext[1], "17:3e") != nullptr);
     return 0;
 }
 ''')
