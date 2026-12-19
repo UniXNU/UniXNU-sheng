@@ -72,6 +72,7 @@ void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((we
 void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_external_display_active;
 
 IOService *sheng_external_display_allocate(void);
 void sheng_ext_display_stats(uint32_t out[12]);
@@ -984,6 +985,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 return;
             }
             connected = true;
+            __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
             gExtStats[1] = activeWidth;
             gExtStats[2] = activeHeight;
@@ -997,6 +999,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             armFallbackVsync();
         } else {
             connected = false;
+            __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
             gExtStats[0] = 0;
             if (vsyncFallbackTimer) vsyncFallbackTimer->cancelTimeout();
             if (fenceTimer) fenceTimer->cancelTimeout();

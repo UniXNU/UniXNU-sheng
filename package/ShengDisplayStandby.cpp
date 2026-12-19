@@ -30,6 +30,9 @@ int sheng_panel_power_needs_init(void);
 int sheng_panel_power_off(void);
 int sheng_panel_power_on(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes), void *ctx);
 extern volatile uint32_t sheng_system_sleeping;                    // ShengSleep.cpp (same board archive)
+// External DP display active flag consumed by ArmCpu, CpuFreqProbe, ThermalProbe, and GpuPowerProbe
+// for clamshell guards; updated by ShengExternalDisplay on plug/unplug (linked on both macOS and iPadOS).
+volatile uint32_t native_external_display_active = 0u;
 }
 
 static inline void cleanDmaLine(const void *va) {

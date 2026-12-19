@@ -511,6 +511,13 @@ revision = "79050c5f68a13b9298a4f7f9e1bc7bc17ad03f3d"
 command = "python3 scripts/check-sheng-dp-host.py"
 result = "Added protectionBits() override returning 0 in ShengExternalDisplay under NATIVE_LEGACY_PROTECTION_BITS (matching GopFramebuffer#18 and fixing CI run 50528747055 unbound slot 367 PAC check); sheng_dp_host PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDisplayStandby.cpp"
+revision = "d3ce90488831742d5972b7f464331c01e55b9d13"
+command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-sheng-dp-host.py"
+result = "Defined native_external_display_active = 0u in ShengDisplayStandby.cpp and updated it atomically on plug/unplug in ShengExternalDisplay.cpp (fixes CI run 50532258598 final kernel link error); display_standby_host and sheng_dp_host PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
