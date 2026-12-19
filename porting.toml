@@ -497,6 +497,13 @@ revision = "532d4a8c1ac122cde7fe7522ac2d65428a5789eb"
 command = "python3 scripts/check-audio-lifecycle-host.py"
 result = "Added ShengStockFallbackEq.h to the build-gop-legacy-display-27.py source list; display driver logic unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "da8e0a0622ea40bb23a1025b550e8cdf23471a97"
+command = "python3 scripts/check-sheng-dp-host.py"
+result = "Replaced undeclared native_legacy_background_only_state() call in ShengExternalDisplay.cpp:1329 with local extBackgroundOnlyState() helper (CI run 50525077005 archive-18 fix; avoids colliding with future GopFramebuffer headers); sheng_dp_host PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1917,6 +1924,13 @@ reference = "scripts/check-gpu-power-host.py"
 revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
 command = "python3 scripts/check-gpu-power-host.py (needle check)"
 result = "Dropped undeclared native_gpu_acd[0] != 0 string assertion from check-gpu-power-host.py to match GpuPowerProbe.cpp; gVoteInputs.enable_acd != 0u assertion remains."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-sheng-dp-host.py"
+revision = "da8e0a0622ea40bb23a1025b550e8cdf23471a97"
+command = "python3 scripts/check-sheng-dp-host.py"
+result = "Updated ShengExternalDisplay marker assertion in check-sheng-dp-host.py to extBackgroundOnlyState; all checks PASS."
 
 [[area]]
 id = "arm64e-os"

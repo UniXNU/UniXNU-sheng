@@ -105,6 +105,14 @@ inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x42475241u && planes == 0u) || (fmt == 0x26424741u && planes <= 1u);
 }
 
+// Solid background-only swap: bit 31 updated & disabled, no active layer bits, no unknown bits
+// (local helper to avoid depending on unmerged GopFramebuffer NativeLegacyRequest.h changes).
+inline int extBackgroundOnlyState(uint32_t updated, uint32_t disabled, uint32_t background) {
+    const uint32_t known = 0x8000000fU;
+    if (((updated | disabled) & ~known) || (updated & ~disabled)) return 0;
+    return (updated & 0x80000000U) != 0U && (disabled & 0x80000000U) != 0U && background != 0U;
+}
+
 inline bool extIsHalf(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x52476841u && planes == 0u);
 }
@@ -1326,7 +1334,7 @@ public:
                 if (!surfaces[1] && !surfaces[2] && !surfaces[3] && width && height && optsOk &&
                     word(kRequestDims) == width && word(kRequestDims + 4) == height &&
                     (native_legacy_blank_state(bm0, bm1, bm2) ||
-                     native_legacy_background_only_state(bm0, bm1, bm2))) {
+                     extBackgroundOnlyState(bm0, bm1, bm2))) {
                     reason = 0;
                     accepted = true;
                 }
