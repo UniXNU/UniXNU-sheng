@@ -1175,6 +1175,11 @@ public:
 
     bool isMainDisplay() override { return false; }
 
+#if defined(NATIVE_LEGACY_PROTECTION_BITS) && NATIVE_LEGACY_PROTECTION_BITS
+    // Match GopFramebuffer#18: advertise no hardware DCP content protection on external DP.
+    uint64_t protectionBits() override { return 0; }
+#endif
+
     bool getRefreshAttributes(uint64_t *words, bool fixed) override {
         if (!IOMobileFramebufferLegacy::getRefreshAttributes(words, fixed) || !words) return false;
         const uint32_t hz = vsyncHz ? vsyncHz : 60u;

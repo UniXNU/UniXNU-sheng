@@ -504,6 +504,13 @@ revision = "da8e0a0622ea40bb23a1025b550e8cdf23471a97"
 command = "python3 scripts/check-sheng-dp-host.py"
 result = "Replaced undeclared native_legacy_background_only_state() call in ShengExternalDisplay.cpp:1329 with local extBackgroundOnlyState() helper (CI run 50525077005 archive-18 fix; avoids colliding with future GopFramebuffer headers); sheng_dp_host PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "79050c5f68a13b9298a4f7f9e1bc7bc17ad03f3d"
+command = "python3 scripts/check-sheng-dp-host.py"
+result = "Added protectionBits() override returning 0 in ShengExternalDisplay under NATIVE_LEGACY_PROTECTION_BITS (matching GopFramebuffer#18 and fixing CI run 50528747055 unbound slot 367 PAC check); sheng_dp_host PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
