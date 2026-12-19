@@ -355,6 +355,13 @@ command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined
 result = "Aligned ShengDpu9Backend MDSS/SSPP UBWC 4.0/4.3 registers with ianchb/sm8550-mainline (MDSS+0x58 read-only version, MDSS+0x144/0x150/0x154 with readback rollback, SSPP FETCH_CONFIG/UBWC_STATIC_CTRL/FETCH_MODE/WZYX/PE_OVERRIDE/W1C), implemented UBWC companion/DPUQ hooks and hw.unixnu_dpu_ubwc_scanout sysctl, enabled dpu-ubwc=2 and log-display=1 on feat/ubwc-scanout-4, and verified 2-LM 3048x2032 UBWC4/linear/registry tests pass with ASan/UBSan."
 
 [[area.evidence]]
+kind = "host"
+reference = "package/ShengDpu9Backend.cpp"
+revision = "20bb0d66bab45f3422a4d53db56dab0e6ef01028"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Hardware log (253 s, 5322/5325 UBWC flips) showed held for the GPU 0 / fence waits 0 and uerr=1049 (last=ff0001) only during active GPU writes because dpu9QuerySurfaceFences returned ready without calling GPU fences, and MDSS_UBWC_CTRL_2 was set to 3 instead of UBWC 4.0 tag 2. Delegated querySurfaceFences to GopFramebuffer OPT-E1 (native_adreno_surface_fence), set ctrl2=2 per sm8550-mainline ubwc_4_0_hbb16, and set kSsppSrcImgSize to full source dimensions. Host ASan/UBSan test PASS."
+
+[[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
 result = "Added ThermalPolicy.h, ThermalProbe.{h,cpp}, ThermalLevel.{h,cpp}, and GpuPowerProbe.cpp to the board archive source_sha256 fingerprint; display pipelines unchanged."
