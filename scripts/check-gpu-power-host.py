@@ -134,5 +134,16 @@ hb_sleep = probe.index('sheng_system_sleeping', hb_start)
 if not (hb_start < hb_sleep < hb_mmio):
     raise SystemExit('FAIL: heartbeat() must gate on sheng_system_sleeping before any GMU/GPU MMIO')
 
+rst_start = probe.index('IOReturn gpuRestart(')
+rst_eval = probe.index('sheng_gpu_ifpc_evaluate_restart(', rst_start)
+rst_gate_expr = probe[rst_start:rst_eval]
+for needle in ('ifpcFlag(kIfpcFlagWanted)', 'ifpcFlag(kIfpcFlagEnabled)',
+               'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u',
+               'native_gpu_acd[0] != 0'):
+    if needle not in rst_gate_expr:
+        raise SystemExit(f'FAIL: gpuRestart() liveGmuBlocksSwReset missing {needle!r}')
+if 'gGpuHfiReady' in rst_gate_expr:
+    raise SystemExit('FAIL: gpuRestart() must not unconditionally block RBBM_SW_RESET_CMD on gGpuHfiReady when gpu-ifpc=0 gpu-acd=0')
+
 print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, and runtime DCVS wiring')
 
