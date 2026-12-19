@@ -334,6 +334,13 @@ revision = "5d8fedb97a1834db292fdc8f2b09b95c2c9fdb2e"
 command = "configured macOS kernel build, production ABI audits and existing diagnostic host checks"
 result = "Storage startup exposes policy, APFS, class-registration, UFS, Data and log-writer checkpoints. The source compiled with the configured kernel records and the complete macOS kernel prelink passed."
 
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/ShengUfs/commit/7d6a27c5678887b490b0783ce63a3098197905ca"
+revision = "7d6a27c5678887b490b0783ce63a3098197905ca"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function -fsanitize=address,undefined tests/RootCommands.cpp"
+result = "Bumped drivers/ShengUfs to 7d6a27c5678887b490b0783ce63a3098197905ca (UniXNU/ShengUfs#22): streams PRDT directly into slot UCD and removes PRD recursion in hostRead4k/hostWrite4k/hostReadRuns (hostRead4k stack frame 1168 B -> 288 B). ASan/UBSan RootCommands tests PASS."
+
 [[area]]
 id = "display"
 status = "implemented"
