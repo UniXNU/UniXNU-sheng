@@ -525,6 +525,13 @@ revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
 command = "CI run 50535900651 prelink.log check"
 result = "Switched cold/init files ShengDp, ShengExternalDisplay, and FingerprintProbe from -Os to -Oz in build-gop-legacy-display-27.py to clear the 952 B (0x3b8) __PRELINK_TEXT overflow (0x1dbb08 vs 0x1db750) without touching hot paths."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
+command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c && size"
+result = "Compiled cold audio graph/DSP-init files ShengAudioReach.c (-17724 B: 24736 -> 7012) and ShengCs35Halo.c (-1924 B: 8515 -> 6591) with -Oz, freeing 19648 B vs the 872 B (0x368) __PRELINK_TEXT shortfall in CI run 50539415963."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -762,6 +769,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
 command = "CI run 50535900651 prelink.log check"
 result = "Switched ShengDp, ShengExternalDisplay, and FingerprintProbe to -Oz for __PRELINK_TEXT headroom; keyboard code unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
+command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c"
+result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB saved); keyboard code unchanged."
 
 [[area.evidence]]
 kind = "host"
@@ -1141,6 +1155,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
 command = "CI run 50535900651 prelink.log check"
 result = "Switched ShengDp, ShengExternalDisplay, and FingerprintProbe to -Oz for __PRELINK_TEXT headroom; USB code unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
+command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c"
+result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB saved); USB code unchanged."
 
 [[area]]
 id = "network"
