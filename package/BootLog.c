@@ -30,7 +30,7 @@ extern int vsnprintf(char *, size_t, const char *, va_list);
 static const char boot_log_touch_cost_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch cost] irq armed=%u n=%u spurious=%u | wakes=%u peeks=%u stale=%u bad=%u reads=%u frames=%u | ms peek=%u read=%u process=%u";
 static const char boot_log_cpu_gov_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu gov] d0 changes=%u mhz=%u busy=%u%% | d1 changes=%u mhz=%u busy=%u%% | d2 changes=%u mhz=%u busy=%u%% | boosts=%u frame=%u/%uw";
 static const char boot_log_cpu_ramp_format[] __attribute__((section("__DATA_CONST,__const"))) = "[cpu ramp] 10s windows 90%% busy/below top vote, run %% of vote: d0 %u/%u %u%% | d1 %u/%u %u%% | d2 %u/%u %u%%";
-static const char boot_log_touch_spi_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch spi] wait=%u attach=%x irqs=%u slept=%u by irq=%u by deadline=%u polled after wake mean=%uus max=%uus";
+static const char boot_log_touch_spi_format[] __attribute__((section("__DATA_CONST,__const"))) = "[touch spi] wait=%u attach=%x irqs=%u slept=%u by irq=%u by deadline=%u wait mean=%uus max=%uus";
 static const char boot_log_bluetooth_format[] __attribute__((section("__DATA_CONST,__const"))) = "[bluetooth] state=%llu error=%lld phase=%llu baud=%llu tx=%llu rx=%llu irq=%llu timeout=%llu sleep=%llu smmu=%llu/%llu fsr=%llx fw=%llx qup=%llx votes=%llx soc=%llx rompatch=%llx power=%llx owners=%llx";
 static const char boot_log_bluetooth_uart_format[] __attribute__((section("__DATA_CONST,__const"))) = "[bluetooth uart] fault=%llx/%llx/%llx/%llx malformed=%llu unmatched=%llu dma=%llu/%llu errors=%llu/%llu loop=%llx/%llx";
 static const char boot_log_bluetooth_ibs_format[] __attribute__((section("__DATA_CONST,__const"))) = "[bluetooth ibs] wake_ind=%llu wake_ack=%llu sleep_ind=%llu reverts=%llu refused=%llu unarmed=%llu cancel_timeouts=%llu wakes=%llu";
@@ -1851,9 +1851,6 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
                native_touch_doze[1], native_touch_doze[2], native_touch_doze[3]);
       at = put(out, at, cap, row, sizeof row);
     }
-    // The touch thread's wait during a frame read (TouchProbe.cpp SpiWait): mode (1 sleeping until the serial engine's interrupt,
-    // 2 not attached, 3 back to polling), the attach status, engine interrupts, transfers slept through, sleeps ended by the
-    // interrupt and by the deadline, then the time polled after the last wake of a transfer: mean and longest.
     if (&native_touch_spi_wait && native_touch_spi_wait[0]) {
       const volatile uint32_t *w = native_touch_spi_wait;
       snprintf(row, sizeof row, boot_log_touch_spi_format,

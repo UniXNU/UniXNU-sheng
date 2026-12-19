@@ -629,11 +629,13 @@ void resumeCover() {
 lid_clamshell gClamshell = LID_CLAMSHELL_INIT;   // the keyboard thread's only
 #endif
 }  // namespace
+extern "C" void sheng_touch_lid_changed(void) __attribute__((weak_import));
 extern "C" void sheng_backlight_lid(bool closed) __attribute__((weak_import));   // AppleARMBacklight.cpp
 namespace {
 
 void publishLid(bool closed, bool changed) {
     __atomic_store_n(&native_keyboard_lid_closed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+    if (changed && sheng_touch_lid_changed) sheng_touch_lid_changed();
     if (changed) IOLog("sheng keyboard: lid %s\n", closed ? "closed" : "open");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS's power manager follows the lid (LidClamshell.h): closed, WindowServer turns the built-in display off. The root domain

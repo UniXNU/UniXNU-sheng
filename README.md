@@ -31,7 +31,7 @@ and iPadOS 17 (`--os 17`) from one branch.
 | `dts/sheng.dts` | Memory map, CPU selection, display, and peripheral DTS |
 | `patches/` | Board kernel patches (`xnu-12377/series` for OS 27, `xnu/series` for OS 17) |
 | `proprietary-files.txt` | Pinned vendor firmware hashes (extracted locally, never committed) |
-| `package/` | Board probes, SM8550 DPU 9.0 backend, Focus Pen, keyboard cover, fingerprint, audio, battery, and diagnostics |
+| `package/` | Board probes, SM8550 DPU 9.0 backend, keyboard cover, fingerprint, audio, battery, and diagnostics |
 | `hal/` | macOS CoreAudio AudioServerPlugIn (`ShengAudioPlugIn`) |
 | `scripts/` | Build, packaging, firmware staging, and host regression scripts |
 
@@ -40,8 +40,8 @@ and iPadOS 17 (`--os 17`) from one branch.
 This repository carries the board driver submodules:
 
 - `drivers/ShengUfs` (UFS storage, RPMB transfer, WriteBooster, 16K-safe DPU SMMU)
-- `drivers/ShengHidInput` (HID touch, pen, buttons, and Consumer Control power/volume keys)
-- `drivers/ShengNovatekTouch` (NT36532E TDDI touch and Focus Pen transport)
+- `drivers/ShengHidInput` (HID touch, buttons, and Consumer Control power/volume keys)
+- `drivers/ShengNovatekTouch` (NT36532E TDDI finger touch)
 - `drivers/ShengPreflight` (UEFI preflight checks)
 - `drivers/Ath12kWifi` (WCN7850 Wi-Fi PCIe/MHI/net stack)
 - `drivers/QcaBluetooth` (WCN7850 Bluetooth UART14/HCI stack)
@@ -62,17 +62,30 @@ CoreAudio HAL), `AppleKeyStoreState`, `SoftwareAES`, `VerifiedRoot`, and `Sm8550
 
 ## Building and Packaging
 
-Run `scripts/package.sh` from this repository:
+> [!WARNING]
+> **Default Account & Password**: When `UNIXNU_LAB_PASSWORD` is not set in GitHub Secrets, CI creates the local administrator account `unixnu` with the public default password **`password`**, skips Setup Assistant (OOBE), and enables auto-login. **Change this password immediately after your first login.**
+
+Forking and running `.github/workflows/package.yml` works **with zero required secrets**:
+
+- `unique_chip_id` (optional input / `UNIXNU_UNIQUE_CHIP_ID` secret): defaults to public `00000001`. On macOS 27.3, `aks-data-identity=2` generates and persists a unique per-device AKS identity in `/private/var/.unixnu-aks-identity-v1` on first boot. Set the input or secret to give a device its own Wi-Fi/Bluetooth MAC and platform seed.
+- `data_size_gib` (optional input): overrides `[payload.runtime] data_gib` (default `215` GiB) for the initial Data volume.
+- `init_data` (default `true`): creates a new installation Data seed automatically when no cached seed exists, and preserves the cached seed on subsequent runs.
+- `header_version = 4` with `embed_ramdisk_in_kernel = true`: produces HyperOS 3 ABL-compatible Android boot header v4 images (`boot-8gb.img`, `boot-12gb.img`, `boot-16gb.img`).
+
+Run `scripts/package.sh` locally from this repository:
 
 ```sh
-# macOS 27.3 (default 16K/4K hybrid + NativeMetal)
-UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os macos --uefi ../uefi-sheng
+# macOS 27.3 (default 16K/4K hybrid + NativeMetal + v4 header)
+scripts/package.sh --os macos --uefi ../uefi-sheng
 
 # iPadOS 27 (default 16K/4K hybrid + NativeMetal + pure-kernel NativeIOA2Audio)
-UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 27 --uefi ../uefi-sheng
+scripts/package.sh --os 27 --uefi ../uefi-sheng
 
 # Optional 4 KiB CPU build for macOS 27.3 or iPadOS 27
-UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os macos --page-size 4k --uefi ../uefi-sheng
+scripts/package.sh --os macos --page-size 4k --uefi ../uefi-sheng
+
+# Custom Data volume size and optional platform seed
+UNIXNU_DATA_GIB=128 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os macos --init-data --uefi ../uefi-sheng
 
 # Dry run or preflight check without building
 scripts/package.sh --os macos --dry-run
@@ -84,10 +97,11 @@ Key options:
 - `--os macos|27|26|17`: selects the OS profile (`macos` aliases `macos-27`).
 - `--page-size 16k|4k`: selects 16 KiB CPU + 4 KiB GPU hybrid (default for `macos`/`27`) or 4 KiB CPU.
 - `--gpu-backend native|m2v`: selects `NativeMetal` (default) or legacy `metal2vulkan`.
+- `--ram 8gb|12gb|16gb|all`: selects the UEFI RAM memory-map target (default `8gb`).
 - `--unixnu <path>`: overrides the `UniXNU` checkout path (or set `UNIXNU_ROOT`).
 - `--uefi <path>`: path to `uefi-sheng`.
 - `--init-data`: creates a new installation Data seed if none exists.
-- `--skip-extract`: skips `extract-files.py` and allows missing optional proprietary video/devauth/fingerprint firmware in clean OSS CI.
+- `--skip-extract`: skips `extract-files.py` (do not use for full hardware packages; Touch/Keyboard/Video/Auth firmware are fetched automatically via `proprietary-files.txt`).
 
 Outputs are written under `<UniXNU>/out/sheng/<os_profile>/<config>/`:
 `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho`, and `package.manifest.json`.

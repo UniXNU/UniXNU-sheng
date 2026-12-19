@@ -15,6 +15,11 @@
 
 // Physical windows from the sheng devicetree (spmi@c400000 reg, reg-names core/chnls/obsrvr/cnfg).
 enum {SpmiCore = 0xc400000, SpmiCoreSize = 0x3000, SpmiObsrvr = 0xc440000, SpmiChnls = 0xc500000, SpmiCnfg = 0xc42d000, SpmiCnfgSize = 0x4000};
+static uint64_t boot_reset_page_size(void) {return (uint64_t)PAGE_SIZE;}
+static uint64_t boot_reset_page_round(uint64_t size) {
+  const uint64_t mask = boot_reset_page_size() - 1u;
+  return (size + mask) & ~mask;
+}
 enum {PsciVersion = 0x84000000u, PsciFeatures = 0x8400000au, PsciSystemReset = 0x84000009u, PsciSystemReset2_32 = 0x84000012u,
       PsciSystemReset2_64 = 0xc4000012u};
 
@@ -67,32 +72,39 @@ static volatile uint32_t *map(uint64_t phys, uint64_t size) {return (volatile ui
 struct reset_maps {
   struct br_arbiter a;
   struct br_found f;
-  volatile uint32_t *obs, *chn;
-  uint64_t obs_size, chn_size;
+  volatile uint32_t *core_map, *cnfg_map, *obs, *chn;
+  uint64_t core_size, cnfg_size, obs_size, chn_size;
   int find;   // br_find's result, -1 before it ran
 };
 static void unmap_all(struct reset_maps *m) {
-  if (m->a.core) ml_io_unmap((vm_offset_t)m->a.core, SpmiCoreSize);
-  if (m->a.cnfg) ml_io_unmap((vm_offset_t)m->a.cnfg, SpmiCnfgSize);
+  if (m->core_map) ml_io_unmap((vm_offset_t)m->core_map, (vm_size_t)m->core_size);
+  if (m->cnfg_map) ml_io_unmap((vm_offset_t)m->cnfg_map, (vm_size_t)m->cnfg_size);
   if (m->obs) ml_io_unmap((vm_offset_t)m->obs, (vm_size_t)m->obs_size);
   if (m->chn) ml_io_unmap((vm_offset_t)m->chn, (vm_size_t)m->chn_size);
   memset(m, 0, sizeof *m);
 }
 // Maps the arbiter, finds the SDAM's APID and maps its observer (and, when asked, read/write) channels. 0 = ready.
 static int open_maps(struct reset_maps *m, int want_write) {
+  const uint64_t mask = boot_reset_page_size() - 1u;
+  const uint64_t cnfg_off = (uint64_t)SpmiCnfg & mask;
+  const uint64_t cnfg_base = (uint64_t)SpmiCnfg & ~mask;
   memset(m, 0, sizeof *m);
   m->find = -1;
   m->a.ee = 0;   // qcom,ee = <0>
-  m->a.core = map(SpmiCore, SpmiCoreSize);
-  m->a.cnfg = map(SpmiCnfg, SpmiCnfgSize);
-  if (!m->a.core || !m->a.cnfg) return 1;
+  m->core_size = boot_reset_page_round(SpmiCoreSize);
+  m->cnfg_size = boot_reset_page_round(cnfg_off + SpmiCnfgSize);
+  m->core_map = map(SpmiCore, m->core_size);
+  m->cnfg_map = map(cnfg_base, m->cnfg_size);
+  if (!m->core_map || !m->cnfg_map) return 1;
+  m->a.core = m->core_map;
+  m->a.cnfg = (volatile uint32_t *)((volatile uint8_t *)m->cnfg_map + cnfg_off);
   m->find = br_find(&m->a, &m->f);
   if (m->find) return 2;
-  m->obs_size = ((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1) + 0xfff) & ~0xfffull;
+  m->obs_size = boot_reset_page_round((uint64_t)BR_OBS_APID_STRIDE * ((uint64_t)m->f.apid + 1));
   m->obs = map(SpmiObsrvr, m->obs_size);
   if (!m->obs) return 3;
   if (want_write) {
-    m->chn_size = (uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1);
+    m->chn_size = boot_reset_page_round((uint64_t)BR_CHNL_APID_STRIDE * ((uint64_t)m->f.apid + 1));
     m->chn = map(SpmiChnls, m->chn_size);
     if (!m->chn) return 4;
   }
