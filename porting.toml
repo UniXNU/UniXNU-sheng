@@ -518,6 +518,13 @@ revision = "d3ce90488831742d5972b7f464331c01e55b9d13"
 command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-sheng-dp-host.py"
 result = "Defined native_external_display_active = 0u in ShengDisplayStandby.cpp and updated it atomically on plug/unplug in ShengExternalDisplay.cpp (fixes CI run 50532258598 final kernel link error); display_standby_host and sheng_dp_host PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
+command = "CI run 50535900651 prelink.log check"
+result = "Switched cold/init files ShengDp, ShengExternalDisplay, and FingerprintProbe from -Os to -Oz in build-gop-legacy-display-27.py to clear the 952 B (0x3b8) __PRELINK_TEXT overflow (0x1dbb08 vs 0x1db750) without touching hot paths."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -748,6 +755,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "532d4a8c1ac122cde7fe7522ac2d65428a5789eb"
 command = "python3 scripts/check-audio-lifecycle-host.py"
 result = "Added ShengStockFallbackEq.h to the build-gop-legacy-display-27.py source list; keyboard code and tests unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
+command = "CI run 50535900651 prelink.log check"
+result = "Switched ShengDp, ShengExternalDisplay, and FingerprintProbe to -Oz for __PRELINK_TEXT headroom; keyboard code unchanged."
 
 [[area.evidence]]
 kind = "host"
@@ -1120,6 +1134,13 @@ reference = "https://github.com/UniXNU/QcomDwc3/commit/094920db1ce8348b079add904
 revision = "094920db1ce8348b079add904d037b815867c1b3"
 command = "git update-index --cacheinfo 160000,094920db1ce8348b079add904d037b815867c1b3,drivers/QcomDwc3"
 result = "Bumped drivers/QcomDwc3 to 094920db1ce8348b079add904d037b815867c1b3 (UniXNU/QcomDwc3#3): PS5169/QMP COM DP Alt-Mode coordination hooks and XDCI HS keepalive."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "ca91e778aaa515d71e99b7241ad47c3a5bb5ff87"
+command = "CI run 50535900651 prelink.log check"
+result = "Switched ShengDp, ShengExternalDisplay, and FingerprintProbe to -Oz for __PRELINK_TEXT headroom; USB code unchanged."
 
 [[area]]
 id = "network"
