@@ -89,6 +89,7 @@ volatile int32_t native_thermal_now[8];
 volatile uint32_t native_thermal_lmh[3][8];
 volatile uint32_t sheng_system_sleeping;
 volatile uint32_t native_legacy_panel_off;
+volatile uint32_t native_external_display_active;
 volatile uint32_t sheng_thermal_pressure_level;
 volatile uint32_t sheng_power_mode;
 volatile uint32_t sheng_sched_low_power;
@@ -2645,6 +2646,7 @@ static int panelOffParkTest() {
         configure(4, 0, 0, 1, 95, 88);
         sheng_power_mode = SHENG_PM_AUTO;
         native_legacy_panel_off = 1;
+        native_external_display_active = 0;
         sheng_thermal_pressure_level = 0;
         sheng_system_sleeping = 0;
         gHostGpuRenderActive.store(false, std::memory_order_relaxed);
@@ -2730,6 +2732,32 @@ static int panelOffParkTest() {
     catch (const StopSampler &) {}
     CHECK(gParkEvents.empty());
     CHECK(lineFor(snapshot(), "version=").find("rec_mask=0xff panel_park=0") != std::string::npos);
+
+    // 4. Clamshell mode (internal panel off, external DP display active):
+    //    must report panel_off=0, never park big/prime cores (rec_mask=0xff), keep DDR BCM unclamped,
+    //    and once external display sleeps/unplugs (native_external_display_active=0), park normally.
+    setup(-1);
+    native_legacy_panel_off = 1;
+    native_external_display_active = 1;
+    gBusySchedule.assign(14, {10, 10, 10, 10, 10, 10, 10, 10});
+    gSleepCalls = 0;
+    size_t clamshellEvents = 0;
+    std::string clamshellSnap;
+    gOnSleepStep = [&](size_t step) {
+        if (step == 6) {
+            clamshellEvents = gParkEvents.size();
+            clamshellSnap = snapshot();
+            native_external_display_active = 0;
+        }
+    };
+    try { governorThread(nullptr, 0); CHECK(false); }
+    catch (const StopSampler &) {}
+    gOnSleepStep = nullptr;
+    CHECK(clamshellEvents == 0u);
+    CHECK(lineFor(clamshellSnap, "version=").find("panel_off=0") != std::string::npos);
+    CHECK(lineFor(clamshellSnap, "version=").find("rec_mask=0xff") != std::string::npos);
+    CHECK(gParkEvents == (std::vector<std::string>{"spi:1", "rec:0x7", "psci:0xf8"}));
+    native_external_display_active = 0;
 
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
