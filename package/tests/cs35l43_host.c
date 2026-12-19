@@ -63,7 +63,9 @@ int main(void)
     CHECK(m.reg[CS35_ASP_DATA_CONTROL5 / 4] == 16 && m.reg[CS35_GLOBAL_SAMPLE_RATE / 4] == 3);
     CHECK(m.reg[CS35_REFCLK_INPUT / 4] == (0x1bu << 5 | 0x10u));   /* closed loop, enabled, bit clock */
     CHECK(m.reg[CS35_DACPCM1_INPUT / 4] == 0x08 && m.reg[CS35_ASP_FRAME_CONTROL5 / 4] == 1);
-    CHECK(m.reg[CS35_AMP_GAIN / 4] == ((0x233u & ~0x3e0u) | 18u << 5) && (m.reg[CS35_AMP_CTRL / 4] & 7) == 4);
+    CHECK(m.reg[CS35_AMP_GAIN / 4] == ((0x233u & ~0x3e0u) | CS35_AMP_GAIN_ZC | 18u << 5) &&
+          (m.reg[CS35_AMP_CTRL / 4] & (CS35_AMP_HPF_EN | 7u)) == (CS35_AMP_HPF_EN | 4u));
+    CHECK((m.reg[CS35_VBST_CTL_2 / 4] & 0x04u) == 0u);
     CHECK(m.reg[CS35_BST_IPK_CTL / 4] == 0x40 && m.reg[CS35_FS_MON_0 / 4] == (71u | 115u << 12));
     CHECK(m.reg[CS35_IRQ1_MASK_1 / 4] == 0xffffffffu && (m.reg[CS35_BLOCK_ENABLES2 / 4] & 0x1000u));
     CHECK((m.reg[CS35_VPBR_CONFIG / 4] & 0x00ffff1fu) == (5u << 12 | 3u << 8 | 8u));
@@ -95,6 +97,19 @@ int main(void)
     CHECK(m.waits == 2 && m.reg[CS35_GLOBAL_ENABLES / 4] == 0 && !(m.reg[CS35_BLOCK_ENABLES / 4] & 1) && m.reg[0x2084 / 4] == 0x000f1aa3u);
 
     CHECK(cs35_slot(0) == 0 && cs35_slot(2) == 0 && cs35_slot(3) == 1 && cs35_slot(5) == 1);
+    CHECK(!cs35_is_tweeter(0) && cs35_is_tweeter(1) && !cs35_is_tweeter(2) && cs35_is_tweeter(3) && !cs35_is_tweeter(4) && !cs35_is_tweeter(5));
+    for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
+        memset(&m, 0, sizeof m);
+        m.reg[CS35_VBST_CTL_2 / 4] = 0x04u;
+        n = cs35_init_program_amp(steps, cs35_slot(amp), amp);
+        CHECK(n > 10 && n <= CS35_MAX_STEPS);
+        cs35_run_start(&r, steps, n);
+        play(&m, &r);
+        const unsigned expect_gain = cs35_is_tweeter(amp) ? CS35_LEGACY_TWEETER_GAIN_DB : CS35_GAIN_DB;
+        CHECK((m.reg[CS35_VBST_CTL_2 / 4] & 0x04u) == 0u);
+        CHECK((m.reg[CS35_AMP_GAIN / 4] & (CS35_AMP_GAIN_ZC | 0x3e0u)) == (CS35_AMP_GAIN_ZC | (expect_gain << 5)));
+        CHECK((m.reg[CS35_AMP_CTRL / 4] & (CS35_AMP_HPF_EN | 7u)) == (CS35_AMP_HPF_EN | 4u));
+    }
     printf("PASS cs35l43: %u checks\n", checks);
     return 0;
 }

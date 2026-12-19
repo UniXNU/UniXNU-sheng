@@ -21,8 +21,9 @@ static void board_init(P *program)
     w(&p, CS35_IRQ1_MASK_3, 0xffffffffu);
     /* DC input watchdog on, threshold 1. */
     u(&p, CS35_ALIVE_DCIN_WD, 0x7fu, 1u << 1 | 1u);
-    /* Board values: 4 A boost inductor peak current, SDOUT high impedance when unused, GPIO2 push-pull active low, brownout
-     * protection (threshold 8, attack volume 5, maximum attenuation 3). */
+    /* Board values: Class-H boost default (LIM_EN=0), 4 A boost inductor peak current, SDOUT high impedance when unused,
+     * GPIO2 push-pull active low, brownout protection (threshold 8, attack volume 5, maximum attenuation 3). */
+    u(&p, CS35_VBST_CTL_2, 0x04u, 0u);
     u(&p, CS35_BST_IPK_CTL, 0x7fu, (4000u - 1600u) / 50u + 0x10u);
     u(&p, CS35_ASP_CONTROL3, 0x3u, 0x3u);
     u(&p, CS35_GPIO_PAD_CONTROL, 0x07000000u, 4u << 24);
@@ -31,7 +32,7 @@ static void board_init(P *program)
     *program = p;
 }
 
-unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+unsigned cs35_init_program_amp(Cs35Step *out, unsigned slot, unsigned amp)
 {
     P p = {out, 0};
     board_init(&p);
@@ -47,12 +48,18 @@ unsigned cs35_init_program(Cs35Step *out, unsigned slot)
     u(&p, CS35_REFCLK_INPUT, 0x800u, 0);
     u(&p, CS35_REFCLK_INPUT, 0x10u, 0x10u);
     w(&p, CS35_FS_MON_0, 71u | 115u << 12);
-    /* The amplifier plays ASP RX1 directly; this amplifier's slot; gain; 4 ms soft ramp. */
+    /* The amplifier plays ASP RX1 directly; this amplifier's slot; gain with ZC (tweeters -6 dB without Halo crossover); HPF + 4 ms ramp. */
+    const unsigned gain = cs35_is_tweeter(amp) ? CS35_LEGACY_TWEETER_GAIN_DB : CS35_GAIN_DB;
     u(&p, CS35_DACPCM1_INPUT, 0x3fu, 0x08u);
     u(&p, CS35_ASP_FRAME_CONTROL5, 0x3fu, slot);
-    u(&p, CS35_AMP_GAIN, 0x3e0u, CS35_GAIN_DB << 5);
-    u(&p, CS35_AMP_CTRL, 0x7u, 4u);
+    u(&p, CS35_AMP_GAIN, CS35_AMP_GAIN_ZC | 0x3e0u, CS35_AMP_GAIN_ZC | (gain << 5));
+    u(&p, CS35_AMP_CTRL, CS35_AMP_HPF_EN | 0x7u, CS35_AMP_HPF_EN | 4u);
     return p.n;
+}
+
+unsigned cs35_init_program(Cs35Step *out, unsigned slot)
+{
+    return cs35_init_program_amp(out, slot, 0u);
 }
 
 unsigned cs35_stock_transport_program(Cs35Step *out, unsigned rx1, unsigned rx2, unsigned gain)
@@ -83,8 +90,8 @@ unsigned cs35_stock_transport_program(Cs35Step *out, unsigned rx1, unsigned rx2,
     const uint32_t sources[] = {0x08u, 0x09u, 0x29u, 0x19u, 0x18u, 0x28u};
     for (unsigned i = 0; i < 6; ++i) w(&p, 0x4c40u + 4u * i, sources[i]);
     u(&p, CS35_ASP_FRAME_CONTROL5, 0x3f3fu, rx1 | rx2 << 8);
-    u(&p, CS35_AMP_GAIN, 0x3e0u, gain << 5);
-    u(&p, CS35_AMP_CTRL, 7u, 4);
+    u(&p, CS35_AMP_GAIN, CS35_AMP_GAIN_ZC | 0x3e0u, CS35_AMP_GAIN_ZC | (gain << 5));
+    u(&p, CS35_AMP_CTRL, CS35_AMP_HPF_EN | 7u, CS35_AMP_HPF_EN | 4u);
     return p.n;
 }
 
