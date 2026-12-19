@@ -532,6 +532,7 @@ int QcomIrisDeviceAllocate(uint64_t bytes, QcomIrisBuffer *b)
     if (!memory) {refused(1, 0); return -ENOMEM;}
     if (const IOReturn wired = memory->prepare(); wired != kIOReturnSuccess) {refused(2, (int)wired); memory->release(); return -ENOMEM;}
     bzero(memory->getBytesNoCopy(), (size_t)bytes);
+    cleanToPoc(memory->getBytesNoCopy(), (size_t)bytes);
     uint32_t iova = 0;
     const int rc = mapPrepared(memory, 0, bytes, 4096, &iova);
     if (rc) {refused(3, rc); memory->complete(); memory->release(); return rc;}
@@ -639,6 +640,7 @@ bool start()
             region, ((UINT64_C(1) << v.mmu.arena.config.output_bits) - 1) & ~UINT64_C(4095));
         if (!memory || memory->prepare() != kIOReturnSuccess) {if (memory) memory->release(); fail(StQueues, -ENOMEM); return false;}
         bzero(memory->getBytesNoCopy(), region);
+        cleanToPoc(memory->getBytesNoCopy(), region);
         uint32_t iova = 0;
         const int rc = mapPrepared(memory, 0, region, 1u << 20, &iova);
         if (rc) {memory->complete(); memory->release(); fail(StQueues, rc); return false;}

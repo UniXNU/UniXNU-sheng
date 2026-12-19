@@ -338,6 +338,7 @@ extern volatile uint32_t native_gpu_dcvs_log_count __attribute__((weak_import));
 extern volatile uint32_t native_gop_wait_reasons[4] __attribute__((weak_import));
 extern _Bool native_legacy_phase1_snapshot(uint64_t *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
@@ -2127,6 +2128,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       n += snprintf(row + n, sizeof row - (size_t)n, boot_log_direct_scanout_flips_format,
                     d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]);
     }
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (log_display_on && &native_dpu9_stats && native_dpu9_stats[0] != 0) {
+    static const char dpu9_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+      "[dpu9] reg=%d pres=%d fast=%d full=%d lat=%d hbb=%d err=%d dcs=%d";
+    char row[140];
+    const volatile int32_t *s = native_dpu9_stats;
+    snprintf(row, sizeof row, dpu9_fmt, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
     at = put(out, at, cap, row, sizeof row);
   }
   // The centre pixel of the last sampled half-float frame, in thousandths (1000 = 1.0): a known grey shown there tells whether the compositor

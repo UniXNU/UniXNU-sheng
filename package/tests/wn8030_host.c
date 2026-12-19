@@ -274,8 +274,13 @@ int main(int argc, char **argv)
         r[20] = 3;
         /* wn8030_touchpad_report counts what it is given, before it changes anything. */
         const struct wn8030_census before = native_keyboard_census;
-        CHECK(wn8030_touchpad_report(r, o) == 1 && native_keyboard_census.reports == before.reports + 1 &&
+        /* Default wn8030_keep_lone_contact == 1 promotes a single unconfident contact instead of lifting it. */
+        CHECK(wn8030_keep_lone_contact == 1);
+        CHECK(wn8030_touchpad_report(r, o) == 0 && (o[2] & 4u) && native_keyboard_census.reports == before.reports + 1 &&
               native_keyboard_census.palms[0] == before.palms[0] + 1);
+        wn8030_keep_lone_contact = 0;
+        CHECK(wn8030_touchpad_report(r, o) == 1 && !(o[2] & 3u));
+        wn8030_keep_lone_contact = 1;
 #undef CONTACT
     }
     /* Authentication commands: the control layout with 0x4f as frame byte 2. */

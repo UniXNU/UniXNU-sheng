@@ -15,6 +15,7 @@ parser.add_argument('target',choices=('ios27','macos27'))
 parser.add_argument('--os-root',type=Path,required=True)
 parser.add_argument('--component',type=Path,help='resolved QcaBluetooth checkout')
 parser.add_argument('--firmware-source',type=Path,default=root/'.cache/firmware/qca')
+parser.add_argument('--pagesize',choices=('4096','16384'),default=os.environ.get('UNIXNU_PAGE_SIZE','16384'))
 args=parser.parse_args()
 out=args.output.resolve();out.mkdir(parents=True,exist_ok=True)
 (out/'report.json').unlink(missing_ok=True)
@@ -23,7 +24,8 @@ if not (component/'include/qbt.h').is_file():
     parser.error('QcaBluetooth module directory missing: '+str(component))
 userland=out/'userland'
 subprocess.run([sys.executable,component/'tools/build-userland.py',userland,
-                '--bluetoothd',args.os_root/'usr/sbin/bluetoothd','--os',args.target],check=True)
+                '--bluetoothd',args.os_root/'usr/sbin/bluetoothd','--os',args.target,
+                '--pagesize',args.pagesize],check=True)
 subprocess.run([sys.executable,root/'scripts/stage-bluetooth-firmware.py',out,
                 '--source',args.firmware_source,'--fetch'],check=True)
 firmware=json.loads((out/'bluetooth-firmware.json').read_text())

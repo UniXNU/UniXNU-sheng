@@ -211,15 +211,19 @@ void ledThread(void *, wait_result_t)
 
         if (__atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE) != seenSeq) continue;
 
-        uint64_t deadline = 0;
-        // Poll faster while waiting for PMRootDomain sleep notifier; 2 s fallback afterward.
+        // Poll only while waiting for PMRootDomain sleep notifier; afterward sleep until explicitly woken.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const uint32_t waitMs = (!sleepNotifier && notifierTries < 240u) ? 250u : 2000u;
+        const bool waitForever = sleepNotifier || notifierTries >= 240u;
 #else
-        const uint32_t waitMs = 2000u;
+        const bool waitForever = true;
 #endif
-        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
-        assert_wait_deadline(&gWakeEvent, THREAD_UNINT, deadline);
+        if (waitForever) {
+            assert_wait(&gWakeEvent, THREAD_UNINT);
+        } else {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(250u, kMillisecondScale, &deadline);
+            assert_wait_deadline(&gWakeEvent, THREAD_UNINT, deadline);
+        }
         if (__atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE) != seenSeq) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
