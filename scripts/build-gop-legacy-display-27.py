@@ -578,10 +578,10 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('AudioProbe', audio_extra),
                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
-                    ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Os',)),
+                    ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
-                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ()),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
                     # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
                     *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
@@ -977,7 +977,7 @@ if MACOS:
     # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
     ext_obj = OUT / 'ShengExternalDisplay.o'
     compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
-                ('-Os', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
+                ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
     ext_raw = ext_obj.read_bytes()
     ext_found = object_symbols(ext_raw)
     ext_vt = '__ZTV20ShengExternalDisplay'
