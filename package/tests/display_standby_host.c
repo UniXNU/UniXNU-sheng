@@ -202,6 +202,8 @@ static void test_standby_fsm_and_formatter(void)
 static void test_vblank_constants(void)
 {
     CHECK(SHENG_DISP_MDSS_GIC_INTID == 115u);
+    CHECK(SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN == (1u << 24));
+    CHECK(SHENG_DISP_MDP_IRQ_INTF0_VSYNC == (1u << 25));
     CHECK(SHENG_DISP_MDP_IRQ_INTF1_VSYNC == (1u << 27));
 }
 

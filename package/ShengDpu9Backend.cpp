@@ -25,6 +25,8 @@
 #include "dpu/Sm8550Dpu9Color.h"
 #include "dpu/Sm8550Dpu9Sync.h"
 
+extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+
 #ifndef SHENG_DPU9_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -331,7 +333,8 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
             }
         }
     }
-    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, true, true, plan);
+    const bool allowDma45 = !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active());
+    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, allowDma45, true, plan);
 }
 
 static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
