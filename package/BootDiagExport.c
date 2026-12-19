@@ -668,7 +668,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -702,6 +702,39 @@ static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
 static const char d_ufs_readv[] BDE_DC = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
+extern size_t sheng_dp_format_report(char *out, size_t capacity) __attribute__((weak_import));
+extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
+static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_format_report) return ENOTSUP;
+  const size_t capacity = 2048u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_dp_format_report(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD, link training, and EDID modes (dp=1/2/3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_status, "A", d_dp_status);
+
+static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_dp_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_dp_control(1, value);
+  return rc == -2 ? EINVAL : rc < 0 ? ENOTSUP : 0;
+}
+static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -809,6 +842,29 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+
+static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
+  int value = (ready && &native_dpu9_ubwc_mode)
+      ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)
+      : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  if (value && !ready) return ENOTSUP;
+  if (!&native_dpu9_ubwc_mode) return ENOTSUP;
+  __atomic_store_n(&native_dpu9_ubwc_mode, (int32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_dpu_ubwc_scanout[] BDE_DC = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu_ubwc_scanout, "I", d_dpu_ubwc_scanout);
+
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);

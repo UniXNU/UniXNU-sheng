@@ -58,8 +58,9 @@ uint32_t native_aks_lock_state(void) {
     }
     return (uint32_t)cached;
 }
-// On macOS, per-user bag handles (< -3) report kIOReturnNotFound by default so LocalAuthentication verifies the login
-// password via PAM/OpenDirectory; aks-user-notfound=0 disables this on macOS (and =1 enables it elsewhere).
+// On macOS, per-user bag handles (< -3 except AKSHandle.systemKeychain = -6) report kIOReturnNotFound by default so
+// LocalAuthentication verifies the login password via PAM/OpenDirectory; aks-user-notfound=0 disables this on macOS
+// (and =1 enables it elsewhere).
 int native_aks_per_user_not_found(void) {
     static int cached = -2;
     if (cached == -2) {
@@ -191,7 +192,7 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
     if (scalar_in_count >= 1) {
         uint32_t low = static_cast<uint32_t>(scalar_in0);
         memcpy(&bag, &low, sizeof bag);
-        if (bag < -3) {
+        if (bag < -3 && bag != -6) {
             __atomic_add_fetch(&native_aks_user_calls, 1u, __ATOMIC_RELAXED);
             if (selector < SHENG_AKS_DIAG_SELECTORS) {
                 __atomic_add_fetch(&native_aks_user_sel_count[selector], 1u, __ATOMIC_RELAXED);

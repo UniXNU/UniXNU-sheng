@@ -21,8 +21,13 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-I', str(PACKAGE), str(PACKAGE / 'tests' / 'gpu_llcc_host.cpp'), '-o', str(llcc_exe)], check=True)
     print(subprocess.run([str(llcc_exe)], check=True, capture_output=True, text=True).stdout.strip())
 
+    ifpc_exe = Path(tmp) / 'gpu_ifpc_host'
+    subprocess.run(['clang++', '-std=gnu++2b', '-Wall', '-Wextra', '-Werror', '-O2', '-g', '-fsanitize=address,undefined',
+                    '-pthread', '-I', str(PACKAGE), str(PACKAGE / 'tests' / 'gpu_ifpc_host.cpp'), '-o', str(ifpc_exe)], check=True)
+    print(subprocess.run([str(ifpc_exe)], check=True, capture_output=True, text=True).stdout.strip())
+
 # Verify GpuPowerProbe.cpp exports sleep quiesce, gates heartbeat MMIO during sleep, computes runtime DCVS config,
-# and wires SM8550 GPU LLCC + DCVS CPUSS cap rollback in __DATA_CONST,__const.
+# and wires SM8550 GPU LLCC + DCVS CPUSS cap rollback + IFPC/GMU safety guards in __DATA_CONST,__const.
 probe = (PACKAGE / 'GpuPowerProbe.cpp').read_text()
 required = [
     'extern "C" void sheng_gpu_sleep_quiesce(void)',
@@ -50,10 +55,18 @@ required = [
     'volatile uint32_t sheng_gpu_busy_pm;',
     '__atomic_store_n(&sheng_gpu_busy_pm, 0u, __ATOMIC_RELAXED);',
     'unsigned preempt = 1; PE_parse_boot_argn("gpu-preempt", &preempt, sizeof preempt);',
+    'sheng_gpu_ifpc_keepalive_acquire(',
+    'sheng_gpu_ifpc_keepalive_release(',
+    'sheng_gpu_ifpc_fenced_mmio(',
+    'sheng_gpu_ifpc_evaluate_restart(',
+    'SHENG_GPU_RESTART_ALLOW_SW_RESET',
 ]
 for needle in required:
     if needle not in probe:
         raise SystemExit(f'FAIL: GpuPowerProbe.cpp missing {needle!r}')
+for forbidden in ('gmuWr(SHENG_GMU_REG_KEEPALIVE', '(void)gmuSetOobGpuSet()', 'restoreIfpc'):
+    if forbidden in probe:
+        raise SystemExit(f'FAIL: GpuPowerProbe.cpp must not contain unsafe IFPC pattern {forbidden!r}')
 
 export = (PACKAGE / 'BootDiagExport.c').read_text()
 for needle in ('extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));',
@@ -120,6 +133,17 @@ hb_mmio = probe.index('gColdDevice.io.read32', hb_start)
 hb_sleep = probe.index('sheng_system_sleeping', hb_start)
 if not (hb_start < hb_sleep < hb_mmio):
     raise SystemExit('FAIL: heartbeat() must gate on sheng_system_sleeping before any GMU/GPU MMIO')
+
+rst_start = probe.index('IOReturn gpuRestart(')
+rst_eval = probe.index('sheng_gpu_ifpc_evaluate_restart(', rst_start)
+rst_gate_expr = probe[rst_start:rst_eval]
+for needle in ('ifpcFlag(kIfpcFlagWanted)', 'ifpcFlag(kIfpcFlagEnabled)',
+               'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u',
+               'native_gpu_acd[0] != 0'):
+    if needle not in rst_gate_expr:
+        raise SystemExit(f'FAIL: gpuRestart() liveGmuBlocksSwReset missing {needle!r}')
+if 'gGpuHfiReady' in rst_gate_expr:
+    raise SystemExit('FAIL: gpuRestart() must not unconditionally block RBBM_SW_RESET_CMD on gGpuHfiReady when gpu-ifpc=0 gpu-acd=0')
 
 print('PASS: GpuPowerProbe sleep quiesce, heartbeat MMIO gating, GPU LLCC, gpu-preempt=1, gop-timed-present=1, and runtime DCVS wiring')
 

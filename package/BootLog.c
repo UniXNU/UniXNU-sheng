@@ -339,6 +339,8 @@ extern volatile uint32_t native_gop_wait_reasons[4] __attribute__((weak_import))
 extern _Bool native_legacy_phase1_snapshot(uint64_t *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
@@ -561,6 +563,8 @@ static uint8_t *boot_log_buffer;   // LogMsgBlocks blocks: the message buffer, t
 static uint8_t *boot_log_panic_buffer;   // LogMsgBlocks blocks for boot_log_panic_flush, which must not touch the writer's buffer
 static uint8_t *boot_log_msg_ring;   // LogMsgBlocks blocks: the medium's message area as the writer last left it (stream ring)
 static struct boot_log_header *volatile boot_log_live;   // the writer's header once its window is open
+static IOLock *writer_lock;
+static uint8_t *flush_hdr_block;
 static IOLock *checkpoint_lock;
 static char *checkpoint_buffer;
 static uint64_t checkpoint_sequence, checkpoint_role_sequence[2];
@@ -2137,6 +2141,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile int32_t *s = native_dpu9_stats;
     snprintf(row, sizeof row, dpu9_fmt, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
     at = put(out, at, cap, row, sizeof row);
+    if (&native_dpu9_ubwc_diag) {
+      static const char dpu9_ubwc_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u";
+      const volatile uint32_t *u = native_dpu9_ubwc_diag;
+      const int32_t m = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
+      snprintf(row, sizeof row, dpu9_ubwc_fmt, m, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // The centre pixel of the last sampled half-float frame, in thousandths (1000 = 1.0): a known grey shown there tells whether the compositor
   // writes linear or encoded values (sRGB 128 is 216 linear and 502 encoded).
@@ -3142,7 +3154,11 @@ static void writer(void *arg, wait_result_t result) {
     // Text slot, then the message buffer, then the header that makes both visible. The new kernel messages are taken into the stream
     // ring first, so the slot's diag rows see them; the ring reaches the medium after the slot.
     LOG_AT("message stream");
-    if (boot_log_msg_ring) msg_stream_round(&h.msg_resyncs);
+    if (boot_log_msg_ring) {
+      if (writer_lock) IOLockLock(writer_lock);
+      msg_stream_round(&h.msg_resyncs);
+      if (writer_lock) IOLockUnlock(writer_lock);
+    }
     LOG_AT("compose");
     memset(boot_log_buffer, 0, LogSlotBlocks * LogBlock);
     // diag=1 writes the normal rows too (the same groups, the same UFS writes per round as without it) plus its own: the head line's
@@ -3178,6 +3194,7 @@ static void writer(void *arg, wait_result_t result) {
       }
     }
     LOG_AT("ufs slot write");
+    if (writer_lock) IOLockLock(writer_lock);
     // The used blocks and the one holding the terminating NUL; the slot's later blocks keep an older text behind that NUL.
     uint32_t slot_used = (uint32_t)(text / LogBlock + 1);
     if (slot_used > LogSlotBlocks) slot_used = LogSlotBlocks;
@@ -3190,6 +3207,7 @@ static void writer(void *arg, wait_result_t result) {
       h.msg_mode = 0;
     } else {
       LOG_AT("ufs message write");
+      msg_stream_round(&h.msg_resyncs);
       ok &= msg_stream_write();
       // The header names only what is on the medium.
       const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock, head = msg_stream.written;
@@ -3204,6 +3222,7 @@ static void writer(void *arg, wait_result_t result) {
     h.export_generation = export_ready; h.export_bytes = export_ready_bytes; h.export_first = export_ready_first;
     h.diag_first = diag_first; h.diag_bytes = diag_bytes;
     IOLockUnlock(export_lock);
+    if (writer_lock) IOLockUnlock(writer_lock);
     LOG_AT("diag tick");
     if (diag == 1 && &boot_diag_shot_tick) boot_diag_shot_tick(now);
     LOG_AT("diag start");
@@ -3219,17 +3238,21 @@ static void writer(void *arg, wait_result_t result) {
       if (kernel_thread_start_priority(diag_thread, NULL, MINPRI_KERNEL, &diag) == KERN_SUCCESS) thread_deallocate(diag);
       else boot_diag_status = -10;
     }
-    h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state;
     // Every 30 rounds the GPT is read back; any change stops the writer for good.
     LOG_AT("gpt check");
-    if (&native_ufs_store_gpt_check && !(h.rounds % 30)) h.gpt_last = native_ufs_store_gpt_check();
+    uint32_t next_gpt = h.gpt_last;
+    if (&native_ufs_store_gpt_check && !((h.rounds + 1) % 30)) next_gpt = native_ufs_store_gpt_check();
     if (boot_log_panicked) return;
+    if (writer_lock) IOLockLock(writer_lock);
+    h.uptime_s = now; h.rounds = ++boot_log_rounds; h.state = boot_log_state; h.gpt_last = next_gpt;
+    if (boot_log_panicked) {if (writer_lock) IOLockUnlock(writer_lock); return;}
     memset(boot_log_buffer, 0, LogBlock);
     memcpy(boot_log_buffer, &h, sizeof h);
     LOG_AT("ufs header write");
     ok &= native_ufs_log_write(0, 1, boot_log_buffer);
     LOG_AT("ufs sync");
     ok &= native_ufs_log_sync();
+    if (writer_lock) IOLockUnlock(writer_lock);
     if (ok) hci_committed = hci_next;
     LOG_AT("autoreset");
     if (!ok) {boot_log_errors = ++errors;} else errors = 0;
@@ -3277,6 +3300,31 @@ static void writer(void *arg, wait_result_t result) {
     }
     IOSleep(sleep_ms);
   }
+}
+
+// Synchronously flushes any new kernel message-buffer bytes and an updated header to UFS while keeping state == 2 alive,
+// so hangcheck / stall / recovery breadcrumbs reach UFS before raw GX MMIO or bus reset can wedge the CPU.
+void boot_log_flush_now(void) {
+  if (boot_log_panicked || boot_log_state != 2 || ml_at_interrupt_context()) return;
+  struct boot_log_header *live = boot_log_live;
+  if (!live || !writer_lock || !flush_hdr_block || !boot_log_msg_ring || !&native_ufs_log_write || !&native_ufs_log_sync) return;
+  IOLockLock(writer_lock);
+  if (!boot_log_panicked && boot_log_state == 2) {
+    int ok = 1;
+    msg_stream_round(&live->msg_resyncs);
+    ok &= msg_stream_write();
+    const uint64_t cap = (uint64_t)LogMsgBlocks * LogBlock, head = msg_stream.written;
+    live->msg_mode = 1;
+    live->msg_head_lo = (uint32_t)head;
+    live->msg_head_hi = (uint32_t)(head >> 32);
+    live->msg_bytes = (uint32_t)(head < cap ? head : cap);
+    memset(flush_hdr_block, 0, LogBlock);
+    memcpy(flush_hdr_block, live, sizeof *live);
+    ok &= native_ufs_log_write(0, 1, flush_hdr_block);
+    ok &= native_ufs_log_sync();
+    (void)ok;
+  }
+  IOLockUnlock(writer_lock);
 }
 
 // Called by the panic screen (scripts/xnu-panic-screen.c) once the message is in boot_progress_panic_text, with interrupts masked and the
@@ -3401,6 +3449,8 @@ void boot_log_tick(unsigned now) {
   prof_rank = (uint64_t *)IOMalloc(2048 * sizeof(uint64_t));
   compose_spawn = (char *)IOMalloc(16384);
   export_lock = IOLockAlloc();
+  writer_lock = IOLockAlloc();
+  flush_hdr_block = (uint8_t *)IOMallocAligned(LogBlock, LogBlock);
   uint32_t checkpoint_mode = 0;
   if (PE_parse_boot_argn("storage-probe", &checkpoint_mode, sizeof checkpoint_mode) && checkpoint_mode == 1) {
     checkpoint_lock = IOLockAlloc();

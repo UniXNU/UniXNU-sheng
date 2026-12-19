@@ -1,0 +1,1875 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Xiaomi Pad 6S Pro (sheng / SM8550) USB-C DisplayPort Alt-Mode driver.
+//   - Phase 1 (dp>=1): PMIC GLINK AltMode (owner 32780), FSA4480 SBU AUX switch (shared i2c_hub_2),
+//     PS5169 retimer / QMP v6 Combo DP PHY coordination, DISPCC AUX clock, polled DPTX0 AUX/DPCD/EDID.
+//   - Phase 2 (dp>=2 or ctrl=4): QMP v6 DP SERDES PLL, SM8550 v5/v6 swing & pre-emphasis,
+//     DISPCC DPTX0 link/pixel0 clocks, DP 1.4 CR+EQ Link Training, MSA/TU/MVID/NVID, P0 hardware TPG.
+//   - Phase 3 (dp>=3): SM8550 DPU 9.0 CTL_1/INTF_0 scanout pipeline & ShengExternalDisplay hotplug.
+// Strictly gated behind boot-arg dp=<1|2|3>; zero side effects when unset or 0.
+
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <kern/thread.h>
+#include <pexpert/pexpert.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "ShengDp.h"
+#include "ShengDpCore.h"
+#include "ShengQmpDpTables.h"
+
+#ifdef __APPLE__
+#define SHENG_DP_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_DP_RO_CONST
+#endif
+
+extern "C" {
+int sheng_i2c_hub2_xfer(uint8_t addr, uint8_t reg, uint8_t *val, int is_write) __attribute__((weak_import));
+int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) __attribute__((weak_import));
+int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) __attribute__((weak_import));
+void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
+uint32_t sheng_ext_vblank_count(void) __attribute__((weak_import));
+uint32_t sheng_ext_underrun_count(void) __attribute__((weak_import));
+bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
+}
+
+namespace {
+
+struct RegPair {
+    uint16_t off;
+    uint8_t val;
+};
+
+// Linux drivers/phy/qualcomm/phy-qcom-qmp-combo.c: qmp_v4_dp_aux_init (sm8550_usb3dpphy_cfg).
+static const RegPair kQmpV4AuxCfg[10] SHENG_DP_RO_CONST = {
+    {SHENG_QMP_DP_PHY_AUX_CFG0, 0x00u},
+    {SHENG_QMP_DP_PHY_AUX_CFG1, 0x13u},
+    {SHENG_QMP_DP_PHY_AUX_CFG2, 0xa4u},
+    {SHENG_QMP_DP_PHY_AUX_CFG3, 0x00u},
+    {SHENG_QMP_DP_PHY_AUX_CFG4, 0x0au},
+    {SHENG_QMP_DP_PHY_AUX_CFG5, 0x26u},
+    {SHENG_QMP_DP_PHY_AUX_CFG6, 0x0au},
+    {SHENG_QMP_DP_PHY_AUX_CFG7, 0x03u},
+    {SHENG_QMP_DP_PHY_AUX_CFG8, 0xb7u},
+    {SHENG_QMP_DP_PHY_AUX_CFG9, 0x03u},
+};
+
+static const uint8_t kAuxCfg1Cal[3] SHENG_DP_RO_CONST = {0x13u, 0x23u, 0x1du};
+
+struct MmioWin {
+    IOMemoryMap *map;
+    uintptr_t va;
+};
+
+struct ShengDpState {
+    IOLock *lock;
+    MmioWin gcc39;
+    MmioWin qmpPhy;
+    MmioWin dispCc;
+    MmioWin dpMmio;
+    MmioWin mdss;
+
+    uint8_t dpLevel; // 1=AUX/EDID, 2=Link+TPG, 3=Full DPU+ExternalDisplay
+    bool dirty;
+    bool reprobeReq;
+    bool diagProbeReq;
+    bool teardownReq;
+    bool tpgOnReq;
+    bool tpgOffReq;
+    bool toggleLaneMapReq;
+    bool cycleModeReq;
+
+    bool auxClkOn;
+    bool linkClkOn;
+    bool pixelClkOn;
+    bool phyAuxReady;
+    bool phyPowered;
+    bool dpuActive;
+    bool dpuDual;
+    volatile uint32_t dpuActiveFlag;
+    volatile uint32_t dpActiveFlag;
+    bool systemSleeping;
+    bool wakePending;
+    bool appliedActive;
+    bool appliedFourLane;
+    bool appliedReverse;
+    uint32_t dpuWidth;
+    uint32_t dpuHeight;
+    uint32_t dpuIova;
+    uint32_t dpuStride;
+    uint8_t auxCfgIdx;
+    uint8_t fsaCurEnable;
+    bool fsaProbed;
+    uint8_t laneMap; // SHENG_DP_LANE_MAP_STRAIGHT (0xe4) or REVERSED (0x1b)
+    unsigned modeIdx;
+    int lastCtrl;
+
+    ShengDpHotplugCb hotplugCb;
+    void *hotplugCtx;
+    bool hotplugReported;
+
+    ShengDpAltmodeEvent alt;
+    uint8_t dpcdRaw[16];
+    uint8_t edidRaw[512];
+    ShengDpStatusSnapshot snap;
+};
+
+// Keep static __DATA minimal (12 bytes); ShengDpState is allocated with IOMallocData when dp>=1.
+static ShengDpState *volatile gDp = nullptr;
+static volatile uint32_t gDpLevel = 0u;
+
+inline uint32_t rd32(uintptr_t base, uint32_t off) {
+    return *reinterpret_cast<volatile uint32_t *>(base + off);
+}
+
+inline void wr32(uintptr_t base, uint32_t off, uint32_t v) {
+    *reinterpret_cast<volatile uint32_t *>(base + off) = v;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+bool waitMask(uintptr_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned tries, unsigned delayUs) {
+    for (unsigned i = 0; i < tries; ++i) {
+        if ((rd32(base, off) & mask) == want) return true;
+        IODelay(delayUs);
+    }
+    return (rd32(base, off) & mask) == want;
+}
+
+bool mapWin(MmioWin &w, uint64_t pa, uint64_t size) {
+    if (w.va) return true;
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa, size);
+    if (!mem) return false;
+    w.map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    mem->release();
+    w.va = w.map ? static_cast<uintptr_t>(w.map->getVirtualAddress()) : 0u;
+    return w.va != 0u;
+}
+
+uint32_t dpBootArgLevel() {
+    unsigned v = 0u;
+    return (PE_parse_boot_argn("dp", &v, sizeof(v)) && v != 0u) ? (v > 3u ? 3u : v) : 0u;
+}
+
+// ---- Board I2C: FSA4480 SBU AUX switch over shared i2c_hub_2 ----
+
+bool fsaReadReg(uint8_t reg, uint8_t *out) {
+    if (!&sheng_i2c_hub2_xfer || !out) return false;
+    return sheng_i2c_hub2_xfer(SHENG_FSA4480_I2C_ADDR, reg, out, 0) == 0;
+}
+
+bool fsaWriteReg(uint8_t reg, uint8_t val) {
+    if (!&sheng_i2c_hub2_xfer) return false;
+    return sheng_i2c_hub2_xfer(SHENG_FSA4480_I2C_ADDR, reg, &val, 1) == 0;
+}
+
+bool fsaEnsureProbed(ShengDpState *st) {
+    if (st->fsaProbed) return st->snap.fsa_ok != 0u;
+    uint8_t id = 0u, en = 0u;
+    const bool okId = fsaReadReg(SHENG_FSA4480_REG_DEVICE_ID, &id);
+    const bool okEn = okId && fsaReadReg(SHENG_FSA4480_REG_SWITCH_ENABLE, &en);
+    st->fsaProbed = okId;
+    st->snap.fsa_ok = okId ? 1u : 0u;
+    st->snap.fsa_id = id;
+    if (okEn) st->fsaCurEnable = en;
+    else st->fsaCurEnable = (uint8_t)(SHENG_FSA4480_ENABLE_DEVICE | SHENG_FSA4480_ENABLE_USB);
+    return okId;
+}
+
+bool fsaConfigure(ShengDpState *st, bool dpActive, bool reverse) {
+    if (!fsaEnsureProbed(st)) return false;
+    ShengDpFsaPlan plan;
+    sheng_dp_plan_fsa4480(dpActive ? 1 : 0, reverse ? 1 : 0, st->fsaCurEnable, &plan);
+    if (plan.need_pre_disable) {
+        if (!fsaWriteReg(SHENG_FSA4480_REG_SWITCH_ENABLE, plan.pre_enable)) return false;
+        IODelay(40);
+    }
+    if (!fsaWriteReg(SHENG_FSA4480_REG_SWITCH_SELECT, plan.sel)) return false;
+    if (!fsaWriteReg(SHENG_FSA4480_REG_SWITCH_ENABLE, plan.enable)) return false;
+    if (plan.need_post_delay) IODelay(20);
+    st->fsaCurEnable = plan.enable;
+    return true;
+}
+
+// ---- SM8550 DISPCC DPTX0 clocks (dispcc-sm8550.c) ----
+
+bool dispccBranch(uintptr_t cc, uint32_t cbcrOff, bool enable) {
+    uint32_t v = rd32(cc, cbcrOff);
+    if (enable) {
+        v |= 1u;
+        wr32(cc, cbcrOff, v);
+        return waitMask(cc, cbcrOff, 1u << 31, 0u, 2000, 5);
+    }
+    v &= ~1u;
+    wr32(cc, cbcrOff, v);
+    return true;
+}
+
+bool dispccUpdateRcg(uintptr_t cc, uint32_t cmdOff) {
+    wr32(cc, cmdOff, rd32(cc, cmdOff) | 1u);
+    return waitMask(cc, cmdOff, 1u, 0u, 2000, 5);
+}
+
+bool dispccEnableAuxClk(ShengDpState *st) {
+    if (!mapWin(st->dispCc, SHENG_DISPCC_BASE, SHENG_DISPCC_SIZE)) return false;
+    const uintptr_t cc = st->dispCc.va;
+    // Internal DSI owns MDSS_GDSC; verify it is on and never turn it off.
+    uint32_t gdsc = rd32(cc, SHENG_DISPCC_MDSS_GDSC);
+    if (!(gdsc & (1u << 31))) {
+        wr32(cc, SHENG_DISPCC_MDSS_GDSC, (gdsc & ~1u) | (1u << 11));
+        waitMask(cc, SHENG_DISPCC_MDSS_GDSC, 1u << 31, 1u << 31, 2000, 50);
+        gdsc = rd32(cc, SHENG_DISPCC_MDSS_GDSC);
+    }
+    st->snap.disp_gdsc = gdsc;
+    if (!(gdsc & (1u << 31))) return false;
+    wr32(cc, SHENG_DISPCC_DPTX0_AUX_RCG + 4u, 0u); // BI_TCXO src=0
+    dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_AUX_RCG);
+    const bool ok = dispccBranch(cc, SHENG_DISPCC_DPTX0_AUX_CBCR, true);
+    st->snap.disp_aux_cbcr = rd32(cc, SHENG_DISPCC_DPTX0_AUX_CBCR);
+    st->auxClkOn = ok;
+    return ok;
+}
+
+bool dispccEnableLinkClks(ShengDpState *st) {
+    if (!st->dispCc.va) return false;
+    const uintptr_t cc = st->dispCc.va;
+    // disp_cc_parent_map_7: src=1 = P_DP0_PHY_PLL_LINK_CLK
+    wr32(cc, SHENG_DISPCC_DPTX0_LINK_RCG + 4u, (1u << 8) | 0u);
+    dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG);
+    const bool ok1 = dispccBranch(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, true);
+    const bool ok2 = dispccBranch(cc, SHENG_DISPCC_DPTX0_INTF_CBCR, true);
+    st->linkClkOn = ok1 && ok2;
+    return st->linkClkOn;
+}
+
+void dispccDisableLinkClks(ShengDpState *st) {
+    if (!st->dispCc.va) return;
+    const uintptr_t cc = st->dispCc.va;
+    if (st->pixelClkOn) {
+        st->pixelClkOn = false;
+        __asm__ volatile("dsb sy" ::: "memory");
+        dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, false);
+        (void)waitMask(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, 1u << 31, 1u << 31, 200, 5);
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, 0u);
+        dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG);
+    }
+    if (st->linkClkOn) {
+        st->linkClkOn = false;
+        __asm__ volatile("dsb sy" ::: "memory");
+        dispccBranch(cc, SHENG_DISPCC_DPTX0_INTF_CBCR, false);
+        dispccBranch(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, false);
+        (void)waitMask(cc, SHENG_DISPCC_DPTX0_INTF_CBCR, 1u << 31, 1u << 31, 200, 5);
+        (void)waitMask(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, 1u << 31, 1u << 31, 200, 5);
+        wr32(cc, SHENG_DISPCC_DPTX0_LINK_RCG + 4u, 0u);
+        dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_LINK_RCG);
+    }
+}
+
+void dispccDisableAuxClk(ShengDpState *st) {
+    if (!st->auxClkOn || !st->dispCc.va) return;
+    dispccBranch(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_CBCR, false);
+    st->snap.disp_aux_cbcr = rd32(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_CBCR);
+    st->auxClkOn = false;
+}
+
+bool dispccEnablePixelClk(ShengDpState *st, uint32_t pclkHalfKhz, uint32_t linkRateKhz) {
+    if (!st->dispCc.va || !pclkHalfKhz) return false;
+    const uintptr_t cc = st->dispCc.va;
+    // disp_cc_parent_map_4: src=2 = P_DP0_PHY_PLL_VCO_DIV_CLK (RBR: 810 MHz, HBR/HBR2/HBR3: 1350 MHz)
+    const uint32_t vcoDivKhz = (linkRateKhz == 162000u) ? 810000u : 1350000u;
+    uint32_t m = 1u, n = 1u;
+    sheng_dp_rational_approx(pclkHalfKhz, vcoDivKhz, 0xffffu, 0xffffu, &m, &n);
+    if (m > n) m = n;
+
+    uint32_t cfg = (2u << 8) | 0u; // src=2, hid_div=0 (/1)
+    if (m != n) {
+        cfg |= (2u << 12); // DUAL_EDGE MND mode
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x08u, m);
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x0cu, (~(n - m)) & 0xffffu);
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x10u, (~n) & 0xffffu);
+    } else {
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x08u, 0u);
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x0cu, 0u);
+        wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 0x10u, 0u);
+    }
+    wr32(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG + 4u, cfg);
+    dispccUpdateRcg(cc, SHENG_DISPCC_DPTX0_PIXEL0_RCG);
+    st->snap.pixel_m = m;
+    st->snap.pixel_n = n;
+    st->pixelClkOn = dispccBranch(cc, SHENG_DISPCC_DPTX0_PIXEL0_CBCR, true);
+    return st->pixelClkOn;
+}
+
+// ---- SM8550 QMP v6 Combo DP PHY (AUX + PLL + Swing/Pre-emphasis) ----
+
+void phyWriteTbl(uintptr_t base, const ShengQmpDpRegPair *tbl, size_t n) {
+    for (size_t i = 0; i < n; ++i) wr32(base, tbl[i].off, tbl[i].val);
+}
+
+void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux);
+
+bool phyAuxInit(ShengDpState *st, bool fourLane, bool reverse) {
+    if (!mapWin(st->gcc39, SHENG_GCC_USB3_COM_AUX_PA, 0x1000u) ||
+        !mapWin(st->qmpPhy, SHENG_QMP_PHY_BASE, SHENG_QMP_PHY_SIZE) ||
+        !mapWin(st->dpMmio, SHENG_DP_MMIO_BASE, SHENG_DP_MMIO_SIZE)) {
+        return false;
+    }
+    // Never assert DP_PHY_CTRL SW_RESET_PLL or power down PHY lanes while DISPCC link/pixel0
+    // clocks are still running and parented to the DP PHY PLL (causes SM8550 MDSS NOC hang).
+    if (st->dpuActive || st->pixelClkOn || st->linkClkOn || st->phyPowered) {
+        dpQuiesceLinkLocked(st, true);
+    }
+    if (&qcom_qmp_set_dp_mode) {
+        if (qcom_qmp_set_dp_mode(true, fourLane, reverse) != 0) return false;
+    }
+    st->snap.usb_com_aux = rd32(st->gcc39.va, SHENG_GCC_USB3_COM_AUX_OFF);
+    if (st->snap.usb_com_aux & (1u << 31)) return false;
+
+    const uintptr_t ahb = st->dpMmio.va + SHENG_DP_AHB_OFF;
+    st->snap.dp_hw_version = rd32(ahb, SHENG_DP_HW_VERSION);
+
+    wr32(ahb, SHENG_DP_PHY_CTRL, 0x5u); // SW_RESET | SW_RESET_PLL
+    IODelay(1000);
+    wr32(ahb, SHENG_DP_PHY_CTRL, 0x0u);
+
+    const uintptr_t serdes = st->qmpPhy.va + SHENG_QMP_DP_SERDES_OFF;
+    const uintptr_t dpPhy  = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+    wr32(dpPhy, SHENG_QMP_DP_PHY_PD_CTL, 0x67u);
+    wr32(serdes, SHENG_QMP_SERDES_BIAS_CLKBUF, 0x17u);
+    for (unsigned i = 0; i < 10u; ++i) wr32(dpPhy, kQmpV4AuxCfg[i].off, kQmpV4AuxCfg[i].val);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_MASK, 0x1fu);
+    st->phyAuxReady = true;
+    return true;
+}
+
+void phyCalibrateAux(ShengDpState *st) {
+    if (!st->qmpPhy.va) return;
+    st->auxCfgIdx = (st->auxCfgIdx + 1u) % 3u;
+    wr32(st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF, SHENG_QMP_DP_PHY_AUX_CFG1, kAuxCfg1Cal[st->auxCfgIdx]);
+}
+
+bool phySetSwingPre(ShengDpState *st, uint32_t linkRateKhz, uint8_t vLevel, uint8_t pLevel) {
+    if (!st->qmpPhy.va) return false;
+    if (vLevel > 3u) vLevel = 3u;
+    if (pLevel > 3u) pLevel = 3u;
+    const bool high = (linkRateKhz > 270000u);
+    const uint8_t swing = high ? kShengDpSwingHbr23[vLevel][pLevel] : kShengDpSwingHbrRbr[vLevel][pLevel];
+    const uint8_t pre   = high ? kShengDpPreHbr23[vLevel][pLevel]   : kShengDpPreHbrRbr[vLevel][pLevel];
+    if (swing == 0xffu || pre == 0xffu) return false;
+    const uintptr_t tx0 = st->qmpPhy.va + SHENG_QMP_DP_TX0_OFF;
+    const uintptr_t tx1 = st->qmpPhy.va + SHENG_QMP_DP_TX1_OFF;
+    wr32(tx0, SHENG_QMP_TX_DRV_LVL, swing | 0x20u);
+    wr32(tx0, SHENG_QMP_TX_EMP_POST1_LVL, pre | 0x20u);
+    wr32(tx1, SHENG_QMP_TX_DRV_LVL, swing | 0x20u);
+    wr32(tx1, SHENG_QMP_TX_EMP_POST1_LVL, pre | 0x20u);
+    return true;
+}
+
+bool phyPllEnable(ShengDpState *st, uint32_t linkRateKhz, uint8_t lanes, bool reverse) {
+    if (!st->qmpPhy.va) return false;
+    const uintptr_t serdes = st->qmpPhy.va + SHENG_QMP_DP_SERDES_OFF;
+    const uintptr_t tx0    = st->qmpPhy.va + SHENG_QMP_DP_TX0_OFF;
+    const uintptr_t tx1    = st->qmpPhy.va + SHENG_QMP_DP_TX1_OFF;
+    const uintptr_t dpPhy  = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+
+    wr32(dpPhy, SHENG_QMP_DP_PHY_SPARE0, ((reverse ? 0x20u : 0x10u) | (lanes & 0x0fu)));
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG1, 0x0fu);
+    uint32_t pdCtl = 0x01u | 0x04u | 0x20u | 0x40u; // PWRDN | AUX | PLL | CLAMP
+    if (lanes == 4u || reverse)  pdCtl |= 0x08u;    // LANE_0_1
+    if (lanes == 4u || !reverse) pdCtl |= 0x10u;    // LANE_2_3
+    wr32(dpPhy, SHENG_QMP_DP_PHY_PD_CTL, pdCtl);
+
+    phyWriteTbl(serdes, kShengQmpV6DpSerdes, sizeof(kShengQmpV6DpSerdes) / sizeof(kShengQmpV6DpSerdes[0]));
+    uint32_t vcoDiv = 1u;
+    switch (linkRateKhz) {
+    case 162000u:
+        phyWriteTbl(serdes, kShengQmpV6DpSerdesRbr, sizeof(kShengQmpV6DpSerdesRbr) / sizeof(kShengQmpV6DpSerdesRbr[0]));
+        vcoDiv = 1u;
+        break;
+    case 270000u:
+        phyWriteTbl(serdes, kShengQmpV6DpSerdesHbr, sizeof(kShengQmpV6DpSerdesHbr) / sizeof(kShengQmpV6DpSerdesHbr[0]));
+        vcoDiv = 1u;
+        break;
+    case 540000u:
+        phyWriteTbl(serdes, kShengQmpV6DpSerdesHbr2, sizeof(kShengQmpV6DpSerdesHbr2) / sizeof(kShengQmpV6DpSerdesHbr2[0]));
+        vcoDiv = 2u;
+        break;
+    case 810000u:
+        phyWriteTbl(serdes, kShengQmpV6DpSerdesHbr3, sizeof(kShengQmpV6DpSerdesHbr3) / sizeof(kShengQmpV6DpSerdesHbr3[0]));
+        vcoDiv = 0u;
+        break;
+    default:
+        return false;
+    }
+
+    wr32(dpPhy, SHENG_QMP_DP_PHY_VCO_DIV, vcoDiv);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_MODE, reverse ? 0x4cu : 0x5cu);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_CFG1, kAuxCfg1Cal[st->auxCfgIdx]);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_CFG2, 0xa4u);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_TX01_LANE_CTL, 0x05u);
+    phyWriteTbl(tx0, kShengQmpV6DpTx, sizeof(kShengQmpV6DpTx) / sizeof(kShengQmpV6DpTx[0]));
+    wr32(dpPhy, SHENG_QMP_DP_PHY_TX23_LANE_CTL, 0x05u);
+    phyWriteTbl(tx1, kShengQmpV6DpTx, sizeof(kShengQmpV6DpTx) / sizeof(kShengQmpV6DpTx[0]));
+    wr32(dpPhy, SHENG_QMP_DP_PHY_VCO_DIV, vcoDiv);
+
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x01u);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x05u);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x01u);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x09u);
+    wr32(serdes, SHENG_QMP_SERDES_RESETSM_CNTRL, 0x20u);
+
+    const bool cRdy = waitMask(serdes, SHENG_QMP_SERDES_C_READY_STATUS, 1u, 1u, 100, 200);
+    const bool cmn0 = waitMask(serdes, SHENG_QMP_SERDES_CMN_STATUS, 1u, 1u, 100, 200);
+    const bool cmn1 = waitMask(serdes, SHENG_QMP_SERDES_CMN_STATUS, 2u, 2u, 100, 200);
+    st->snap.phy_cready = rd32(serdes, SHENG_QMP_SERDES_C_READY_STATUS);
+    st->snap.phy_cmn    = rd32(serdes, SHENG_QMP_SERDES_CMN_STATUS);
+    if (!cRdy || !cmn0 || !cmn1) {
+        st->snap.phy_stat = rd32(dpPhy, SHENG_QMP_DP_PHY_STATUS);
+        return false;
+    }
+
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x19u);
+    const bool phy0 = waitMask(dpPhy, SHENG_QMP_DP_PHY_STATUS, 1u, 1u, 100, 200);
+    const bool phy1 = waitMask(dpPhy, SHENG_QMP_DP_PHY_STATUS, 2u, 2u, 100, 200);
+    st->snap.phy_stat = rd32(dpPhy, SHENG_QMP_DP_PHY_STATUS);
+    if (!phy0 || !phy1) return false;
+
+    st->phyPowered = true;
+    return true;
+}
+
+bool phyConfigureLanesPostClk(ShengDpState *st, uint32_t linkRateKhz, uint8_t lanes, bool reverse) {
+    const uintptr_t tx0   = st->qmpPhy.va + SHENG_QMP_DP_TX0_OFF;
+    const uintptr_t tx1   = st->qmpPhy.va + SHENG_QMP_DP_TX1_OFF;
+    const uintptr_t dpPhy = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+
+    uint32_t bias0, bias1, drvr0, drvr1;
+    if (lanes == 1u) {
+        bias0 = reverse ? 0x3eu : 0x15u;
+        bias1 = reverse ? 0x15u : 0x3eu;
+        drvr0 = reverse ? 0x13u : 0x10u;
+        drvr1 = reverse ? 0x10u : 0x13u;
+    } else if (lanes == 2u) {
+        bias0 = reverse ? 0x3fu : 0x15u;
+        bias1 = reverse ? 0x15u : 0x3fu;
+        drvr0 = 0x10u;
+        drvr1 = 0x10u;
+    } else {
+        bias0 = 0x3fu;
+        bias1 = 0x3fu;
+        drvr0 = 0x10u;
+        drvr1 = 0x10u;
+    }
+    wr32(tx0, SHENG_QMP_TX_HIGHZ_DRVR_EN, drvr0);
+    wr32(tx0, SHENG_QMP_TX_TRANS_BIAS_EN, bias0);
+    wr32(tx1, SHENG_QMP_TX_HIGHZ_DRVR_EN, drvr1);
+    wr32(tx1, SHENG_QMP_TX_TRANS_BIAS_EN, bias1);
+
+    // Sync serializer FIFO to running DISPCC link_clk.
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x18u);
+    IODelay(2000);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x19u);
+    const bool ready = waitMask(dpPhy, SHENG_QMP_DP_PHY_STATUS, 2u, 2u, 100, 200);
+    st->snap.phy_stat = rd32(dpPhy, SHENG_QMP_DP_PHY_STATUS);
+    if (!ready) return false;
+
+    wr32(tx0, SHENG_QMP_TX_POL_INV, 0x0au);
+    wr32(tx1, SHENG_QMP_TX_POL_INV, 0x0au);
+    wr32(tx0, SHENG_QMP_TX_DRV_LVL, 0x27u);
+    wr32(tx1, SHENG_QMP_TX_DRV_LVL, 0x27u);
+    wr32(tx0, SHENG_QMP_TX_EMP_POST1_LVL, 0x20u);
+    wr32(tx1, SHENG_QMP_TX_EMP_POST1_LVL, 0x20u);
+    (void)phySetSwingPre(st, linkRateKhz, 0u, 0u);
+    return true;
+}
+
+void phyPowerOff(ShengDpState *st, bool keepAux) {
+    if (!st->qmpPhy.va) return;
+    const uintptr_t dpPhy = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+    wr32(dpPhy, SHENG_QMP_DP_PHY_CFG, 0x00u);
+    IODelay(100);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_PD_CTL, keepAux ? 0x67u : 0x02u);
+    if (!keepAux) st->phyAuxReady = false;
+    st->phyPowered = false;
+}
+
+// ---- SM8550 DPTX0 Polled AUX Controller (IRQ masks stay 0 -> zero MDSS SPI 83 conflict) ----
+
+void dpAuxClearPhyIrq(ShengDpState *st) {
+    const uintptr_t dpPhy = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+    (void)rd32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_STAT);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_CLR, 0x1fu);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_CLR, 0x9fu);
+    wr32(dpPhy, SHENG_QMP_DP_PHY_AUX_INT_CLR, 0x00u);
+}
+
+void dpAuxReset(ShengDpState *st) {
+    const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
+    const uint32_t ctrl = rd32(aux, SHENG_DP_AUX_CTRL);
+    wr32(aux, SHENG_DP_AUX_CTRL, ctrl | 2u);
+    IODelay(1000);
+    wr32(aux, SHENG_DP_AUX_CTRL, ctrl & ~2u);
+}
+
+void dpAuxEnable(ShengDpState *st) {
+    const uintptr_t ahb = st->dpMmio.va + SHENG_DP_AHB_OFF;
+    const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
+    wr32(ahb, SHENG_DP_INTR_STATUS, 0u);
+    wr32(ahb, SHENG_DP_INTR_STATUS2, 0u);
+    wr32(aux, SHENG_DP_HPD_INT_MASK, 0u);
+    wr32(aux, SHENG_DP_HPD_REFTIMER, 0x00010013u);
+    wr32(aux, SHENG_DP_HPD_EVENT_TIME_0, 0x03e800fau);
+    wr32(aux, SHENG_DP_HPD_EVENT_TIME_1, 0x01f407d0u);
+    wr32(aux, SHENG_DP_HPD_CTRL, 0x00000001u);
+    wr32(aux, SHENG_DP_AUX_TIMEOUT_CNT, 0xffffu);
+    wr32(aux, SHENG_DP_AUX_LIMITS, 0xffffu);
+    dpAuxReset(st);
+    wr32(aux, SHENG_DP_AUX_CTRL, rd32(aux, SHENG_DP_AUX_CTRL) | 1u);
+}
+
+int dpAuxTransferOnce(ShengDpState *st, bool native, bool isRead, uint32_t addr,
+                      uint8_t *buf, uint8_t size, bool noSendAddr, bool noSendStop) {
+    if (!size || size > 16u || !buf) return -4;
+    const uintptr_t ahb = st->dpMmio.va + SHENG_DP_AHB_OFF;
+    const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
+
+    const uint32_t stale = rd32(ahb, SHENG_DP_INTR_STATUS) & SHENG_DP_INTR_AUX_ALL;
+    if (stale) wr32(ahb, SHENG_DP_INTR_STATUS, stale << 1);
+
+    uint8_t hdr[4];
+    hdr[0] = static_cast<uint8_t>(((addr >> 16) & 0x0fu) | (isRead ? 0x10u : 0x00u));
+    hdr[1] = static_cast<uint8_t>((addr >> 8) & 0xffu);
+    hdr[2] = static_cast<uint8_t>(addr & 0xffu);
+    hdr[3] = static_cast<uint8_t>(size - 1u);
+
+    const unsigned txLen = isRead ? 0u : static_cast<unsigned>(size);
+    for (unsigned i = 0; i < txLen + 4u; ++i) {
+        const uint8_t b = (i < 4u) ? hdr[i] : buf[i - 4u];
+        uint32_t reg = (static_cast<uint32_t>(b) << 8) & 0x0000ff00u;
+        if (i == 0u) reg |= 0x80000000u;
+        wr32(aux, SHENG_DP_AUX_DATA, reg);
+    }
+
+    wr32(aux, SHENG_DP_AUX_TRANS_CTRL, 0u);
+    dpAuxClearPhyIrq(st);
+
+    uint32_t tc = 0x200u; // GO
+    if (!native) {
+        tc |= 0x100u; // I2C
+        if (noSendAddr) tc |= 0x400u;
+        if (noSendStop) tc |= 0x800u;
+    }
+    wr32(aux, SHENG_DP_AUX_TRANS_CTRL, tc);
+
+    uint32_t stat = 0u;
+    for (unsigned i = 0; i < 2500u; ++i) {
+        stat = rd32(ahb, SHENG_DP_INTR_STATUS) & SHENG_DP_INTR_AUX_ALL;
+        if (stat) break;
+        IODelay(20);
+    }
+    st->snap.aux_last_stat = stat;
+    if (stat) wr32(ahb, SHENG_DP_INTR_STATUS, stat << 1);
+    wr32(aux, SHENG_DP_AUX_TRANS_CTRL, rd32(aux, SHENG_DP_AUX_TRANS_CTRL) & ~0x200u);
+
+    if (!stat || (stat & (SHENG_DP_INTR_TIMEOUT | SHENG_DP_INTR_AUX_ERR |
+                          SHENG_DP_INTR_WRONG_ADDR | SHENG_DP_INTR_WRONG_CNT))) {
+        ++st->snap.aux_err;
+        dpAuxReset(st);
+        return -3;
+    }
+    if (stat & (SHENG_DP_INTR_NACK_DEFER | SHENG_DP_INTR_I2C_DEFER)) return -2;
+    if (stat & SHENG_DP_INTR_I2C_NACK) return -1;
+    if (!(stat & SHENG_DP_INTR_AUX_DONE)) {
+        ++st->snap.aux_err;
+        return -3;
+    }
+
+    if (isRead) {
+        wr32(aux, SHENG_DP_AUX_DATA, 0x80000000u | 1u);
+        (void)rd32(aux, SHENG_DP_AUX_DATA);
+        for (unsigned i = 0; i < size; ++i) {
+            const uint32_t d = rd32(aux, SHENG_DP_AUX_DATA);
+            buf[i] = static_cast<uint8_t>((d >> 8) & 0xffu);
+        }
+    }
+    ++st->snap.aux_ok;
+    return static_cast<int>(size);
+}
+
+bool dpcdRead(ShengDpState *st, uint32_t addr, uint8_t *buf, uint8_t size) {
+    for (unsigned tries = 0; tries < 10u; ++tries) {
+        const int rc = dpAuxTransferOnce(st, true, true, addr, buf, size, false, false);
+        if (rc == static_cast<int>(size)) return true;
+        if (rc == -3 && (tries == 3u || tries == 6u)) phyCalibrateAux(st);
+        IODelay(rc == -2 ? 1000u : 2000u);
+    }
+    return false;
+}
+
+bool dpcdWrite(ShengDpState *st, uint32_t addr, const uint8_t *buf, uint8_t size) {
+    uint8_t tmp[16];
+    if (!buf || size > sizeof(tmp)) return false;
+    memcpy(tmp, buf, size);
+    for (unsigned tries = 0; tries < 10u; ++tries) {
+        const int rc = dpAuxTransferOnce(st, true, false, addr, tmp, size, false, false);
+        if (rc == static_cast<int>(size)) return true;
+        if (rc == -3 && (tries == 3u || tries == 6u)) phyCalibrateAux(st);
+        IODelay(rc == -2 ? 1000u : 2000u);
+    }
+    return false;
+}
+
+bool dpcdWriteByte(ShengDpState *st, uint32_t addr, uint8_t v) {
+    return dpcdWrite(st, addr, &v, 1u);
+}
+
+bool dpI2cWriteByte(ShengDpState *st, uint8_t i2cAddr, uint8_t val, bool noStop) {
+    for (unsigned tries = 0; tries < 8u; ++tries) {
+        uint8_t b = val;
+        if (dpAuxTransferOnce(st, false, false, i2cAddr, &b, 1u, false, noStop) == 1) return true;
+        IODelay(1500);
+    }
+    return false;
+}
+
+bool dpI2cReadChunk(ShengDpState *st, uint8_t i2cAddr, uint8_t *dst, uint8_t len) {
+    for (unsigned tries = 0; tries < 10u; ++tries) {
+        if (dpAuxTransferOnce(st, false, true, i2cAddr, dst, len, false, false) == static_cast<int>(len)) return true;
+        IODelay(1500);
+    }
+    return false;
+}
+
+bool dpReadEdidBlock(ShengDpState *st, unsigned blk, uint8_t out[128]) {
+    const uint8_t seg = static_cast<uint8_t>(blk / 2u);
+    const uint8_t baseOff = static_cast<uint8_t>((blk & 1u) * 128u);
+    for (unsigned off = 0; off < 128u; off += 16u) {
+        if (seg > 0u) (void)dpI2cWriteByte(st, 0x30u, seg, true);
+        if (!dpI2cWriteByte(st, 0x50u, static_cast<uint8_t>(baseOff + off), true)) return false;
+        if (!dpI2cReadChunk(st, 0x50u, out + off, 16u)) return false;
+    }
+    return sheng_dp_edid_checksum_ok(out) != 0;
+}
+
+// ---- Phase 2: SM8550 DPTX0 Link Training, MSA/TU/MVID, and P0 TPG ----
+
+void dpCtrlSwReset(ShengDpState *st) {
+    const uintptr_t ahb = st->dpMmio.va + SHENG_DP_AHB_OFF;
+    const uint32_t v = rd32(ahb, SHENG_DP_SW_RESET);
+    wr32(ahb, SHENG_DP_SW_RESET, v | 1u);
+    IODelay(1000);
+    wr32(ahb, SHENG_DP_SW_RESET, v & ~1u);
+}
+
+void dpCtrlMainlinkEnable(ShengDpState *st) {
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    uint32_t ctrl = rd32(lnk, SHENG_DP_MAINLINK_CTRL);
+    ctrl &= ~(1u | 2u | (1u << 8) | (3u << 23));
+    ctrl |= (1u << 25); // FB_BOUNDARY_SEL, keep FLUSH_MODE[24:23]=0
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, ctrl);
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, ctrl | 2u);
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, ctrl);
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, ctrl | 1u);
+}
+
+void dpCtrlMainlinkDisable(ShengDpState *st) {
+    if (!st->dpMmio.va) return;
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    wr32(lnk, SHENG_DP_STATE_CTRL, 1u << 8); // PUSH_IDLE
+    IODelay(2000);
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, rd32(lnk, SHENG_DP_MAINLINK_CTRL) & ~1u);
+    wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+    wr32(lnk, SHENG_DP_SRC_CRC_CTRL, 0u);
+    wr32(lnk, SHENG_DP_MISR_CTRL, 0u);
+}
+
+void dpCtrlConfigLink(ShengDpState *st, uint8_t lanes) {
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    wr32(lnk, SHENG_DP_LANE_MAPPING, st->laneMap);
+    // Keep HBR2_COMPLIANCE_SCRAMBLER_RESET at hardware default 0x2000 (avoid ERM compliance hijack).
+    wr32(lnk, SHENG_DP_HBR2_SCRAM_RESET, 0x00002000u);
+    wr32(lnk, SHENG_DP_COMP_MODE_CTRL, 0u);
+
+    uint32_t cfg = (2u << 13); // LSCLK_DIV = 1/4 LCLK
+    cfg |= (static_cast<uint32_t>(lanes - 1u) << 4);
+    if (st->snap.dpcd.enhanced_frame) cfg |= (1u << 6);
+    cfg |= (1u << 2) | (1u << 1) | (1u << 0) | (1u << 8); // progressive | static MVID | sync clk | 8bpc
+    wr32(lnk, SHENG_DP_CONFIG_CTRL, cfg);
+    wr32(lnk, SHENG_DP_MISC1_MISC0, 0x01u | (1u << 5)); // sync clk + 8bpc RGB
+}
+
+bool dpCtrlSetPattern(ShengDpState *st, unsigned pat) {
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+    if (pat >= 1u && pat <= 4u) {
+        const uint32_t stateBit = 1u << (pat - 1u);
+        const uint32_t readyBit = 1u << (pat + 2u);
+        wr32(lnk, SHENG_DP_STATE_CTRL, stateBit);
+        return waitMask(lnk, SHENG_DP_MAINLINK_READY, readyBit, readyBit, 100, 100);
+    }
+    return true;
+}
+
+bool dpCtrlWriteLaneSwing(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, uint8_t v, uint8_t p) {
+    (void)phySetSwingPre(st, rateKhz, v, p);
+    uint8_t byte = static_cast<uint8_t>((v & 3u) | ((p & 3u) << 3));
+    if (v >= 3u) byte |= (1u << 2);
+    if (p >= 3u) byte |= (1u << 5);
+    uint8_t buf[4] = {byte, byte, byte, byte};
+    return dpcdWrite(st, 0x00103u, buf, lanes);
+}
+
+bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) {
+    st->snap.trained = 0u;
+    st->snap.cr_ok = 0u;
+    st->snap.eq_ok = 0u;
+
+    dpQuiesceLinkLocked(st, true);
+    IODelay(1000);
+
+    (void)dpcdWriteByte(st, 0x00600u, 0x01u); // Sink D0
+    IODelay(2000);
+
+    if (!phyPllEnable(st, rateKhz, lanes, reverse)) return false;
+    if (!dispccEnableLinkClks(st)) return false;
+    if (!phyConfigureLanesPostClk(st, rateKhz, lanes, reverse)) return false;
+
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
+    dpCtrlConfigLink(st, lanes);
+    const uint32_t safeLevel = (lanes >= 4u) ? 5u : ((lanes == 2u) ? 8u : 14u);
+    wr32(lnk, SHENG_DP_MAINLINK_LEVELS, (rd32(lnk, SHENG_DP_MAINLINK_LEVELS) & 0xfe0u) | safeLevel);
+    dpCtrlMainlinkEnable(st);
+    dpCtrlSwReset(st);
+    if (!(rd32(lnk, SHENG_DP_MAINLINK_CTRL) & 1u)) {
+        dpCtrlConfigLink(st, lanes);
+        wr32(lnk, SHENG_DP_MAINLINK_LEVELS, (rd32(lnk, SHENG_DP_MAINLINK_LEVELS) & 0xfe0u) | safeLevel);
+        dpCtrlMainlinkEnable(st);
+    }
+    if (!(rd32(aux, SHENG_DP_AUX_CTRL) & 1u)) dpAuxEnable(st);
+
+    uint8_t linkCfg[2];
+    linkCfg[0] = sheng_dp_khz_to_bw_code(rateKhz);
+    linkCfg[1] = static_cast<uint8_t>(lanes | (st->snap.dpcd.enhanced_frame ? 0x80u : 0x00u));
+    if (!dpcdWrite(st, 0x00100u, linkCfg, 2u)) return false;
+    (void)dpcdWriteByte(st, 0x00107u, 0x00u);
+    (void)dpcdWriteByte(st, 0x00108u, 0x01u); // ANSI 8b/10b
+
+    // Clock Recovery (TPS1)
+    uint8_t v = 0u, p = 0u;
+    (void)dpCtrlSetPattern(st, 1u);
+    (void)dpcdWriteByte(st, 0x00102u, 0x21u);
+    (void)dpCtrlWriteLaneSwing(st, rateKhz, lanes, v, p);
+
+    uint8_t lstat[6] = {};
+    bool crOk = false;
+    uint8_t sameCount = 0u;
+    for (unsigned tries = 0; tries < 10u; ++tries) {
+        IODelay(1000);
+        if (!dpcdRead(st, 0x00202u, lstat, 6u)) break;
+        if (sheng_dp_check_cr(lstat, lanes)) { crOk = true; break; }
+        const uint8_t prevV = v, prevP = p;
+        sheng_dp_adjust_levels(lstat, lanes, &v, &p);
+        if (v == prevV && p == prevP) {
+            if (++sameCount >= 5u) break;
+        } else {
+            sameCount = 0u;
+        }
+        (void)dpCtrlWriteLaneSwing(st, rateKhz, lanes, v, p);
+    }
+    st->snap.cr_ok = crOk ? 1u : 0u;
+    st->snap.train_v = v;
+    st->snap.train_p = p;
+    if (!crOk) {
+        (void)dpcdWriteByte(st, 0x00102u, 0x00u);
+        wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+        return false;
+    }
+
+    // Channel Equalization (TPS2 / TPS3 / TPS4)
+    unsigned pat = 2u;
+    uint8_t dpcdPat = 0x22u;
+    if (st->snap.dpcd.tps4_supported) { pat = 4u; dpcdPat = 0x07u; }
+    else if (st->snap.dpcd.tps3_supported) { pat = 3u; dpcdPat = 0x23u; }
+    (void)dpCtrlSetPattern(st, pat);
+    (void)dpcdWriteByte(st, 0x00102u, dpcdPat);
+    (void)dpCtrlWriteLaneSwing(st, rateKhz, lanes, v, p);
+
+    const uint32_t rdUs = (st->dpcdRaw[14] & 0x7fu) ? static_cast<uint32_t>(st->dpcdRaw[14] & 0x7fu) * 4000u : 4000u;
+    bool eqOk = false;
+    for (unsigned tries = 0; tries < 6u; ++tries) {
+        IODelay(rdUs);
+        if (!dpcdRead(st, 0x00202u, lstat, 6u)) break;
+        if (!sheng_dp_check_cr(lstat, lanes)) break;
+        if (sheng_dp_check_eq(lstat, lanes)) { eqOk = true; break; }
+        sheng_dp_adjust_levels(lstat, lanes, &v, &p);
+        (void)dpCtrlWriteLaneSwing(st, rateKhz, lanes, v, p);
+    }
+
+    (void)dpcdWriteByte(st, 0x00102u, 0x00u);
+    wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+    IODelay(1000);
+
+    st->snap.eq_ok = eqOk ? 1u : 0u;
+    st->snap.train_v = v;
+    st->snap.train_p = p;
+    if (eqOk) {
+        st->snap.trained = 1u;
+        st->snap.link_rate_khz = rateKhz;
+        st->snap.link_lanes = lanes;
+        st->snap.lane_map = st->laneMap;
+        st->snap.stage = 6u;
+    }
+    return eqOk;
+}
+
+bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool enableTpg, bool sendVideo) {
+    if (!st->snap.trained || !st->dpMmio.va) return false;
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    const uintptr_t p0  = st->dpMmio.va + SHENG_DP_P0_OFF;
+
+    // SM8550 wide_bus_supported=true (Linux dp_display.c msm_dp_desc_sc7180): PIXEL0 runs at pclk / 2.
+    if (!dispccEnablePixelClk(st, m.pixel_clock_khz / 2u, st->snap.link_rate_khz)) return false;
+    wr32(p0, SHENG_DP_P0_DSC_DTO, 0u);
+    dpCtrlConfigLink(st, st->snap.link_lanes);
+
+    ShengDpTuParams tu;
+    if (!sheng_dp_calc_tu(&m, st->snap.link_rate_khz, st->snap.link_lanes, &tu)) return false;
+    st->snap.mvid = tu.mvid;
+    st->snap.nvid = tu.nvid;
+    wr32(lnk, SHENG_DP_SW_MVID, tu.mvid);
+    wr32(lnk, SHENG_DP_SW_NVID, tu.nvid);
+
+    const uint32_t hTotal = static_cast<uint32_t>(m.h_active) + m.h_blank;
+    const uint32_t vTotal = static_cast<uint32_t>(m.v_active) + m.v_blank;
+    const uint32_t hBackPorch = (m.h_blank > m.h_front_porch + m.h_sync_width)
+        ? (static_cast<uint32_t>(m.h_blank) - m.h_front_porch - m.h_sync_width) : 16u;
+    const uint32_t vBackPorch = (m.v_blank > m.v_front_porch + m.v_sync_width)
+        ? (static_cast<uint32_t>(m.v_blank) - m.v_front_porch - m.v_sync_width) : 4u;
+    const uint32_t hStart = m.h_sync_width + hBackPorch;
+    const uint32_t vStart = m.v_sync_width + vBackPorch;
+
+    wr32(lnk, SHENG_DP_TOTAL_HOR_VER, (vTotal << 16) | hTotal);
+    wr32(lnk, SHENG_DP_START_HOR_VER, (vStart << 16) | hStart);
+    wr32(lnk, SHENG_DP_HSYNC_VSYNC_POL,
+         (static_cast<uint32_t>(m.v_sync_neg & 1u) << 31) |
+         (static_cast<uint32_t>(m.v_sync_width) << 16) |
+         (static_cast<uint32_t>(m.h_sync_neg & 1u) << 15) |
+         static_cast<uint32_t>(m.h_sync_width));
+    wr32(lnk, SHENG_DP_ACTIVE_HOR_VER, (static_cast<uint32_t>(m.v_active) << 16) | m.h_active);
+    wr32(lnk, SHENG_DP_VALID_BOUNDARY, tu.valid_boundary);
+    wr32(lnk, SHENG_DP_TU, tu.tu_size - 1u);
+    wr32(lnk, SHENG_DP_VALID_BOUNDARY2, tu.valid_boundary2);
+
+    wr32(p0, SHENG_DP_P0_STREAM_CFG, (rd32(lnk, SHENG_DP_MAINLINK_CTRL) >> 8) & 1u);
+    wr32(p0, SHENG_DP_P0_INTF_CONFIG, rd32(p0, SHENG_DP_P0_INTF_CONFIG) | (1u << 4)); // DATABUS_WIDEN
+
+    if (enableTpg) {
+        const uint32_t tpgHAct = m.h_active / 2u; // widebus halves active count in P0 TPG
+        const uint32_t tpgHTot = tpgHAct + hBackPorch + m.h_sync_width + m.h_front_porch;
+        const uint32_t hsyncEndX = tpgHTot - m.h_front_porch - 1u;
+        const uint32_t dispVStart = vStart * tpgHTot + hStart;
+        const uint32_t dispVEnd = (vStart + m.v_active) * tpgHTot - m.h_front_porch - 1u;
+
+        wr32(p0, SHENG_DP_P0_INTF_HSYNC_CTL, (tpgHTot << 16) | m.h_sync_width);
+        wr32(p0, SHENG_DP_P0_INTF_VSYNC_PER_F0, vTotal * tpgHTot);
+        wr32(p0, SHENG_DP_P0_INTF_VSYNC_PW_F0, m.v_sync_width * tpgHTot);
+        wr32(p0, SHENG_DP_P0_INTF_VSYNC_PER_F1, 0u);
+        wr32(p0, SHENG_DP_P0_INTF_VSYNC_PW_F1, 0u);
+        wr32(p0, SHENG_DP_P0_DISP_HCTL, (hsyncEndX << 16) | hStart);
+        wr32(p0, SHENG_DP_P0_ACTIVE_HCTL, 0u);
+        wr32(p0, SHENG_DP_P0_DISP_VSTART_F0, dispVStart);
+        wr32(p0, SHENG_DP_P0_DISP_VEND_F0, dispVEnd);
+        wr32(p0, SHENG_DP_P0_DISP_VSTART_F1, 0u);
+        wr32(p0, SHENG_DP_P0_DISP_VEND_F1, 0u);
+        wr32(p0, SHENG_DP_P0_ACTIVE_VSTART_F0, 0u);
+        wr32(p0, SHENG_DP_P0_ACTIVE_VEND_F0, 0u);
+        wr32(p0, SHENG_DP_P0_ACTIVE_VSTART_F1, 0u);
+        wr32(p0, SHENG_DP_P0_ACTIVE_VEND_F1, 0u);
+        wr32(p0, SHENG_DP_P0_POLARITY_CTL, 0u);
+
+        wr32(p0, SHENG_DP_P0_TPG_MAIN_CTRL, 0x100u); // checkered color bars
+        wr32(p0, SHENG_DP_P0_TPG_VIDEO_CFG, 0x05u);  // 8-bit RGB
+        wr32(p0, SHENG_DP_P0_BIST_ENABLE, 1u);
+        wr32(p0, SHENG_DP_P0_TIMING_ENG_EN, rd32(p0, SHENG_DP_P0_TIMING_ENG_EN) | 0x101u);
+        st->snap.tpg_enabled = 1u;
+    } else {
+        wr32(p0, SHENG_DP_P0_TPG_MAIN_CTRL, 0u);
+        wr32(p0, SHENG_DP_P0_BIST_ENABLE, 0u);
+        wr32(p0, SHENG_DP_P0_TIMING_ENG_EN, (rd32(p0, SHENG_DP_P0_TIMING_ENG_EN) & ~1u) | 0x100u);
+        st->snap.tpg_enabled = 0u;
+    }
+
+    const uint32_t safeLevel = (st->snap.link_lanes >= 4u) ? 5u : ((st->snap.link_lanes == 2u) ? 8u : 14u);
+    wr32(lnk, SHENG_DP_MAINLINK_LEVELS, (rd32(lnk, SHENG_DP_MAINLINK_LEVELS) & 0xfe0u) | safeLevel);
+    uint32_t ml = rd32(lnk, SHENG_DP_MAINLINK_CTRL);
+    ml &= ~(3u << 23);
+    wr32(lnk, SHENG_DP_MAINLINK_CTRL, ml | 1u | (1u << 25));
+
+    if (st->qmpPhy.va) {
+        const uintptr_t dpPhy = st->qmpPhy.va + SHENG_QMP_DP_PHY_OFF;
+        wr32(dpPhy, 0xc0u, 3u);
+        wr32(dpPhy, 0xc0u, 1u);
+    }
+    wr32(lnk, SHENG_DP_MISR_CTRL, 0x501u);
+    wr32(lnk, SHENG_DP_SRC_CRC_CTRL, 0x101u);
+
+    if (sendVideo) {
+        wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+        IODelay(200);
+        wr32(lnk, SHENG_DP_STATE_CTRL, 0x80u); // SEND_VIDEO
+        st->snap.mainlink_ready = waitMask(lnk, SHENG_DP_MAINLINK_READY, 1u, 1u, 100, 500) ? 1u : 0u;
+        st->snap.mainlink_ready_raw = rd32(lnk, SHENG_DP_MAINLINK_READY);
+        if (st->snap.mainlink_ready) st->snap.stage = 7u;
+    }
+    st->snap.active_mode = m;
+    st->snap.active_mode_valid = 1u;
+    return true;
+}
+
+// ---- Phase 3: SM8550 DPU 9.0 Second Scanout Pipeline (CTL_1 + DMA4/5 + LM4/5 + PP4/5 + MERGE_3D_2 + INTF_0) ----
+
+void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t outX,
+                      uint32_t sw, uint32_t sh, uint32_t iova, uint32_t stride, bool solidBlack) {
+    const uintptr_t m = st->mdss.va;
+    // Clone firmware-tuned SM8550 QoS/LUT/CDP/CLK defaults from VIG0 (read-only), keeping linear fetch.
+    // Clear all 3 HBB bits [20:18] (UBWC 4.0 hbbEnc) when cloning VIG0 defaults for linear fetch.
+    const uint32_t fetchCfg  = rd32(m, SHENG_DPU_VIG0 + 0x048u) & ~(7u << 18);
+    uint32_t dangerLut       = rd32(m, SHENG_DPU_VIG0 + 0x060u);
+    uint32_t safeLut         = rd32(m, SHENG_DPU_VIG0 + 0x064u);
+    const uint32_t qosCtrl   = rd32(m, SHENG_DPU_VIG0 + 0x06cu);
+    const uint32_t creq0     = rd32(m, SHENG_DPU_VIG0 + 0x074u);
+    const uint32_t creq1     = rd32(m, SHENG_DPU_VIG0 + 0x078u);
+    const uint32_t cdpCntl   = rd32(m, SHENG_DPU_VIG0 + 0x134u);
+    const uint32_t clkCtrl   = rd32(m, SHENG_DPU_VIG0 + 0x330u);
+    if (!dangerLut) dangerLut = 0x3ffffu; // sm8550_perf_data.danger_lut_tbl[0]
+    if (!safeLut)   safeLut   = 0xfe00u;  // sm8550_perf_data.safe_lut_tbl[0]
+
+    const uint32_t sz = (sh << 16) | sw;
+    wr32(m, dmaBase + 0x000u, sz);          // SRC_SIZE
+    wr32(m, dmaBase + 0x008u, sx);          // SRC_XY (sy=0)
+    wr32(m, dmaBase + 0x00cu, sz);          // OUT_SIZE
+    wr32(m, dmaBase + 0x010u, outX);        // OUT_XY (shared pair X for SM8550 DPU_MIXER_SOURCESPLIT)
+    wr32(m, dmaBase + 0x014u, iova);        // SRC0_ADDR
+    wr32(m, dmaBase + 0x024u, stride);      // SRC_YSTRIDE0
+    wr32(m, dmaBase + 0x030u, 0x000237ffu); // SRC_FORMAT: BGRA8888 (matches NativeDpuLayers)
+    wr32(m, dmaBase + 0x034u, 0x03020001u); // SRC_UNPACK_PATTERN: BGRA
+    wr32(m, dmaBase + 0x038u, solidBlack ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
+    wr32(m, dmaBase + 0x044u, 0u);          // SRC_CONSTANT_COLOR (black)
+    wr32(m, dmaBase + 0x048u, fetchCfg);
+    wr32(m, dmaBase + 0x060u, dangerLut);
+    wr32(m, dmaBase + 0x064u, safeLut);
+    wr32(m, dmaBase + 0x06cu, qosCtrl);
+    wr32(m, dmaBase + 0x074u, creq0);
+    wr32(m, dmaBase + 0x078u, creq1);
+    wr32(m, dmaBase + 0x0b4u, 0u);
+    wr32(m, dmaBase + 0x134u, cdpCntl);
+    wr32(m, dmaBase + 0x170u, 0u);          // SSPP_MULTIRECT_OPMODE = single-rect
+    wr32(m, dmaBase + 0x330u, clkCtrl);     // SSPP_CLK_CTRL (DPU 9.0 DMA block ends at +0x344)
+}
+
+void dpDpuStopLocked(ShengDpState *st) {
+    if (&sheng_ext_vblank_enable) sheng_ext_vblank_enable(false);
+    __atomic_store_n(&st->dpuActiveFlag, 0u, __ATOMIC_RELEASE);
+    if (!st->dpuActive || !st->mdss.va) {
+        st->dpuActive = false;
+        st->dpuDual = false;
+        st->snap.dpu_active = 0u;
+        st->snap.dpu_dual = 0u;
+        return;
+    }
+    const uintptr_t m = st->mdss.va;
+    wr32(m, SHENG_DPU_INTF0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
+    IODelay(20000);
+    wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);  // CTL_LAYER(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x024u, 0u);  // CTL_LAYER(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0c8u, 0u);  // CTL_LAYER_EXT4(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x0ccu, 0u);  // CTL_LAYER_EXT4(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0fcu, 0u);  // CTL_FETCH_PIPE_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0e4u, 0u);  // CTL_MERGE_3D_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 0u);  // CTL_INTF_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);  // CTL_INTF_MASTER
+    wr32(m, SHENG_DPU_CTL1 + 0x100u, 0u);  // CTL_MERGE_3D_FLUSH
+    wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);  // CTL_INTF_FLUSH (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x018u, SHENG_DPU_FLUSH_CTL | SHENG_DPU_FLUSH_INTF);
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);        // MERGE_3D_MODE = 0
+    wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu); // unbind INTF_MUX
+    st->dpuActive = false;
+    st->dpuDual = false;
+    st->snap.dpu_active = 0u;
+    st->snap.dpu_dual = 0u;
+}
+
+void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
+    if (st->dpuActive) dpDpuStopLocked(st);
+    if (st->dpMmio.va) {
+        // Clear P0 TPG/timing engine while pixel0_clk is still running, and disable mainlink
+        // while link_clk is still running. Never touch DP_P0/DP_LINK after disabling clocks or
+        // resetting the DP PHY PLL (causes immediate SM8550 MDSS NOC hang).
+        if (st->pixelClkOn) {
+            const uintptr_t p0 = st->dpMmio.va + SHENG_DP_P0_OFF;
+            wr32(p0, SHENG_DP_P0_TPG_MAIN_CTRL, 0u);
+            wr32(p0, SHENG_DP_P0_BIST_ENABLE, 0u);
+            wr32(p0, SHENG_DP_P0_TIMING_ENG_EN, 0u);
+        }
+        if (st->linkClkOn) dpCtrlMainlinkDisable(st);
+    }
+    dispccDisableLinkClks(st);
+    if (st->phyPowered || !keepAux) {
+        phyPowerOff(st, keepAux);
+    }
+}
+
+bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
+    if (st->systemSleeping || !st->snap.trained || !st->dpMmio.va) return false;
+    if (!mapWin(st->mdss, SHENG_DPU_MDSS_BASE, SHENG_DPU_MDSS_SIZE)) return false;
+
+    ShengDpDpuPlan plan;
+    if (!sheng_dp_dpu_plan_mode(&mode, &plan)) return false;
+
+    if (st->dpuActive) dpDpuStopLocked(st);
+
+    // Pause active DP stream cleanly before reprogramming PIXEL0_RCG / MSA / TU.
+    const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
+    if (st->linkClkOn) {
+        wr32(lnk, SHENG_DP_STATE_CTRL, 1u << 8); // PUSH_IDLE
+        IODelay(2000);
+        wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+    }
+
+    // Retrain at a higher link rate if the requested mode exceeds current trained link budget.
+    const uint32_t curCap = sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes);
+    if (mode.pixel_clock_khz > curCap) {
+        const uint32_t dpcdMax = st->snap.dpcd.max_link_rate_khz;
+        const uint32_t needRate = sheng_dp_choose_link_rate(&mode, st->snap.link_lanes, dpcdMax);
+        if (needRate > st->snap.link_rate_khz && needRate <= dpcdMax) {
+            const uint32_t prevRate = st->snap.link_rate_khz;
+            const uint8_t prevLanes = st->snap.link_lanes;
+            const bool rev = st->snap.reverse != 0u;
+            if (!dpTrainAt(st, needRate, prevLanes, rev)) {
+                (void)dpTrainAt(st, prevRate, prevLanes, rev);
+                return false;
+            }
+        }
+    }
+
+    // Program PIXEL0_RCG + MSA + TU + P0 (TPG off; defer SEND_VIDEO until INTF_0 starts streaming).
+    if (!dpProgramStream(st, mode, false, false) || !st->pixelClkOn) return false;
+
+    const uintptr_t m = st->mdss.va;
+    const bool dual = plan.dual_lm != 0u;
+
+    // 1. Disable INTF_0 timing engine while reconfiguring.
+    wr32(m, SHENG_DPU_INTF0 + 0x000u, 0u);
+
+    // 2. Program DMA4 (and DMA5 when dual-LM: width > 2560 or pclk > 300 MHz).
+    // Under SM8550 DPU_MIXER_SOURCESPLIT, DMA5 takes shared-pair OUT_XY.x = slice_left.
+    dpDpuProgramSspp(st, SHENG_DPU_DMA4, 0u, 0u, plan.slice_left, plan.height, iova, stride, solidBlack);
+    if (dual) {
+        dpDpuProgramSspp(st, SHENG_DPU_DMA5, plan.slice_left, plan.slice_left, plan.slice_right, plan.height, iova, stride, solidBlack);
+    }
+
+    // 3. Program LM_4 (and LM_5 when dual) with opaque Stage-0 replace blend.
+    wr32(m, SHENG_DPU_LM4 + 0x000u, 0u);
+    wr32(m, SHENG_DPU_LM4 + 0x004u, (plan.height << 16) | plan.slice_left);
+    wr32(m, SHENG_DPU_LM4 + 0x008u, 0u);
+    wr32(m, SHENG_DPU_LM4 + 0x010u, 0u);
+    wr32(m, SHENG_DPU_LM4 + 0x024u, 0x00ff0000u); // BLEND0_CONST_ALPHA (fg=0xff, bg=0)
+    wr32(m, SHENG_DPU_LM4 + 0x020u, 0x00000400u); // BLEND0_OP (opaque FG)
+    if (dual) {
+        wr32(m, SHENG_DPU_LM5 + 0x000u, 1u << 31); // right half of LM pair (SPLIT_LEFT_RIGHT)
+        wr32(m, SHENG_DPU_LM5 + 0x004u, (plan.height << 16) | plan.slice_right);
+        wr32(m, SHENG_DPU_LM5 + 0x008u, 0u);
+        wr32(m, SHENG_DPU_LM5 + 0x010u, 0u);
+        wr32(m, SHENG_DPU_LM5 + 0x024u, 0x00ff0000u);
+        wr32(m, SHENG_DPU_LM5 + 0x020u, 0x00000400u);
+    }
+
+    // 4. Program PP_4/5 & MERGE_3D_2 (BLEND_3D_H_ROW_INT = 3 when dual, 0 when single).
+    wr32(m, SHENG_DPU_PP4 + 0x0e0u, 0u);
+    if (dual) wr32(m, SHENG_DPU_PP5 + 0x0e0u, 0u);
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x000u, 0u); // MERGE_3D_MUX
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, dual ? 3u : 0u); // MERGE_3D_MODE
+
+    // 5. Program INTF_0 (widebus=1, verified bit-for-bit against Linux dpu_hw_intf.c).
+    wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f0004u); // INTF_MUX = PINGPONG_4
+    wr32(m, SHENG_DPU_INTF0 + 0x008u, plan.hsync_ctl);
+    wr32(m, SHENG_DPU_INTF0 + 0x00cu, plan.vsync_per_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x014u, plan.vsync_pw_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x03cu, plan.disp_hctl);
+    wr32(m, SHENG_DPU_INTF0 + 0x01cu, plan.disp_vstart_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x024u, plan.disp_vend_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x040u, plan.disp_hctl);
+    wr32(m, SHENG_DPU_INTF0 + 0x02cu, plan.act_vstart_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x034u, plan.act_vend_f0);
+    wr32(m, SHENG_DPU_INTF0 + 0x044u, 0u);
+    wr32(m, SHENG_DPU_INTF0 + 0x048u, 0u);
+    wr32(m, SHENG_DPU_INTF0 + 0x04cu, 0u);
+    wr32(m, SHENG_DPU_INTF0 + 0x050u, plan.pol_ctl);
+    wr32(m, SHENG_DPU_INTF0 + 0x0a8u, 3u); // INTF_FRAME_LINE_COUNT_EN
+    wr32(m, SHENG_DPU_INTF0 + 0x004u, (1u << 29) | (1u << 30)); // INTF_CONFIG (ACTIVE_H_EN | ACTIVE_V_EN)
+    wr32(m, SHENG_DPU_INTF0 + 0x090u, 0x2100u);     // INTF_PANEL_FORMAT (8bpc RGB)
+    wr32(m, SHENG_DPU_INTF0 + 0x060u, 0x00000011u); // INTF_CONFIG2 (DATA_HCTL_EN | DATABUS_WIDEN)
+    wr32(m, SHENG_DPU_INTF0 + 0x064u, plan.disp_hctl);
+    wr32(m, SHENG_DPU_INTF0 + 0x068u, 0u);
+
+    // 6. Program CTL_1 active path (DPU 9.0 CTL_DEFAULT_GROUP_ID << 28 = 0xf0000000, video mode).
+    wr32(m, SHENG_DPU_CTL1 + 0x014u, 0xf0000000u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0e8u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0ecu, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0f0u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0e4u, plan.merge_3d_active);
+    wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 1u); // CTL_INTF_ACTIVE (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x134u, 1u); // CTL_INTF_MASTER (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x0fcu, plan.fetch_pipe_active);
+
+    // Clear EXT..EXT3 for LM_4 (0x50/0x80/0xb0) & LM_5 (0x54/0x84/0xb4).
+    wr32(m, SHENG_DPU_CTL1 + 0x050u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x080u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0b0u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x054u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x084u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x0b4u, 0u);
+    // SM8550 DPU_MIXER_SOURCESPLIT: dual-LM stages BOTH DMA4 (bits 3:0) and DMA5 (bits 7:4)
+    // identically into LM_4 and LM_5 (verified against Linux dpu_crtc.c:_dpu_crtc_blend_setup).
+    const uint32_t ext4Pair = dual ? (2u | (2u << 4)) : 2u;
+    wr32(m, SHENG_DPU_CTL1 + 0x010u, 1u << 24);               // CTL_LAYER(LM_4) = BORDER_OUT
+    wr32(m, SHENG_DPU_CTL1 + 0x0c8u, ext4Pair);               // CTL_LAYER_EXT4(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x024u, dual ? (1u << 24) : 0u); // CTL_LAYER(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0ccu, dual ? ext4Pair : 0u);   // CTL_LAYER_EXT4(LM_5)
+
+    wr32(m, SHENG_DPU_CTL1 + 0x100u, plan.merge_3d_active);
+    wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u); // CTL_INTF_FLUSH (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x128u, 1u); // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
+    wr32(m, SHENG_DPU_CTL1 + 0x018u, plan.ctl_flush_start);
+    wr32(m, SHENG_DPU_CTL1 + 0x01cu, 1u); // CTL_START
+
+    // 7. Enable INTF_0 timing engine & VSync IRQ, then cleanly transition SEND_VIDEO (0 -> 0x80).
+    wr32(m, SHENG_DPU_INTF0 + 0x000u, 1u);
+    if (&sheng_ext_vblank_enable) sheng_ext_vblank_enable(true);
+
+    IODelay(2000);
+    wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
+    IODelay(200);
+    wr32(lnk, SHENG_DP_STATE_CTRL, 0x80u);
+    st->snap.mainlink_ready = waitMask(lnk, SHENG_DP_MAINLINK_READY, 1u, 1u, 200, 500) ? 1u : 0u;
+    st->snap.mainlink_ready_raw = rd32(lnk, SHENG_DP_MAINLINK_READY);
+
+    st->dpuActive = true;
+    st->dpuDual = dual;
+    st->dpuWidth = plan.width;
+    st->dpuHeight = plan.height;
+    st->dpuIova = iova;
+    st->dpuStride = stride;
+    st->snap.dpu_active = 1u;
+    st->snap.dpu_dual = plan.dual_lm;
+    st->snap.stage = 7u;
+    __atomic_store_n(&st->dpuActiveFlag, 1u, __ATOMIC_RELEASE);
+    IOLog("sheng dp: dpu start %ux%u@%u dual=%u rdy=%u(%x)\n",
+          plan.width, plan.height, mode.refresh_hz, plan.dual_lm,
+          st->snap.mainlink_ready, st->snap.mainlink_ready_raw);
+    return true;
+}
+
+bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
+                     uint32_t width, uint32_t height, bool solidBlack) {
+    if (st->systemSleeping || !st->dpuActive || !st->mdss.va) return false;
+    const uintptr_t m = st->mdss.va;
+    const uint32_t w = width ? width : st->dpuWidth;
+    const uint32_t h = height ? height : st->dpuHeight;
+    const bool dual = st->dpuDual;
+    const uint32_t sliceL = dual ? (w / 2u) : w;
+    const uint32_t op = solidBlack ? 0x80400000u : 0x80000000u;
+
+    auto prog = [&](uint32_t d, uint32_t sx, uint32_t outX, uint32_t sw) {
+        wr32(m, d + 0x000u, (h << 16) | sw);
+        wr32(m, d + 0x008u, sx);
+        wr32(m, d + 0x00cu, (h << 16) | sw);
+        wr32(m, d + 0x010u, outX);
+        wr32(m, d + 0x014u, iova);
+        wr32(m, d + 0x024u, stride);
+        wr32(m, d + 0x030u, 0x000237ffu);
+        wr32(m, d + 0x034u, 0x03020001u);
+        wr32(m, d + 0x038u, op);
+        wr32(m, d + 0x044u, 0u);
+    };
+    prog(SHENG_DPU_DMA4, 0u, 0u, sliceL);
+    uint32_t flush = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
+    if (dual) {
+        prog(SHENG_DPU_DMA5, sliceL, sliceL, w - sliceL);
+        flush |= SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5;
+    }
+    wr32(m, SHENG_DPU_CTL1 + 0x018u, flush);
+    st->dpuIova = iova;
+    st->dpuStride = stride;
+    ++st->snap.dpu_flips;
+    return true;
+}
+
+bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool enableTpg, bool sendVideo) {
+    if (!st->snap.dpcd_ok) return false;
+    const uint8_t phyMaxLanes = fourLane ? 4u : 2u;
+    const uint8_t availLanes = (st->snap.dpcd.max_lanes < phyMaxLanes) ? st->snap.dpcd.max_lanes : phyMaxLanes;
+    const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : 270000u;
+
+    ShengDpTiming mode;
+    if (st->snap.edid.valid && st->modeIdx < st->snap.edid.mode_count &&
+        st->snap.edid.modes[st->modeIdx].pixel_clock_khz <= sheng_dp_max_pclk_for_link(maxRate, availLanes)) {
+        mode = st->snap.edid.modes[st->modeIdx];
+    } else {
+        (void)sheng_dp_pick_best_mode(&st->snap.edid, availLanes, maxRate, &mode);
+    }
+
+    const uint32_t prefRate = sheng_dp_choose_link_rate(&mode, availLanes, maxRate);
+    static const uint32_t kDescRates[4] SHENG_DP_RO_CONST = {810000u, 540000u, 270000u, 162000u};
+
+    // Try preferred rate first, then walk down rates; if primary laneMap fails, auto-try reversed laneMap once.
+    bool trained = dpTrainAt(st, prefRate, availLanes, reverse);
+    if (!trained) {
+        for (unsigned r = 0; r < 4u && !trained; ++r) {
+            if (kDescRates[r] > maxRate || kDescRates[r] == prefRate) continue;
+            trained = dpTrainAt(st, kDescRates[r], availLanes, reverse);
+        }
+    }
+    if (!trained && availLanes > 2u) {
+        trained = dpTrainAt(st, prefRate, 2u, reverse) || dpTrainAt(st, 270000u, 2u, reverse);
+    }
+    if (!trained) {
+        // One automatic fallback for sheng data-lanes=<3 2 1 0> PCB lane ordering if straight 0xe4 did not train.
+        const uint8_t altMap = (st->laneMap == SHENG_DP_LANE_MAP_STRAIGHT)
+            ? SHENG_DP_LANE_MAP_REVERSED : SHENG_DP_LANE_MAP_STRAIGHT;
+        st->laneMap = altMap;
+        trained = dpTrainAt(st, prefRate, availLanes, reverse) || dpTrainAt(st, 270000u, availLanes, reverse);
+        if (!trained) st->laneMap = (altMap == SHENG_DP_LANE_MAP_REVERSED) ? SHENG_DP_LANE_MAP_STRAIGHT : SHENG_DP_LANE_MAP_REVERSED;
+    }
+
+    if (!trained) {
+        IOLog("sheng dp: link train failed rate=%u lanes=%u map=%x cr=%u eq=%u\n",
+              prefRate, availLanes, st->laneMap, st->snap.cr_ok, st->snap.eq_ok);
+        return false;
+    }
+
+    // Re-check chosen mode against actual trained link capacity.
+    if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes)) {
+        (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
+    }
+    const bool ok = dpProgramStream(st, mode, enableTpg, sendVideo);
+    IOLog("sheng dp: trained %u/%uln map=%x mode=%ux%u@%u tpg=%u rdy=%u(%x)\n",
+          st->snap.link_rate_khz, st->snap.link_lanes, st->laneMap,
+          mode.h_active, mode.v_active, mode.refresh_hz,
+          st->snap.tpg_enabled, st->snap.mainlink_ready, st->snap.mainlink_ready_raw);
+    return ok;
+}
+
+void clearSinkInfo(ShengDpState *st) {
+    st->snap.dpcd_ok = 0u;
+    memset(&st->snap.dpcd, 0, sizeof(st->snap.dpcd));
+    memset(st->dpcdRaw, 0, sizeof(st->dpcdRaw));
+    st->snap.sink_count = 0u;
+    st->snap.edid_bytes = 0u;
+    memset(&st->snap.edid, 0, sizeof(st->snap.edid));
+    st->snap.trained = 0u;
+    st->snap.cr_ok = 0u;
+    st->snap.eq_ok = 0u;
+    st->snap.tpg_enabled = 0u;
+    st->snap.mainlink_ready = 0u;
+    st->snap.mainlink_ready_raw = 0u;
+    st->snap.active_mode_valid = 0u;
+}
+
+void notifyHotplugUnlocked(ShengDpState *st, bool connected) {
+    IOLockLock(st->lock);
+    const ShengDpHotplugCb cb = st->hotplugCb;
+    void *ctx = st->hotplugCtx;
+    if ((connected && st->systemSleeping) || st->hotplugReported == connected) {
+        IOLockUnlock(st->lock);
+        return;
+    }
+    st->hotplugReported = connected;
+    IOLockUnlock(st->lock);
+    if (cb) cb(connected, ctx);
+}
+
+void teardownDpLocked(ShengDpState *st, bool usbOnly, bool reverse, bool sendSinkD3) {
+    dpQuiesceLinkLocked(st, true);
+    if (sendSinkD3 && st->phyAuxReady && st->snap.dpcd_ok) {
+        (void)dpcdWriteByte(st, 0x00600u, 0x02u); // Sink D3 while cable still attached (sleep)
+    }
+    phyPowerOff(st, false);
+    dispccDisableAuxClk(st);
+    (void)fsaConfigure(st, false, reverse);
+    if (&qcom_ps5169_set_mode) {
+        uint16_t id = 0u;
+        const int rc = qcom_ps5169_set_mode(usbOnly ? SHENG_PS5169_USB : SHENG_PS5169_SAFE, reverse, &id);
+        st->snap.ps5169_ok = (rc == 0) ? 1u : 0u;
+        if (id) st->snap.ps5169_id = id;
+    }
+    if (&qcom_qmp_set_dp_mode) (void)qcom_qmp_set_dp_mode(false, false, reverse);
+    clearSinkInfo(st);
+    st->appliedActive = false;
+    st->snap.dp_active = 0u;
+    __atomic_store_n(&st->dpActiveFlag, 0u, __ATOMIC_RELEASE);
+    st->snap.stage = 1u;
+}
+
+void probeHardwareReadOnly(ShengDpState *st) {
+    (void)fsaEnsureProbed(st);
+    if (mapWin(st->gcc39, SHENG_GCC_USB3_COM_AUX_PA, 0x1000u)) {
+        st->snap.usb_com_aux = rd32(st->gcc39.va, SHENG_GCC_USB3_COM_AUX_OFF);
+    }
+    if (mapWin(st->dispCc, SHENG_DISPCC_BASE, SHENG_DISPCC_SIZE)) {
+        st->snap.disp_gdsc = rd32(st->dispCc.va, SHENG_DISPCC_MDSS_GDSC);
+        st->snap.disp_aux_cbcr = rd32(st->dispCc.va, SHENG_DISPCC_DPTX0_AUX_CBCR);
+    }
+    if (st->auxClkOn && mapWin(st->dpMmio, SHENG_DP_MMIO_BASE, SHENG_DP_MMIO_SIZE)) {
+        st->snap.dp_hw_version = rd32(st->dpMmio.va + SHENG_DP_AHB_OFF, SHENG_DP_HW_VERSION);
+    }
+}
+
+bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hpdHigh, bool forceProbe) {
+    const bool fsaOk = fsaConfigure(st, true, reverse);
+    bool psOk = false;
+    uint16_t psId = 0u;
+    if (&qcom_ps5169_set_mode) {
+        psOk = qcom_ps5169_set_mode(fourLane ? SHENG_PS5169_DP4 : SHENG_PS5169_USB_DP2, reverse, &psId) == 0;
+        st->snap.ps5169_ok = psOk ? 1u : 0u;
+        if (psId) st->snap.ps5169_id = psId;
+    }
+    if (!fsaOk || !psOk) {
+        IOLog("sheng dp: mux setup failed fsa=%u(%x) ps5169=%u(%x)\n",
+              fsaOk ? 1u : 0u, st->snap.fsa_id, psOk ? 1u : 0u, st->snap.ps5169_id);
+        return false;
+    }
+    st->snap.stage = 3u;
+
+    if (!dispccEnableAuxClk(st) || !phyAuxInit(st, fourLane, reverse)) {
+        IOLog("sheng dp: aux init failed gdsc=%x cbcr=%x com=%x\n",
+              st->snap.disp_gdsc, st->snap.disp_aux_cbcr, st->snap.usb_com_aux);
+        return false;
+    }
+    dpAuxEnable(st);
+    st->snap.stage = 4u;
+
+    if (!hpdHigh && !forceProbe) {
+        clearSinkInfo(st);
+        return false;
+    }
+
+    IOSleep(20);
+    clearSinkInfo(st);
+
+    if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
+        st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
+        uint8_t sc = 0u;
+        if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
+    }
+
+    memset(st->edidRaw, 0, sizeof(st->edidRaw));
+    if (dpReadEdidBlock(st, 0u, st->edidRaw)) {
+        uint32_t total = 128u;
+        unsigned ext = st->edidRaw[126];
+        if (ext > 3u) ext = 3u;
+        for (unsigned b = 1u; b <= ext; ++b) {
+            if (!dpReadEdidBlock(st, b, st->edidRaw + b * 128u)) break;
+            total = (b + 1u) * 128u;
+        }
+        st->snap.edid_bytes = total;
+        if (sheng_dp_edid_parse(st->edidRaw, total, &st->snap.edid)) {
+            st->snap.stage = 5u;
+        }
+    }
+
+    IOLog("sheng dp: phase1 lanes=%u rev=%u dpcd=%u(r%x/%u/%uln) edid=%u(%s %u modes)\n",
+          fourLane ? 4u : 2u, reverse ? 1u : 0u, st->snap.dpcd_ok, st->snap.dpcd.rev,
+          st->snap.dpcd.max_link_rate_khz, st->snap.dpcd.max_lanes,
+          st->snap.edid.valid, st->snap.edid.name[0] ? st->snap.edid.name : st->snap.edid.mfg,
+          st->snap.edid.mode_count);
+    return st->snap.dpcd_ok != 0u;
+}
+
+void dpWorker(void *param, wait_result_t) {
+    auto *st = static_cast<ShengDpState *>(param);
+    thread_set_thread_name(current_thread(), "sheng-dp");
+
+    for (;;) {
+        IOLockLock(st->lock);
+        if (st->systemSleeping) {
+            IOLockUnlock(st->lock);
+            IOSleep(100);
+            continue;
+        }
+        const bool wakePending = st->wakePending;
+        if (wakePending) st->wakePending = false;
+        IOLockUnlock(st->lock);
+
+        if (wakePending) {
+            if (&sheng_display_standby_wait_awake) (void)sheng_display_standby_wait_awake();
+            IOSleep(150);
+            IOLockLock(st->lock);
+            const bool stillSleeping = st->systemSleeping;
+            IOLockUnlock(st->lock);
+            if (stillSleeping) continue;
+        }
+
+        IOLockLock(st->lock);
+        if (st->systemSleeping) {
+            IOLockUnlock(st->lock);
+            IOSleep(100);
+            continue;
+        }
+        const bool dirty = st->dirty;
+        const bool reprobe = st->reprobeReq;
+        const bool diagReq = st->diagProbeReq;
+        const bool tearReq = st->teardownReq;
+        const bool tpgOn = st->tpgOnReq;
+        const bool tpgOff = st->tpgOffReq;
+        const bool toggleMap = st->toggleLaneMapReq;
+        const bool cycleMode = st->cycleModeReq;
+        st->dirty = st->reprobeReq = st->diagProbeReq = st->teardownReq = false;
+        st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
+        const ShengDpAltmodeEvent ev = st->alt;
+        IOLockUnlock(st->lock);
+
+        if (diagReq) {
+            IOLockLock(st->lock);
+            probeHardwareReadOnly(st);
+            IOLockUnlock(st->lock);
+        }
+        if (tearReq) {
+            notifyHotplugUnlocked(st, false);
+            IOLockLock(st->lock);
+            teardownDpLocked(st, false, false, false);
+            IOLockUnlock(st->lock);
+        } else if (dirty || reprobe || tpgOn || tpgOff || toggleMap || cycleMode) {
+            int fourLane = 0, reverse = 0;
+            const bool active = sheng_dp_altmode_is_dp_active(&ev, &fourLane, &reverse) != 0;
+            bool wantHotplugOn = false, wantHotplugOff = false;
+
+            // Fast idempotent path: if DP is already trained & live with identical lane/orientation
+            // (e.g. redundant PD power-role/contract notify while charging through a C2DP hub),
+            // do NOT disturb the running QMP DP PHY PLL or DPU INTF_0 pipeline.
+            bool skipReconfigure = false;
+            if (active && ev.hpd_state != 0u && !reprobe && !tpgOn && !tpgOff && !toggleMap && !cycleMode) {
+                IOLockLock(st->lock);
+                if (st->appliedActive && st->appliedFourLane == (fourLane != 0) &&
+                    st->appliedReverse == (reverse != 0) && st->snap.trained != 0u &&
+                    (st->dpLevel < 3u || (st->dpuActive && st->hotplugReported))) {
+                    if (!ev.hpd_irq) {
+                        skipReconfigure = true;
+                    } else if (st->phyAuxReady) {
+                        uint8_t irqBuf[8] = {};
+                        if (dpcdRead(st, 0x00200u, irqBuf, sizeof(irqBuf))) {
+                            const uint8_t sc = irqBuf[0] & 0x3fu;
+                            const uint8_t ln = st->snap.link_lanes ? st->snap.link_lanes : 4u;
+                            if (sc > 0u && sheng_dp_check_cr(irqBuf + 2, ln) && sheng_dp_check_eq(irqBuf + 2, ln)) {
+                                skipReconfigure = true;
+                            }
+                        }
+                    }
+                }
+                IOLockUnlock(st->lock);
+            }
+            if (skipReconfigure) {
+                IOSleep(100);
+                continue;
+            }
+
+            // Never reset DP PHY PLL or disable DISPCC link/pixel0 clocks while DPU INTF_0 is scanning out:
+            // detach ShengExternalDisplay and stop INTF_0 first before any re-discovery or retrain.
+            const bool needHardwareReconfig = active && !tpgOff && (dirty || reprobe || tpgOn || toggleMap || cycleMode);
+            if (needHardwareReconfig) {
+                IOLockLock(st->lock);
+                const bool liveNow = st->hotplugReported || st->dpuActive;
+                IOLockUnlock(st->lock);
+                if (liveNow) {
+                    notifyHotplugUnlocked(st, false);
+                }
+            }
+
+            IOLockLock(st->lock);
+            if (st->systemSleeping) {
+                IOLockUnlock(st->lock);
+                IOSleep(100);
+                continue;
+            }
+            if (needHardwareReconfig) {
+                // Always quiesce DPU, DP_P0, DP_LINK, DISPCC link/pixel0 clocks, and PHY PLL
+                // BEFORE runDpDiscoveryLocked()/phyAuxInit() can touch DP_PHY_CTRL SW_RESET_PLL.
+                dpQuiesceLinkLocked(st, true);
+            }
+            if (toggleMap) {
+                st->laneMap = (st->laneMap == SHENG_DP_LANE_MAP_STRAIGHT)
+                    ? SHENG_DP_LANE_MAP_REVERSED : SHENG_DP_LANE_MAP_STRAIGHT;
+                st->snap.lane_map = st->laneMap;
+            }
+            if (cycleMode && st->snap.edid.mode_count > 0u) {
+                st->modeIdx = (st->modeIdx + 1u) % st->snap.edid.mode_count;
+            }
+            if (active) {
+                st->snap.dp_active = 1u;
+                __atomic_store_n(&st->dpActiveFlag, 1u, __ATOMIC_RELEASE);
+            }
+            st->snap.four_lane = fourLane ? 1u : 0u;
+            st->snap.reverse = reverse ? 1u : 0u;
+
+            if (active) {
+                const bool forceProbe = reprobe || tpgOn;
+                if (!ev.hpd_state && !forceProbe && st->phyAuxReady) {
+                    // HPD dropped (e.g. cable unplugging or monitor turned off): link is already
+                    // safely quiesced above; keep AUX armed without resetting DP PHY PLL.
+                    clearSinkInfo(st);
+                    st->appliedActive = false;
+                    st->snap.stage = 4u;
+                    wantHotplugOff = true;
+                } else {
+                    if (dirty || reprobe || !st->snap.dpcd_ok) {
+                        (void)runDpDiscoveryLocked(st, fourLane != 0, reverse != 0, ev.hpd_state != 0u, forceProbe);
+                    }
+                    const bool sinkReady = sheng_dp_sink_ready_for_display(
+                        st->dpLevel, st->snap.dpcd_ok, st->snap.dpcd.downstream_present,
+                        st->snap.sink_count, st->snap.edid.valid, st->snap.edid.mode_count,
+                        forceProbe ? 1 : 0) != 0;
+                    const bool wantTpg = tpgOn || (!tpgOff && st->dpLevel == 2u);
+                    const bool wantTrain = sinkReady && (wantTpg || toggleMap || cycleMode || st->dpLevel >= 2u);
+                    if (tpgOff && st->snap.trained && st->snap.active_mode_valid) {
+                        (void)dpProgramStream(st, st->snap.active_mode, false, false);
+                    } else if (wantTrain) {
+                        const bool sendVid = wantTpg || (st->dpLevel == 2u);
+                        if (trainAndStartLocked(st, fourLane != 0, reverse != 0, wantTpg, sendVid)) {
+                            st->appliedActive = true;
+                            st->appliedFourLane = (fourLane != 0);
+                            st->appliedReverse = (reverse != 0);
+                            if (st->dpLevel >= 3u && !wantTpg) wantHotplugOn = true;
+                        }
+                    } else {
+                        if (st->snap.dpcd_ok && !sinkReady) {
+                            IOLog("sheng dp: idle sink dpcd=1 dwn=%u sink=%u edid=%u modes=%u (waiting for powered display)\n",
+                                  st->snap.dpcd.downstream_present, st->snap.sink_count,
+                                  st->snap.edid.valid, st->snap.edid.mode_count);
+                        }
+                        dpQuiesceLinkLocked(st, true);
+                        st->appliedActive = false;
+                        if (!ev.hpd_state || !sinkReady) wantHotplugOff = true;
+                    }
+                }
+            } else if (st->phyAuxReady || st->auxClkOn || st->linkClkOn || st->pixelClkOn ||
+                       st->phyPowered || st->dpuActive || st->snap.stage > 2u || st->hotplugReported) {
+                wantHotplugOff = true;
+            } else {
+                st->appliedActive = false;
+                st->snap.dp_active = 0u;
+                __atomic_store_n(&st->dpActiveFlag, 0u, __ATOMIC_RELEASE);
+                st->snap.stage = st->snap.alt_valid ? 2u : 1u;
+            }
+            IOLockUnlock(st->lock);
+
+            if (wantHotplugOff) {
+                notifyHotplugUnlocked(st, false);
+                IOLockLock(st->lock);
+                if (!active) teardownDpLocked(st, ev.mux_ctrl == SHENG_DP_MUX_USB3_ONLY, reverse != 0, false);
+                IOLockUnlock(st->lock);
+            } else if (wantHotplugOn) {
+                notifyHotplugUnlocked(st, true);
+            }
+        }
+        IOSleep(100);
+    }
+}
+
+} // namespace
+
+extern "C" {
+
+void sheng_dp_probe(void) {
+    const uint32_t lvl = dpBootArgLevel();
+    if (!lvl) return;
+    if (__atomic_load_n(&gDp, __ATOMIC_ACQUIRE)) return;
+
+    auto *st = static_cast<ShengDpState *>(IOMallocData(sizeof(ShengDpState)));
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->lock = IOLockAlloc();
+    if (!st->lock) {
+        IOFreeData(st, sizeof(ShengDpState));
+        return;
+    }
+    st->dpLevel = static_cast<uint8_t>(lvl);
+    st->laneMap = SHENG_DP_LANE_MAP_STRAIGHT;
+    st->snap.enabled = 1u;
+    st->snap.dp_level = static_cast<uint8_t>(lvl);
+    st->snap.stage = 1u;
+    st->snap.lane_map = st->laneMap;
+    __atomic_store_n(&gDpLevel, lvl, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
+
+    thread_t th = nullptr;
+    if (kernel_thread_start(dpWorker, st, &th) == KERN_SUCCESS && th) {
+        thread_deallocate(th);
+    }
+}
+
+uint32_t sheng_dp_altmode_start(uint8_t *out) {
+    if (!out || (!__atomic_load_n(&gDpLevel, __ATOMIC_ACQUIRE) && !dpBootArgLevel())) return 0u;
+    return sheng_dp_altmode_encode_pan_en(out);
+}
+
+uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
+    if (!__atomic_load_n(&gDpLevel, __ATOMIC_ACQUIRE) && !dpBootArgLevel()) return 0u;
+    ShengDpAltmodeEvent ev;
+    if (sheng_dp_altmode_decode(data, length, &ev) != SHENG_DP_ALT_NOTIFY) return 0u;
+
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (st && st->lock) {
+        IOLockLock(st->lock);
+        st->alt = ev;
+        st->snap.alt_valid = 1u;
+        ++st->snap.alt_count;
+        st->snap.svid = ev.svid;
+        st->snap.mux_ctrl = ev.mux_ctrl;
+        st->snap.pin_assign = ev.pin_assign;
+        st->snap.hpd_state = ev.hpd_state;
+        st->snap.reverse = (ev.orientation == SHENG_DP_ORI_REVERSE) ? 1u : 0u;
+        if (st->snap.stage < 2u) st->snap.stage = 2u;
+        st->dirty = true;
+        IOLockUnlock(st->lock);
+    }
+    return out ? sheng_dp_altmode_encode_pan_ack(out, ev.port_idx) : 0u;
+}
+
+size_t sheng_dp_format_report(char *out, size_t capacity) {
+    if (!out || capacity == 0u) return 0u;
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    ShengDpStatusSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    if (st && st->lock) {
+        IOLockLock(st->lock);
+        snap = st->snap;
+        if (st->dpuActive && st->mdss.va) {
+            snap.dpu_frames = rd32(st->mdss.va, SHENG_DPU_INTF0 + 0x0acu);
+        }
+        IOLockUnlock(st->lock);
+        if (&sheng_ext_vblank_count) snap.ext_vblanks = sheng_ext_vblank_count();
+        if (&sheng_ext_underrun_count) snap.ext_underruns = sheng_ext_underrun_count();
+    }
+    size_t pos = sheng_dp_format_status(out, capacity, &snap);
+    if (&sheng_ext_display_stats && pos + 1u < capacity) {
+        uint32_t e[12] = {};
+        sheng_ext_display_stats(e);
+        if (e[0] || e[5] || e[6] || e[11]) {
+            const int n = snprintf(out + pos, capacity - pos,
+                                   "ext conn=%u %ux%u@%u val=%u/%u(r%u) flip=%u/%u vsync=%u hp=%u\n",
+                                   e[0], e[1], e[2], e[3], e[5], e[6], e[7], e[8], e[9], e[10], e[11]);
+            if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
+        }
+    }
+    return pos;
+}
+
+int sheng_dp_control(int set, int value) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return -1;
+    if (!set) return st->lastCtrl;
+    if (value < 0 || value > 7) return -2;
+    IOLockLock(st->lock);
+    st->lastCtrl = value;
+    if (value == 1) st->reprobeReq = true;
+    else if (value == 2) st->diagProbeReq = true;
+    else if (value == 3) st->teardownReq = true;
+    else if (value == 4) st->tpgOnReq = true;
+    else if (value == 5) st->tpgOffReq = true;
+    else if (value == 6) st->toggleLaneMapReq = true;
+    else if (value == 7) st->cycleModeReq = true;
+    IOLockUnlock(st->lock);
+    return 0;
+}
+
+bool sheng_dp_is_ready(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool ready = st->snap.trained != 0u && st->snap.dp_active != 0u;
+    IOLockUnlock(st->lock);
+    return ready;
+}
+
+unsigned sheng_dp_get_edid(uint8_t *out, unsigned max_bytes) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !out || !max_bytes) return 0u;
+    IOLockLock(st->lock);
+    unsigned n = st->snap.edid_bytes;
+    if (n > sizeof(st->edidRaw)) n = sizeof(st->edidRaw);
+    if (n > max_bytes) n = max_bytes;
+    if (n) memcpy(out, st->edidRaw, n);
+    IOLockUnlock(st->lock);
+    return n;
+}
+
+unsigned sheng_dp_get_modes(struct ShengDpTiming *out, unsigned max_modes) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !out || !max_modes) return 0u;
+    IOLockLock(st->lock);
+    unsigned n = st->snap.edid.mode_count;
+    if (n > max_modes) n = max_modes;
+    for (unsigned i = 0; i < n; ++i) out[i] = st->snap.edid.modes[i];
+    IOLockUnlock(st->lock);
+    return n;
+}
+
+bool sheng_dp_get_active_mode(struct ShengDpTiming *out) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !out) return false;
+    IOLockLock(st->lock);
+    const bool ok = st->snap.active_mode_valid != 0u;
+    if (ok) *out = st->snap.active_mode;
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
+bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !mode) return false;
+    IOLockLock(st->lock);
+    const bool ok = dpProgramStream(st, *mode, enable_tpg, enable_tpg);
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
+void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_out,
+                           uint8_t *h_cm_out, char name_out[16]) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return;
+    IOLockLock(st->lock);
+    if (mfg_out) memcpy(mfg_out, st->snap.edid.mfg, 4u);
+    if (prod_out) *prod_out = st->snap.edid.product_id;
+    if (w_cm_out) *w_cm_out = st->snap.edid.width_cm;
+    if (h_cm_out) *h_cm_out = st->snap.edid.height_cm;
+    if (name_out) memcpy(name_out, st->snap.edid.name, 16u);
+    IOLockUnlock(st->lock);
+}
+
+void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return;
+    IOLockLock(st->lock);
+    st->hotplugCb = cb;
+    st->hotplugCtx = ctx;
+    const bool alreadyReady = (cb != nullptr && !st->systemSleeping && st->dpLevel >= 3u &&
+                               st->snap.trained != 0u && st->snap.dp_active != 0u &&
+                               !st->snap.tpg_enabled && !st->hotplugReported &&
+                               sheng_dp_sink_ready_for_display(st->dpLevel, st->snap.dpcd_ok,
+                                   st->snap.dpcd.downstream_present, st->snap.sink_count,
+                                   st->snap.edid.valid, st->snap.edid.mode_count, 0) != 0);
+    if (alreadyReady) st->hotplugReported = true;
+    IOLockUnlock(st->lock);
+    if (alreadyReady) cb(true, ctx);
+}
+
+uint32_t sheng_dp_max_pclk_khz(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return 0u;
+    IOLockLock(st->lock);
+    const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : (st->snap.four_lane ? 4u : 2u);
+    const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
+    const uint32_t cap = sheng_dp_max_pclk_for_link(maxRate, lanes);
+    IOLockUnlock(st->lock);
+    return cap;
+}
+
+bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_t stride, bool solid_black) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !mode) return false;
+    IOLockLock(st->lock);
+    const bool ok = dpDpuStartLocked(st, *mode, iova, stride, solid_black);
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
+bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool ok = dpDpuFlipLocked(st, iova, stride, width, height, solid_black);
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
+void sheng_dp_dpu_stop(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return;
+    IOLockLock(st->lock);
+    dpDpuStopLocked(st);
+    IOLockUnlock(st->lock);
+}
+
+uint32_t sheng_dp_dpu_frame_count(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !__atomic_load_n(&st->dpuActiveFlag, __ATOMIC_ACQUIRE) || !st->mdss.va) return 0u;
+    return rd32(st->mdss.va, SHENG_DPU_INTF0 + 0x0acu);
+}
+
+bool sheng_dp_dpu_flush_pending(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !__atomic_load_n(&st->dpuActiveFlag, __ATOMIC_ACQUIRE) || !st->mdss.va) return false;
+    return (rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x018u) & (SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5)) != 0u;
+}
+
+bool sheng_dp_dpu_is_active(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    return st && __atomic_load_n(&st->dpuActiveFlag, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool sheng_dp_is_active(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    return st && __atomic_load_n(&st->dpActiveFlag, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool sheng_dp_set_sink_power(bool on) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return false;
+    IOLockLock(st->lock);
+    const bool ok = !st->systemSleeping && st->phyAuxReady && st->snap.dpcd_ok &&
+                    dpcdWriteByte(st, 0x00600u, on ? 0x01u : 0x02u);
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
+void sheng_dp_sleep_quiesce(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return;
+    IOLockLock(st->lock);
+    st->systemSleeping = true;
+    st->wakePending = false;
+    const bool reverse = st->snap.reverse != 0u;
+    const bool sendSinkD3 = st->alt.hpd_state != 0u;
+    const bool hadHw = st->dpuActive || st->phyAuxReady || st->auxClkOn || st->linkClkOn ||
+                       st->pixelClkOn || st->phyPowered || st->hotplugReported;
+    IOLockUnlock(st->lock);
+
+    if (hadHw) {
+        // Detach ShengExternalDisplay synchronously (stops INTF_0, masks INTF_0 VSYNC/UNDERRUN IRQ,
+        // releases SMMU slots) before tearing down DP mainlink/clocks/PHY and before ShengDisplayStandby
+        // gates shared DISP_CC clocks into deep sleep.
+        notifyHotplugUnlocked(st, false);
+        IOLockLock(st->lock);
+        teardownDpLocked(st, false, reverse, sendSinkD3);
+        IOLockUnlock(st->lock);
+        IOLog("sheng dp: sleep quiesced\n");
+    }
+}
+
+void sheng_dp_sleep_wake(void) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock) return;
+    IOLockLock(st->lock);
+    const bool wasSleeping = st->systemSleeping;
+    st->systemSleeping = false;
+    if (wasSleeping) {
+        st->wakePending = true;
+        if (st->snap.alt_valid) st->dirty = true;
+    }
+    IOLockUnlock(st->lock);
+}
+
+} // extern "C"
