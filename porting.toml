@@ -387,7 +387,7 @@ result = "Bumped drivers/ShengUfs to d9cdb02ce0f9a601224612cbbc791dc71c101801 (U
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h"]
+paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h", "package/QcomQshPb.h", "package/QcomQshAls.h", "package/ShengAls.c"]
 inputs = ["UEFI GOP framebuffer, stride, pixel format, splash reservation and board panel/backlight controls."]
 configuration = ["Select GopFramebuffer; CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; artwork-display-gamut = sRGB.", "vsync=120 requests board display timing.", "dpu-scanout=2 lets the display pipes fetch the compositor surface through a stage 1 window of the display bank (TCR2 SEP 7); off by default. The flip waits for the GPU fence of the frame (always on).", "backlight=1 starts the backlight driver; backlight-control=0 leaves out backlight-control and the AppleARMBacklight metaclass answer."]
 procedure = ["Verify GOP address, dimensions, stride and pixel layout before enabling presentation.", "Build the late display archive with the selected OS ABI records, then check display publication and frame presentation."]
@@ -545,6 +545,13 @@ reference = "package/AppleARMBacklight.cpp"
 revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
 command = "python3 scripts/check-backlight-curve-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
 result = "Aligned kMacMarketingTable[17], kMinLevel=100, and lMinProduct/lMidProduct/lMaxProduct 1:1 with SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047; bar 0 stays dim-readable at DBV 100 / 1355 mNits instead of turning BL_EN off). All backlight curve (394204 + 129809 + 129809), standby (212x2), and 154 IOLog checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengAls.c"
+revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
+result = "Added opt-in QSH ALS auto-brightness (als=0 default, als=1 observe-only, als=2 closed-loop) using integer-only IEEE-754/curve math, EMA smoothing, hysteresis, manual override pause, and NO_WAKEUP display-off gating. All ASan/UBSan host tests PASS (qsh_als 89, qrtr 41, backlight curve, 154 IOLog checks). Left unmerged pending on-device verification."
 
 [[area]]
 id = "input"
@@ -797,6 +804,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
 command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c"
 result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB saved); keyboard code unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+command = "python3 scripts/check-qsh-als-host.py"
+result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; keyboard behavior unchanged."
 
 [[area.evidence]]
 kind = "host"
@@ -1205,6 +1219,13 @@ revision = "29b410533e411a6301a89188ef1bb9628e857a73"
 command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
 result = "AudioProbe.cpp macOS low-latency port (1 ms periods, BASEPRI_PREEMPT_HIGH audioThread) preserves TCS 2 / AppsSmmuLock serialization and does not alter USB stacks; lifecycle (26635 checks) and 154 IOLog checks PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+command = "python3 scripts/check-qsh-als-host.py"
+result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1359,6 +1380,13 @@ reference = "hal/ShengAudioPlugIn.c"
 revision = "29b410533e411a6301a89188ef1bb9628e857a73"
 command = "All 10 audio host suites + python3 scripts/build-sheng-audio-hal.py <out> arm64e-apple-macos27.0"
 result = "Rebased macOS CoreAudio low-latency port from #182 onto 16K main preserving effects_mode, volume_gain_q24, ar_stream_reserve()/kCfgOffset, CS35L43/fallback EQ, 16K PAGE_SIZE lambda, and per-client close(client). Latched ZeroTimeStampPeriod once (no dynamic period jump), enforced max-10 ms static_assert, skipped stale WriteMix frames (t < out_consumed), and added audio-* boot-args. All host suites and macOS HAL bundle build PASS (CDHash eba939f7b4cffe93ae3d95fa7cfa9495e7705247)."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/QcomQrtr.c"
+revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py"
+result = "Added optional QcomQrtrServiceEvent callback and ShengQrtr port/send/hook wrappers; sensor_pd services are only advertised when als!=0. QRTR (41 checks) and QSH ALS (89 checks) PASS under ASan/UBSan."
 
 [[area]]
 id = "power"
@@ -2092,6 +2120,13 @@ reference = "scripts/check-backlight-curve-host.py"
 revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
 command = "python3 scripts/check-backlight-curve-host.py && python3 scripts/check-power-policy-host.py"
 result = "Updated backlight curve and power policy host checks to assert exact bar 0..16 SharkyWoA g_PctToDbv roundtrip (DBV 100..2047) and LPM floor 100; all suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-qsh-als-host.py"
+revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-log-formats.py"
+result = "Added qsh_als_host.c, check-qsh-als-host.py, and optional [als] BootLog row gated on als!=0; ASan/UBSan tests and 154 IOLog checks PASS."
 
 [[area]]
 id = "arm64e-os"

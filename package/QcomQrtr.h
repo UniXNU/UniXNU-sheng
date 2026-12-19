@@ -28,6 +28,9 @@ typedef int (*QcomQrtrSend)(void *context, const uint8_t *packet, uint32_t lengt
 /* A data packet for one of our ports from node:port. */
 typedef void (*QcomQrtrReceive)(void *context, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from_port, const uint8_t *data,
                                 uint32_t length);
+/* Optional notification when a remote service is announced (added=1) or removed (added=0). */
+typedef void (*QcomQrtrServiceEvent)(void *context, QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t node, uint32_t port,
+                                     int added);
 
 struct QcomQrtr {
     uint32_t local_node, remote_node;  /* remote_node: QCOM_QRTR_NODE_BROADCAST until the remote's hello */
@@ -38,6 +41,8 @@ struct QcomQrtr {
     uint32_t local_count;
     struct {uint32_t service, instance, node, port;} remote[QCOM_QRTR_MAX_REMOTE];
     uint32_t remote_count;
+    QcomQrtrServiceEvent service_hook;
+    void *service_hook_context;
     /* counters for the log */
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
 };
@@ -54,6 +59,8 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
 /* Index of a remote service in the list, -1 when not announced. */
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);
+/* Registers an optional remote-service add/remove notification callback. */
+void qcom_qrtr_set_service_hook(QcomQrtr *q, QcomQrtrServiceEvent hook, void *context);
 
 /* ---- QMI messages carried in data packets: a 7-byte header (type, transaction, message id, length) and TLVs ---- */
 #define QCOM_QMI_HEADER 7u
