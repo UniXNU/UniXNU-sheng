@@ -2208,8 +2208,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     bool ifpcWasEnabled = false, ifpcWasActive = false, oobWakeOk = true;
     const bool liveGmuBlocksSwReset =
         ifpcFlag(kIfpcFlagWanted) || ifpcFlag(kIfpcFlagEnabled) ||
-        gVoteInputs.enable_ifpc != 0u || gVoteInputs.enable_acd != 0u ||
-        native_gpu_acd[0] != 0;
+        gVoteInputs.enable_ifpc != 0u || gVoteInputs.enable_acd != 0u;
     sheng_gpu_restart_gate_result gate{};
     if (gIfpc.lock) IOLockLock(gIfpc.lock);
     ifpcSetFlag(kIfpcFlagRecovering, true);
@@ -2256,7 +2255,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         char text[224];
         snprintf(text, sizeof text, kFmtRecFc, unsigned(gate.verdict),
                  (ifpcFlag(kIfpcFlagWanted) || ifpcWasEnabled || gVoteInputs.enable_ifpc != 0u) ? 1u : 0u,
-                 (gVoteInputs.enable_acd != 0u || native_gpu_acd[0] != 0) ? 1u : 0u,
+                 gVoteInputs.enable_acd != 0u ? 1u : 0u,
                  gate.gx_status, gate.ahb_status, gate.fence_ctrl, ao,
                  d[0], d[1], d[2], d[3], d[4], d[5], d[6]);
         IOLog("[adreno recovery] %s\n", text);

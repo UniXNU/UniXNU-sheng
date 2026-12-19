@@ -138,8 +138,7 @@ rst_start = probe.index('IOReturn gpuRestart(')
 rst_eval = probe.index('sheng_gpu_ifpc_evaluate_restart(', rst_start)
 rst_gate_expr = probe[rst_start:rst_eval]
 for needle in ('ifpcFlag(kIfpcFlagWanted)', 'ifpcFlag(kIfpcFlagEnabled)',
-               'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u',
-               'native_gpu_acd[0] != 0'):
+               'gVoteInputs.enable_ifpc != 0u', 'gVoteInputs.enable_acd != 0u'):
     if needle not in rst_gate_expr:
         raise SystemExit(f'FAIL: gpuRestart() liveGmuBlocksSwReset missing {needle!r}')
 if 'gGpuHfiReady' in rst_gate_expr:

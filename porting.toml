@@ -885,6 +885,13 @@ revision = "4c623073f91a583af0cbcab39436e44ec866019c"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/gpu_dcvs_policy_host.cpp"
 result = "Added SM8550 DTS-aligned 1 C hysteresis on intermediate GPU warm thermal ramp (warm_cap in ShengGpuDcvsState) and 2 s thermal snapshot freshness check in GpuPowerProbe.cpp before updating gpuMc (holds active cooldown when stale); gpu_dcvs_policy_host ASan/UBSan PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
+command = "CI run 50521553106 archive-18 error log check + grep native_gpu_acd"
+result = "Removed undeclared native_gpu_acd[0] references in gpuRestart() (lines 2212 and 2259), leaving gVoteInputs.enable_acd as the single ACD flag source; fixes macOS 27.3 kernel compile break."
+
 [[area]]
 id = "bluetooth"
 status = "device-verified"
@@ -1378,6 +1385,13 @@ reference = "package/GpuPowerProbe.cpp"
 revision = "4c623073f91a583af0cbcab39436e44ec866019c"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/gpu_dcvs_policy_host.cpp && python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-thermal-policy-host.py"
 result = "Aligned GPU warm thermal ramp with SM8550 DTS 1 C hysteresis, added 2 s thermal snapshot freshness check (holding active cooldown when stale), and passed effPressure to mem_bcm cap; all host tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
+command = "CI run 50521553106 archive-18 error log check + grep native_gpu_acd"
+result = "Removed undeclared native_gpu_acd[0] references in gpuRestart() (power area); gVoteInputs.enable_acd remains the single ACD state source."
 
 [[area]]
 id = "packaging"
@@ -1896,6 +1910,13 @@ reference = "package/tests/gpu_dcvs_policy_host.cpp"
 revision = "4c623073f91a583af0cbcab39436e44ec866019c"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/gpu_dcvs_policy_host.cpp && python3 scripts/check-cpufreq-snapshot-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Added 1 C warm-ramp hysteresis coverage in gpu_dcvs_policy_host.cpp; ASan/UBSan host tests, 24/24 cpufreq suites, thermal_policy_host, and 154 IOLog checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-gpu-power-host.py"
+revision = "25d4ab9dd3f0b0fdfec50db29fd217cc79ddfe55"
+command = "python3 scripts/check-gpu-power-host.py (needle check)"
+result = "Dropped undeclared native_gpu_acd[0] != 0 string assertion from check-gpu-power-host.py to match GpuPowerProbe.cpp; gVoteInputs.enable_acd != 0u assertion remains."
 
 [[area]]
 id = "arm64e-os"
