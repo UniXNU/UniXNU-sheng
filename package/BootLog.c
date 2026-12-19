@@ -339,6 +339,8 @@ extern volatile uint32_t native_gop_wait_reasons[4] __attribute__((weak_import))
 extern _Bool native_legacy_phase1_snapshot(uint64_t *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_check[8] __attribute__((weak_import));
 extern uint32_t native_ufs_dpu_live(unsigned reg) __attribute__((weak_import));
@@ -2139,6 +2141,14 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
     const volatile int32_t *s = native_dpu9_stats;
     snprintf(row, sizeof row, dpu9_fmt, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
     at = put(out, at, cap, row, sizeof row);
+    if (&native_dpu9_ubwc_diag) {
+      static const char dpu9_ubwc_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+        "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u";
+      const volatile uint32_t *u = native_dpu9_ubwc_diag;
+      const int32_t m = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
+      snprintf(row, sizeof row, dpu9_ubwc_fmt, m, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+      at = put(out, at, cap, row, sizeof row);
+    }
   }
   // The centre pixel of the last sampled half-float frame, in thousandths (1000 = 1.0): a known grey shown there tells whether the compositor
   // writes linear or encoded values (sRGB 128 is 216 linear and 502 encoded).
