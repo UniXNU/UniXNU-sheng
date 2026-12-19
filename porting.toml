@@ -139,7 +139,7 @@ result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args (now 875
 kind = "host"
 reference = "board.toml"
 revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
-command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+command = "python3 tomllib check on board.toml"
 result = "Added AppPredictionClient signed-text fixup (dyld_shared_cache_arm64e.11 +0x7389ac4) in macOS 27.3 board.toml so firmlinked user apps and Safari appear in Apps.app; TOML syntax validated."
 
 [[area]]
@@ -959,7 +959,7 @@ result = "Added temporary workaround scoped strictly to dyld offset 0x120000 in 
 kind = "host"
 reference = "board.toml"
 revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
-command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+command = "python3 tomllib check on board.toml"
 result = "Updated macOS 27.3 board.toml text_fixups with AppPredictionClient entry; USB boot arguments and wiring unchanged."
 
 [[area]]
@@ -1471,7 +1471,7 @@ result = "Appended sheng-tmp-dyld-initial-page-workaround.patch (temporary, scop
 kind = "host"
 reference = "board.toml"
 revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
-command = "python3 -c 'import tomllib; tomllib.load(open("board.toml","rb"))'"
+command = "python3 tomllib check on board.toml"
 result = "Updated macOS 27.3 board.toml text_fixups with AppPredictionClient entry; packaging layout unchanged."
 
 [[area]]
