@@ -333,7 +333,7 @@ result = "Storage startup exposes policy, APFS, class-registration, UFS, Data an
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "package/LidClamshell.h"]
+paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h"]
 inputs = ["UEFI GOP framebuffer, stride, pixel format, splash reservation and board panel/backlight controls."]
 configuration = ["Select GopFramebuffer; CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; artwork-display-gamut = sRGB.", "vsync=120 requests board display timing.", "dpu-scanout=2 lets the display pipes fetch the compositor surface through a stage 1 window of the display bank (TCR2 SEP 7); off by default. The flip waits for the GPU fence of the frame (always on).", "backlight=1 starts the backlight driver; backlight-control=0 leaves out backlight-control and the AppleARMBacklight metaclass answer."]
 procedure = ["Verify GOP address, dimensions, stride and pixel layout before enabling presentation.", "Build the late display archive with the selected OS ABI records, then check display publication and frame presentation."]
