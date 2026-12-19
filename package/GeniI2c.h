@@ -15,6 +15,8 @@ extern "C" {
 /* Serial engine registers (offsets in the engine's 16 KiB window). */
 #define GENI_FW_REVISION 0x68u
 #define GENI_IF_DISABLE 0x64u
+#define GENI_STATUS 0x40u
+#define GENI_M_CMD_ACTIVE (1u << 0)
 #define GENI_CLK_CFG 0x48u
 #define GENI_BYTE_GRAN 0x254u
 #define GENI_DMA_MODE 0x258u
@@ -63,6 +65,7 @@ extern "C" {
 #define GENI_PROTO_I2C 3u
 #define GENI_OP_WRITE 1u
 #define GENI_OP_READ 2u
+#define GENI_OP_STOP_ON_BUS 7u
 #define GENI_STOP_STRETCH (1u << 2)
 
 typedef struct {
@@ -95,6 +98,9 @@ typedef struct {
 /* Checks the engine runs the I2C firmware with its clock and timing set (the boot loader's), selects FIFO mode with 8-bit packing and
  * enables the interrupts this core needs. Returns 0, or -1 when the engine is not usable. *config: proto << 24 | M_CLK_CFG bits 23:0. */
 int geni_i2c_prepare(GeniI2c *g, const GeniIo *io, uint8_t address, uint32_t *config);
+/* Mainline i2c-qcom-geni.c recovery: cancel/abort any active master command or stuck TX FIFO,
+ * drain RX FIFO, issue STOP_ON_BUS if STOP_STRETCH was held, re-enable IRQs, and reset phase. */
+void geni_i2c_recover(GeniI2c *g, void (*delay_us)(unsigned));
 int geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value);
 int geni_i2c_start_read(GeniI2c *g, uint8_t reg);
 /* Multi-byte forms for devices with wider registers: write 1..8 bytes; or write 1..4 bytes (holding the stop condition), then read 1..4

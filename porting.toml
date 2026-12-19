@@ -128,6 +128,13 @@ command = "python3 scripts/check-display-standby-host.py"
 revision = "4839727859a2c9403542807b17597e223355857a"
 result = "Extended owned_memory_outside_reserved from 0xd0000000:0x10000 to 0xd0000000:0x11000 to reserve the 4 KiB low-DRAM WC page at 0xd0010000 for Dual-DSI CMD DMA on all board memory sizes."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "python3 tomllib check on board.toml"
+result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args (now 875 bytes, <1000 B) after decoupling the PR #75 WindowServer finishExternalUpdate: hook in NativeMetal#79. Host-verified only; awaiting on-device verification."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -387,6 +394,13 @@ command = "python3 scripts/check-display-standby-host.py && python3 scripts/chec
 revision = "527386d4e41960a54f6b83bfdd274ce840441e04"
 result = "Added KTZ8866 BL_EN bit 6 gating, 17-step MacBook backlight curve, opt-in display standby Stages 1A-1D (Dual-DSI LP DCS + DISP_CC CBCR clock gating), SM8550 hardware DPU VBlank IRQ (dpu-vblank=1) with standby-enter error recovery, and opt-in NT36532E panel bias standby with cold-init DSC RC registers (0x91/0x92 + 0x0A PPS). Display standby (194x2), panel power (216x2 + wiring), and backlight curve (393,628+ checks) host tests PASS; AppleARMBacklight.cpp, LegacyDisplayProbe.cpp, ShengDisplayStandby.cpp, and ShengPanelPower.cpp compile cleanly with XNU flags and -Werror."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GeniI2c.c"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "GENI I2C host tests"
+result = "Added GENI_STATUS/GENI_M_CMD_ACTIVE/GENI_OP_STOP_ON_BUS, M_IRQ_CLEAR on start, 2-word RFR clock-stretch headroom, and geni_i2c_recover(); 3185 GENI I2C host checks PASS. Host-verified only."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -589,6 +603,13 @@ reference = "package/LidClamshell.h"
 command = "cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/lid_clamshell_host.c && ./a.out"
 revision = "4839727859a2c9403542807b17597e223355857a"
 result = "Added WakeOnClamshell lid policy gating in LidClamshell.h and registered ShengDisplayStandby, ShengPanelPower, ShengPowerPolicy, ShengPowerBus, and ShengLed in build-gop-legacy-display-27.py; lid_clamshell_host (71 checks) PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/KeyboardProbe.cpp"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "WN8030, GENI I2C, keyboard service, keyboard HID (iPadOS/macOS), keyboard link host tests"
+result = "Fixed SharkyWOA-aligned keyboard/trackpad hang causes: 400 kHz I2C (5/12/24), GPIO 62 TLMM_PULL_NONE + stuck-LOW heal + multi-frame drain, recoverController(), polled RPMh TCS 2, applyInputState() fail-fast, wn8030_keep_lone_contact=1 default with confidence bit promotion. All host checks PASS (GENI I2C 3185, WN8030 2851, service 123, iPadOS HID 5200, macOS HID 8189, link 25). Host-verified only; awaiting on-device verification."
 
 [[area]]
 id = "gpu"
@@ -812,6 +833,14 @@ revision = "6866eae8f573e2be6db12b94d326ddb14646d8ec"
 command = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/bluetooth_hci_trace.c; python3 tools/test-runtime.py; python3 tools/test-geni.py"
 result = "The HCI recorder, QcaBluetooth runtime and GENI model checks pass ASan/UBSan, including full packets, retry cursors, overwrite accounting, fragmented writes and bounded callbacks. The selected kernel sources compile for macOS arm64e."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-bluetooth-userspace.py"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "python3 scripts/build-bluetooth-userspace.py --help; QcaBluetooth#10 tools/build-*.py --help"
+result = "Bumped drivers/QcaBluetooth to 2e10ce0cb3282d24ba511dc3ac11b9d108ec2073 (UniXNU/QcaBluetooth#10) and forwarded --pagesize (default UNIXNU_PAGE_SIZE, fallback 16384) to build-userland.py for 16 KiB macOS AirDrop/Bluetooth codesigning. Python AST and --help checks PASS."
+
+
 
 [[area]]
 id = "usb"
@@ -876,6 +905,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py"
 revision = "527386d4e41960a54f6b83bfdd274ce840441e04"
 result = "Registered ShengDisplayStandby, ShengPanelPower, ShengDscPps, ShengPowerPolicy, ShengPowerBus, and ShengLed in build-gop-legacy-display-27.py and kept USB/board build wiring intact; all affected host checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "python3 tomllib check on board.toml"
+result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args; USB boot arguments and wiring remain unchanged (875 bytes total)."
 
 [[area]]
 id = "network"
@@ -997,6 +1033,13 @@ revision = "9890389dd7c7a1ec0f7dcdab62cb979fd2bb0cbe"
 command = "scripts/package.sh --os macos-27"
 result = "ShengAudio.driver builds and passes strict code signature verification for arm64e-apple-macos27.0 using the host macOS SDK."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GeniI2c.c"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "GENI I2C host tests"
+result = "GENI I2C recovery/STOP_ON_BUS and RFR headroom changes keep shared bus host checks passing (3185 checks); audio-specific paths unchanged."
+
 [[area]]
 id = "power"
 status = "implemented"
@@ -1106,6 +1149,13 @@ reference = "package/ShengSleep.cpp"
 command = "python3 scripts/check-power-policy-host.py && python3 scripts/check-sheng-sleep-host.py"
 revision = "28894cc75e8a8ea815b7ece6683a3bc674e0b14e"
 result = "Added ShengPowerPolicy, ShengPowerBus, ShengLed, system-sleep quiescing across display/Wi-Fi/CPU/GPU, and ArmCpu PSCI deep-sleep hypervisor watchdog suspend/resume (armcpu_sleep_register_deep) with PoC cache cleaning; check-power-policy-host.py (8440+44 checks) and check-sheng-sleep-host.py (467 checks + patch check) PASS; ShengSleep.cpp, ShengPowerPolicy.cpp, ShengLed.cpp, and BootReset.c compile cleanly with XNU flags and -Werror."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengLed.cpp"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "brace-balance check on package/ShengLed.cpp"
+result = "Dropped the 2 s sleep fallback wake in ShengLed.cpp once sleepNotifier is registered (infinite assert_wait). Host-verified only; awaiting on-device verification."
 
 [[area]]
 id = "packaging"
@@ -1347,6 +1397,13 @@ command = "python3 scripts/check-sheng-sleep-host.py"
 revision = "28894cc75e8a8ea815b7ece6683a3bc674e0b14e"
 result = "Added patches/xnu-12377/sheng-psci-idle.patch to patches/xnu-12377/series with sleep-hook PoC cache cleaning and updated board.toml reserved low-DRAM DMA page."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "python3 tomllib check on board.toml"
+result = "Removed ca-free-wakeup=1 from macos-27.3-26C5035r kernel_args (875 bytes, <1000 B)."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -1543,6 +1600,13 @@ command = "python3 scripts/check-display-standby-host.py && python3 scripts/chec
 revision = "c01da817dffc9366e9538978aca2507efd2eda99"
 result = "Added root-only RW runtime sysctls (unixnu_power_mode, unixnu_psci_idle, unixnu_panel_off_park, unixnu_disp_standby, unixnu_panel_bias_sleep, unixnu_bright_save, unixnu_sleep_psci, unixnu_ufs_ah8, unixnu_ufs_readv, unixnu_wifi_aspm, unixnu_wifi_sleep_off, unixnu_charge_limit, unixnu_kb_backlight, unixnu_led_mode) and RO kern.unixnu_pm_settings / kern.unixnu_disp_diag telemetry rows (all external hooks weak_import); BootDiagExport.c compiles cleanly with XNU BSD flags and -Werror."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/BootLog.c"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "log format check (126 IOLog calls) and brace balance check"
+result = "Added weak_import native_dpu9_stats[8] [dpu9] telemetry row to BootLog.c (__DATA_CONST,__const format). Host-verified only."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -1666,3 +1730,10 @@ reference = "https://github.com/UniXNU/UniXNU-sheng/commit/9a2ef561f225a440695f4
 revision = "9a2ef561f225a440695f4304f608b62f90f208a3"
 command = "video-probe video-probe.mp4 --require-hardware; video-probe video-probe-10bit.mp4 --require-hardware; python3 scripts/compare-video-probe.py FIXTURE VIDEO_LOG --sample INDEX"
 result = "On Apple M1 Pro, hardware decoding returns all 120 8-bit frames and all 12 3840x2160 10-bit frames without drops. Explicit NV12 and P010 outputs match FFmpeg at all 1880 and 1920 sampled components respectively."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/VideoProbe.cpp"
+revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
+command = "bash drivers/QcomIris/tools/check.sh"
+result = "Bumped drivers/QcomIris to 0fe88e30dcf171ba12861ab60216fb4f120dcad5 (UniXNU/QcomIris#1: 7 Gen2 HFI/session fixes, AV1 hardware decode, VP9/AV1 VideoToolbox wiring behind vt-vp9/vt-av1 default 1, and regression tests) and added cleanToPoc() after bzero() in package/VideoProbe.cpp. All 10 QcomIris host test suites PASS. Host-verified only; awaiting on-device verification."

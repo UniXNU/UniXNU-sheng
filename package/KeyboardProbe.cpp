@@ -251,6 +251,9 @@ template <typename Start> int transfer(Start start, uint32_t bytes) {
     if (result != GeniDone) {
         bump(11);
         native_keyboard_stats[13] = (int32_t)(kb->bus.error | (kb->bus.error_status << 8));
+        IOInterruptState rstate = IOSimpleLockLockDisableInterrupt(kb->busLock);
+        geni_i2c_recover(&kb->bus, [](unsigned us) {IODelay(us);});
+        IOSimpleLockUnlockEnableInterrupt(kb->busLock, rstate);
     }
     return result == GeniPending ? GeniFailed : result;
 }
@@ -288,7 +291,7 @@ bool setupPins() {
     setOutput(PinReset, false); wr32(pin(PinReset), kCtl, 1u << 9);           // output low, no pull, 2 mA
     setOutput(PinSleep, false); wr32(pin(PinSleep), kCtl, 1u << 9 | 1u);      // output low, pull-down
     wr32(pin(PinStatus), kCtl, 0);                                            // input, no pull
-    wr32(pin(PinIrq), kCtl, rd32(pin(PinIrq), kCtl) & 3u);                    // input, pull as found
+    wr32(pin(PinIrq), kCtl, 0);                                               // input, no pull (mainline DTS)
     for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);          // qup2_se1, no pull, 2 mA
     for (PinIndex i : kHallPins) wr32(pin(i), kCtl, 3u);            // input, pull-up
     return true;
@@ -307,18 +310,30 @@ bool setupRails() {
     const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
     AppsSmmuLock tcsOwner;
     if (!tcsOwner.ready()) return fail(2, -16);
-    auto send = [&](uint32_t address, uint32_t value) {
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, &address, &value, 1, writes, 16);
+    auto send = [&](const uint32_t *addresses, const uint32_t *values, unsigned count) {
+        QcomRpmhWrite writes[24];
+        for (unsigned wait = 0; wait < 2500u; ++wait) {
+            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
+            const uint32_t en = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.cmd_enable);
+            if ((st & 1u) && en == 0u) break;
+            IODelay(10);
+        }
+        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addresses, values, count, writes, 24);
         for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 16);
+        const uint32_t irqBit = 1u << kTcs;
+        for (unsigned wait = 0; wait < 2500u; ++wait) {
+            const uint32_t ist = rd32(rsc.va, kRscTcs + layout.irq_status);
+            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
+            if ((ist & irqBit) && (st & 1u)) break;
+            IODelay(10);
+        }
+        const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 24);
         for (unsigned i = 0; i < m; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
     };
     for (unsigned i = 0; i < 2; ++i) {
-        send(res[i].address + 8, 7);
-        send(res[i].address, rails[i].millivolts);
-        send(res[i].address + 4, 1);
+        const uint32_t addrs[3] = {res[i].address + 8, res[i].address, res[i].address + 4};
+        const uint32_t vals[3] = {7u, rails[i].millivolts, 1u};
+        send(addrs, vals, 3);
     }
     return true;
 }
@@ -359,7 +374,7 @@ bool setupBus() {
     if (proto != GENI_PROTO_I2C) return fail(3, (int32_t)(0x200 | proto));
     if (level != 0xff) {
         const uint32_t divider = kb->khz == 1000 ? 1 : kb->khz == 400 ? 2 : 7;
-        const uint32_t counters = kb->khz == 1000 ? (2u << 20 | 8u << 10 | 18u) : kb->khz == 400 ? (5u << 20 | 11u << 10 | 22u)
+        const uint32_t counters = kb->khz == 1000 ? (2u << 20 | 8u << 10 | 18u) : kb->khz == 400 ? (5u << 20 | 12u << 10 | 24u)
                                                                                                  : (10u << 20 | 12u << 10 | 26u);
         wr32(se, 0x28, rd32(se, 0x28) | 0x7fu);             // clock gating controls on
         wr32(se, 0xe30, rd32(se, 0xe30) | 0xfu);            // DMA clock gating controls on
@@ -534,11 +549,10 @@ bool applyInputState() {
     const bool blank = displayBlanked();
     const bool sleeping = &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0;
     const uint32_t mic = &sheng_audio_mic_active ? __atomic_load_n(&sheng_audio_mic_active, __ATOMIC_ACQUIRE) : 0u;
-    bool ok = control(WN8030_CMD_TOUCHPAD, on ? 1 : 0);
-    ok = control(WN8030_CMD_INDICATOR, (on && !blank && !sleeping && kb->caps) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF) && ok;
-    ok = control(WN8030_CMD_INDICATOR, wn8030_effective_mic_led(on, blank, sleeping, mic)) && ok;
-    ok = control(WN8030_CMD_BACKLIGHT, wn8030_effective_backlight(kb->backlight, on, blank, sleeping, kb->backlightIdleOff)) && ok;
-    return ok;
+    if (!control(WN8030_CMD_TOUCHPAD, on ? 1 : 0)) return false;
+    if (!control(WN8030_CMD_INDICATOR, (on && !blank && !sleeping && kb->caps) ? WN8030_LED_CAPS_ON : WN8030_LED_CAPS_OFF)) return false;
+    if (!control(WN8030_CMD_INDICATOR, wn8030_effective_mic_led(on, blank, sleeping, mic))) return false;
+    return control(WN8030_CMD_BACKLIGHT, wn8030_effective_backlight(kb->backlight, on, blank, sleeping, kb->backlightIdleOff));
 }
 
 // Every authentication round ends with one log line: authenticated, failed (authFailed), or one of these when it ends without a
@@ -945,31 +959,33 @@ bool handleFrame() {
 bool resetBusEngine() {
     Keyboard *kb = gKb;
     IOInterruptState state = IOSimpleLockLockDisableInterrupt(kb->busLock);
-    wr32(kb->se.va, GENI_M_IRQ_EN, 0);
-    wr32(kb->se.va, GENI_TX_WATERMARK, 0);
-    if (rd32(kb->se.va, 0x40) & 1u) wr32(kb->se.va, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
-    IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
-    for (unsigned i = 0; i < 20 && (rd32(kb->se.va, 0x40) & 1u); ++i) IOSleep(1);
-    if (rd32(kb->se.va, 0x40) & 1u) return false;
+    geni_i2c_recover(&kb->bus, [](unsigned us) {IODelay(us);});
     const GeniIo io = {ioRd, ioWr, reinterpret_cast<void *>(kb->se.va)};
     uint32_t config = 0;
-    state = IOSimpleLockLockDisableInterrupt(kb->busLock);
     const int prepared = geni_i2c_prepare(&kb->bus, &io, WN8030_ADDRESS, &config);
     IOSimpleLockUnlockEnableInterrupt(kb->busLock, state);
     return prepared == 0;
 }
 
-// Recover only from communication errors, never from a quiet keyboard. Reset releases the bus; the GENI engine must be idle before
-// its FIFO state is prepared again. Interrupt registrations and the existing HID device survive a controller reload.
+// Recover only from communication errors, never from a quiet keyboard. Interrupt registrations and the existing HID device survive.
 bool recoverController() {
     Keyboard *kb = gKb;
     releaseInputs();
+    endRound("controller reload");
+    wn8030_auth_reset(&kb->auth);
     kb->detachPending = false;
     kb->cyclePhase = 0;
     kb->authSinceEpoch = 0;
+    wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~1u);
     setOutput(PinSleep, false);
     setOutput(PinReset, false);
-    if (!resetBusEngine() || !powerOn(50) || !loadImage()) return false;
+    for (PinIndex i : kBusPins) wr32(pin(i), kCtl, 1u << 2);
+    wr32(pin(PinIrq), kCtl, 0);
+    const bool ok = setupClocks() && setupRails() && resetBusEngine() && powerOn(50) && loadImage();
+    wr32(pin(PinIrq), kIntrStatus, 0);
+    wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) | 1u);
+    if (!ok) return false;
+    kb->service.statePending = kb->link.attached;
     stage(7);
     return true;
 }
@@ -978,7 +994,15 @@ struct KeyboardIO {
     uint64_t now() const {return nowMs();}
     uint32_t irqs() const {return __atomic_load_n(&gKb->mcuIrqs, __ATOMIC_ACQUIRE);}
     bool attached() const {return gKb->link.attached && gKb->cyclePhase == 0;}
-    bool read() const {return handleFrame();}
+    bool read() const {
+        if (!handleFrame()) return false;
+        // Drain back-to-back queued frames when WN8030 holds active-low GPIO 62 down.
+        for (unsigned extra = 0; extra < 2u && !(rd32(pin(PinIrq), kIo) & 1u); ++extra) {
+            IODelay(20);
+            if (!handleFrame()) break;
+        }
+        return true;
+    }
     void consumed(uint32_t seen) const {native_keyboard_stats[5] = (int32_t)seen;}
     bool power() const {
         setOutput(PinSleep, true);
@@ -1026,6 +1050,11 @@ void serve() {
         if ((kb->hallPending && now >= kb->hallDue) || (!kb->hallPending && now >= kb->hallPoll)) {
             kb->hallPending = false;
             readHall();
+            // Heal a missed rising edge or cleared INTR_CFG when active-low GPIO 62 stays asserted.
+            if (kb->cyclePhase == 0 && !(rd32(pin(PinIrq), kIo) & 1u)) {
+                wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) | 1u);
+                handleFrame();
+            }
             kb->hallPoll = nowMs() + kHallPollMs;
         }
         const uint32_t requests = __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE);
@@ -1101,6 +1130,10 @@ void serve() {
         uint64_t due = next < hallDeadline ? next : hallDeadline;
         if (kb->detachPending && kb->detachDueMs < due) due = kb->detachDueMs;
         if (kb->cyclePhase != 0 && kb->cycleDueMs < due) due = kb->cycleDueMs;
+        if (roundOpen(kb->auth.stage)) {
+            const uint64_t authDue = static_cast<uint64_t>(kb->auth.since_ms) + WN8030_AUTH_TIMEOUT_MS;
+            if (authDue < due) due = authDue;
+        }
         if (kb->link.attached && kb->inputEnabled && kb->backlight > 0 && !kb->backlightIdleOff) {
             const uint64_t idleDue = kb->lastInputMs + WN8030_BACKLIGHT_IDLE_MS;
             if (idleDue < due) due = idleDue;
@@ -1210,15 +1243,15 @@ extern "C" void sheng_keyboard_probe(void) {
     bzero(kb, sizeof *kb);
     kb->busLock = IOSimpleLockAlloc();
     if (!kb->busLock) {IOFreeType(kb, Keyboard); fail(8, -12); return;}
-    unsigned khz = 1000, backlight = 0;
+    unsigned khz = 400, backlight = 0;
     PE_parse_boot_argn("keyboard-khz", &khz, sizeof khz);
-    uint32_t lone = 0;
+    uint32_t lone = 1;
     if (PE_parse_boot_argn("keyboard-lone", &lone, sizeof lone)) wn8030_keep_lone_contact = lone == 1;
     const bool hasBlArg = PE_parse_boot_argn("keyboard-backlight", &backlight, sizeof backlight);
     unsigned auth = 1;   // keyboard-auth=0: authentication requests stay unanswered (the devauth service does not start either)
     PE_parse_boot_argn("keyboard-auth", &auth, sizeof auth);
     kb->authEnabled = auth != 0;
-    kb->khz = khz == 100 || khz == 400 ? khz : 1000;
+    kb->khz = khz == 100 || khz == 1000 ? khz : 400;
     if (hasBlArg) {
         if (backlight > WN8030_BACKLIGHT_MAX) backlight = WN8030_BACKLIGHT_MAX;
         if (&sheng_kb_backlight_level) __atomic_store_n(&sheng_kb_backlight_level, backlight, __ATOMIC_RELEASE);

@@ -256,7 +256,7 @@ void wn8030_touchpad_census(struct wn8030_census *census, const uint8_t in[WN803
 /* 1: a report's only touching contact is kept although the controller gives it no confidence. On macOS the controller marks
  * every contact that way for 3 to 28 s at first use and the pointer did not move; the cause is not known, so this stands in for
  * it: a single contact is taken as the finger, and two or more without confidence are still lifted as resting hands. */
-int wn8030_keep_lone_contact = 0;
+int wn8030_keep_lone_contact = 1;
 
 unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT], uint8_t out[WN8030_TOUCHPAD_REPORT])
 {
@@ -269,7 +269,14 @@ unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT], uint8_
         uint32_t y = (uint32_t)p[4] | (uint32_t)p[5] << 8;
         if (y > WN8030_TOUCHPAD_Y_MAX) y = WN8030_TOUCHPAD_Y_MAX;
         put_le16(p + 4, WN8030_TOUCHPAD_Y_MAX - y);
-        if ((p[0] & 1u) && !(p[0] & 4u) && !(wn8030_keep_lone_contact && touching == 1)) {p[0] = (uint8_t)(p[0] & ~3u); ++lifted;}
+        if ((p[0] & 1u) && !(p[0] & 4u)) {
+            if (wn8030_keep_lone_contact && touching == 1) {
+                p[0] |= 4u;
+            } else {
+                p[0] = (uint8_t)(p[0] & ~3u);
+                ++lifted;
+            }
+        }
     }
     return lifted;
 }
