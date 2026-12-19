@@ -51,6 +51,10 @@ extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+// The Type-C Alt-Mode owner (32780) shares PMIC_RTR_ADSP_APPS when DisplayPort bring-up is enabled (dp=1).
+extern "C" uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));
+extern "C" uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
@@ -260,8 +264,14 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
             if (auth.state == ChargeHostRole) {
-                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
+                // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
+                if (&sheng_dp_is_active && sheng_dp_is_active()) {
+                    auth.host_ready = -16;
+                } else {
+                    auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
+                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
@@ -558,6 +568,10 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+                if (sheng_dp_altmode_start) {
+                    const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
+                    if (n && n <= kMessage) sheng_adsp_send(self->channel, self->ucsiOut, n);
+                }
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
                 self->refresh->setTimeoutMS(kRefreshMs);
@@ -610,6 +624,13 @@ class ShengBattery : public IOPMPowerSource {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
                 self->observeCable();
                 self->pump();
+                continue;
+            }
+            if (sheng_dp_altmode_receive && length >= 4 &&
+                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {
+                const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);
+                if (reply && reply <= kMessage && self->channel)
+                    sheng_adsp_send(self->channel, self->ucsiOut, reply);
                 continue;
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {

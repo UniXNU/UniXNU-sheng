@@ -333,7 +333,7 @@ result = "Storage startup exposes policy, APFS, class-registration, UFS, Data an
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "package/LidClamshell.h"]
+paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h"]
 inputs = ["UEFI GOP framebuffer, stride, pixel format, splash reservation and board panel/backlight controls."]
 configuration = ["Select GopFramebuffer; CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; artwork-display-gamut = sRGB.", "vsync=120 requests board display timing.", "dpu-scanout=2 lets the display pipes fetch the compositor surface through a stage 1 window of the display bank (TCR2 SEP 7); off by default. The flip waits for the GPU fence of the frame (always on).", "backlight=1 starts the backlight driver; backlight-control=0 leaves out backlight-control and the AppleARMBacklight metaclass answer."]
 procedure = ["Verify GOP address, dimensions, stride and pixel layout before enabling presentation.", "Build the late display archive with the selected OS ABI records, then check display publication and frame presentation."]
@@ -400,6 +400,13 @@ reference = "package/GeniI2c.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "GENI I2C host tests"
 result = "Added GENI_STATUS/GENI_M_CMD_ACTIVE/GENI_OP_STOP_ON_BUS, M_IRQ_CLEAR on start, 2-word RFR clock-stretch headroom, and geni_i2c_recover(); 3185 GENI I2C host checks PASS. Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "82aca6834c04b1192042e491f8d7c45e40428396"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
+result = "Added SM8550 USB-C DisplayPort Alt-Mode (dp=1|2|3) with QMP v6 DP PLL tables, AUX/DPCD/EDID, Linux-aligned TU/dual-LM/INTF math, DPU 9.0 CTL_1/INTF_0 ShengExternalDisplay scanout (sRGB BGRA, PAGE_SIZE scratch alignment), shared MDSS SPI 83 INTF_0 VSync/underrun dispatch, and link/pixel clock quiesce before PHY PLL reset on unplug/HPD drop. Host suites PASS (sheng_dp_core_host 208x2, display_standby_host 196x2, 144 IOLog checks)."
 
 [[area]]
 id = "input"
@@ -610,6 +617,13 @@ reference = "package/KeyboardProbe.cpp"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "WN8030, GENI I2C, keyboard service, keyboard HID (iPadOS/macOS), keyboard link host tests"
 result = "Fixed SharkyWOA-aligned keyboard/trackpad hang causes: 400 kHz I2C (5/12/24), GPIO 62 TLMM_PULL_NONE + stuck-LOW heal + multi-frame drain, recoverController(), polled RPMh TCS 2, applyInputState() fail-fast, wn8030_keep_lone_contact=1 default with confidence bit promotion. All host checks PASS (GENI I2C 3185, WN8030 2851, service 123, iPadOS HID 5200, macOS HID 8189, link 25). Host-verified only; awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "82aca6834c04b1192042e491f8d7c45e40428396"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-sheng-dp-host.py"
+result = "Registered ShengDp (-Os) and macOS-only ShengExternalDisplay compilation units and source-hash inputs in scripts/build-gop-legacy-display-27.py; keyboard build units unchanged."
 
 [[area]]
 id = "gpu"
@@ -920,6 +934,13 @@ revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check and patch --dry-run against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Added temporary workaround scoped strictly to dyld offset 0x120000 in parse_machfile(); USB paths unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "82aca6834c04b1192042e491f8d7c45e40428396"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py"
+result = "Routed PMIC GLINK Alt-Mode opcode 32780 packets to sheng_dp_altmode_receive (weak_import) in ShengBattery.cpp while keeping UCSI opcode 32779 and battery manager behavior intact; 16073 + 25 battery host checks and USB-C DP host wiring invariants PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1163,6 +1184,13 @@ reference = "package/ShengLed.cpp"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "brace-balance check on package/ShengLed.cpp"
 result = "Dropped the 2 s sleep fallback wake in ShengLed.cpp once sleepNotifier is registered (infinite assert_wait). Host-verified only; awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengSleep.cpp"
+revision = "82aca6834c04b1192042e491f8d7c45e40428396"
+command = "python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-battery-host.py"
+result = "Wired sheng_dp_sleep_quiesce() and sheng_dp_sleep_wake() (weak_import) into ShengSleep.cpp sleep/wake transitions and deferred DISP_CC clock gating until external DP stops; 467 sleep host checks PASS."
 
 [[area]]
 id = "packaging"
@@ -1620,6 +1648,13 @@ reference = "package/BootLog.c"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "log format check (126 IOLog calls) and brace balance check"
 result = "Added weak_import native_dpu9_stats[8] [dpu9] telemetry row to BootLog.c (__DATA_CONST,__const format). Host-verified only."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "82aca6834c04b1192042e491f8d7c45e40428396"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
+result = "Exported kern.unixnu_dp_status (RO) and root-only kern.unixnu_dp_ctrl (RW) sysctls via weak_import hooks and added package/tests/sheng_dp_core_host.c plus scripts/check-sheng-dp-host.py; all 208x2 DP checks, 196x2 display standby checks, and 144 IOLog checks PASS."
 
 [[area]]
 id = "arm64e-os"

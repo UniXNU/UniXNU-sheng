@@ -149,6 +149,9 @@ void seIrq(void *context) {
 }
 }  // namespace
 
+class ShengBacklight;
+static ShengBacklight *volatile gBacklightInstance;
+
 class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
     // What one engine is doing: reading the level + BL_EN at start, then writing LSB/MSB and gating BL_EN bit 6 on 0/non-zero transitions.
@@ -597,6 +600,7 @@ public:
         }
         if (!engine[0].usable && !engine[1].usable) return false;
         gInbox = inbox;
+        __atomic_store_n(&gBacklightInstance, this, __ATOMIC_RELEASE);
         native_backlight_stats[0] = 2;
         loop->runAction(&ShengBacklight::begin, this);
         return true;
@@ -676,6 +680,80 @@ public:
         publish(goal);
         return kIOReturnSuccess;
     }
+
+    // Serialized one-byte register access for sibling devices on i2c_hub_2 (0x00988000, e.g. FSA4480 @ 0x42).
+    // Runs on the backlight work loop so engine[1] (KTZ8866B @ 0x11) and sibling transfers never race on MMIO.
+    struct Hub2XferReq {
+        uint8_t addr;
+        uint8_t reg;
+        uint8_t *val;
+        bool isWrite;
+        int rc;
+    };
+    static IOReturn hub2XferAction(OSObject *owner, void *a0, void *, void *, void *) {
+        ShengBacklight *self = static_cast<ShengBacklight *>(owner);
+        Hub2XferReq *req = static_cast<Hub2XferReq *>(a0);
+        if (!self || !req || !req->val || !self->engine[1].usable || !gSe[1].va) {
+            if (req) req->rc = -19; // ENODEV
+            return kIOReturnSuccess;
+        }
+        // Drain any already-delivered backlight IRQ status first so an idle engine is seen immediately.
+        self->service();
+        if (geni_i2c_busy(&self->engine[1].bus)) {
+            req->rc = -11; // EAGAIN: backlight transfer in flight, caller retries
+            return kIOReturnSuccess;
+        }
+        (void)__atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+        if (!self->irqMode) {
+            const uint32_t stale = rd(gSe[1].va, GENI_M_IRQ_STATUS);
+            if (stale) wr(gSe[1].va, GENI_M_IRQ_CLEAR, stale);
+        }
+        GeniI2c aux = self->engine[1].bus;
+        aux.address = req->addr;
+        aux.phase = GeniIdle;
+        aux.tx_buffer = nullptr;
+        aux.rx_buffer = nullptr;
+        aux.error = GeniOk;
+        const int startRc = req->isWrite ? geni_i2c_start_write(&aux, req->reg, *req->val)
+                                         : geni_i2c_start_read(&aux, req->reg);
+        if (startRc) {
+            req->rc = -5;
+            return kIOReturnSuccess;
+        }
+        int res = GeniPending;
+        for (unsigned step = 0; step < 3 && res == GeniPending; ++step) {
+            for (unsigned i = 0; i < 1250 && res == GeniPending; ++i) {
+                uint32_t st = __atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+                if (!self->irqMode) {
+                    const uint32_t direct = rd(gSe[1].va, GENI_M_IRQ_STATUS);
+                    if (direct & GENI_M_TX_WATERMARK) wr(gSe[1].va, GENI_TX_WATERMARK, 0);
+                    if (direct) wr(gSe[1].va, GENI_M_IRQ_CLEAR, direct);
+                    st |= direct;
+                }
+                if (st) res = geni_i2c_event(&aux, st);
+                if (res == GeniPending) IODelay(20);
+            }
+            if (res == GeniPending) res = geni_i2c_timeout(&aux);
+        }
+        (void)__atomic_exchange_n(&gIrqStatus[1], 0u, __ATOMIC_ACQUIRE);
+        if (res == GeniDone) {
+            if (!req->isWrite) *req->val = aux.data;
+            req->rc = 0;
+        } else {
+            req->rc = -5;
+        }
+        return kIOReturnSuccess;
+    }
+    int hub2Xfer(uint8_t addr, uint8_t reg, uint8_t *val, bool isWrite) {
+        if (!loop || !val) return -19;
+        for (unsigned tries = 0; tries < 25; ++tries) {
+            Hub2XferReq req = {addr, reg, val, isWrite, -19};
+            loop->runAction(&ShengBacklight::hub2XferAction, this, &req);
+            if (req.rc != -11) return req.rc;
+            IOSleep(2);
+        }
+        return -11;
+    }
 };
 #if __has_feature(ptrauth_calls)
 // OSDefineMetaClassAndStructors(ShengBacklight, IOService) with getMetaClass answering the AppleARMBacklight metaclass after impersonate().
@@ -693,6 +771,12 @@ OSDefineDefaultStructors(ShengBacklight, IOService)
 #else
 OSDefineMetaClassAndStructors(ShengBacklight, IOService)
 #endif
+
+extern "C" int sheng_i2c_hub2_xfer(uint8_t addr, uint8_t reg, uint8_t *val, int is_write) {
+    ShengBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
+    if (!self || !val || addr == kAddress) return -19;
+    return self->hub2Xfer(addr, reg, val, is_write != 0);
+}
 
 // Re-applies the stored level on the backlight work loop when ShengPowerPolicy changes power mode (e.g. Low Power Mode).
 extern "C" void sheng_backlight_policy_refresh(void) {
