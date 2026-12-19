@@ -56,15 +56,18 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_INTF_STATUS          0x26cu
 #define SHENG_DISP_INTF_STATUS_ACTIVE   0x00000001u
 
-// SM8550 MDSS / DPU 9.0 INTF_1 VSYNC interrupt (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10,
-// dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18, dpu_9_0_sm8550.h INTF_1 intr_vsync bit 27).
-#define SHENG_DISP_MDSS_GIC_INTID       (32u + 83u)
-#define SHENG_DISP_MDSS_HW_INTR_STATUS  0x010u
-#define SHENG_DISP_MDSS_INTR_MDP        (1u << 0)
-#define SHENG_DISP_MDP_INTR_EN          0x010u
-#define SHENG_DISP_MDP_INTR_STATUS      0x014u
-#define SHENG_DISP_MDP_INTR_CLEAR       0x018u
-#define SHENG_DISP_MDP_IRQ_INTF1_VSYNC  (1u << 27)
+// SM8550 MDSS / DPU 9.0 INTF_0 (external DP) & INTF_1 (internal DSI) interrupts
+// (sm8550.dtsi GIC_SPI 83, mdss.xml +0x10, dpu_hwio.h INTR_EN/STATUS/CLEAR +0x10/+0x14/+0x18,
+// dpu_9_0_sm8550.h: INTF_0 underrun=bit 24, vsync=bit 25; INTF_1 vsync=bit 27).
+#define SHENG_DISP_MDSS_GIC_INTID        (32u + 83u)
+#define SHENG_DISP_MDSS_HW_INTR_STATUS   0x010u
+#define SHENG_DISP_MDSS_INTR_MDP         (1u << 0)
+#define SHENG_DISP_MDP_INTR_EN           0x010u
+#define SHENG_DISP_MDP_INTR_STATUS       0x014u
+#define SHENG_DISP_MDP_INTR_CLEAR        0x018u
+#define SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN (1u << 24)
+#define SHENG_DISP_MDP_IRQ_INTF0_VSYNC   (1u << 25)
+#define SHENG_DISP_MDP_IRQ_INTF1_VSYNC   (1u << 27)
 
 // SM8550 MDSS SMMU identity-mapped 32-bit DMA range (NativeUfs.cpp bank 3 l1[2..3]).
 #define SHENG_DISP_DMA_IOVA_MIN         UINT64_C(0x80000000)
