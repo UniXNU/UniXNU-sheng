@@ -34,12 +34,14 @@ power = (PACKAGE / 'ShengPanelPower.cpp').read_text()
 for marker in ('ShengPanelPower.h', 'sheng_panel_power_plan', 'sheng_panel_pin_is_output', 'sheng_nt36532e_pps',
                'sheng_nt36532e_dsc_regs', 'sheng_dsi_pack_packet',
                'sheng_nt36532e_pre_pps', 'sheng_nt36532e_post_pps', 'SHENG_PANEL_AVDD_GPIO', 'SHENG_PANEL_AVEE_GPIO',
-               'SHENG_PANEL_RESET_GPIO', 'volatile uint32_t sheng_panel_bias_sleep;'):
+               'SHENG_PANEL_RESET_GPIO', 'volatile uint32_t sheng_panel_bias_sleep;',
+               'ShengPanelStateUninited', 'sheng_panel_state_after_on', 'sheng_panel_power_needs_init'):
     if marker not in power:
         fail(f'ShengPanelPower.cpp missing {marker!r}')
 
 standby = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
-for marker in ('sendDualDsiPacket', 'sheng_panel_power_off', 'sheng_panel_power_on(panelSend', 'sheng_panel_power_wanted'):
+for marker in ('sendDualDsiPacket', 'sheng_panel_power_off', 'sheng_panel_power_on(panelSend',
+               'sheng_panel_power_wanted', 'sheng_panel_power_needs_init'):
     if marker not in standby:
         fail(f'ShengDisplayStandby.cpp missing {marker!r}')
 for forbidden in ('TLMM_BASE', '0x09', 'LCD_BIAS', 'SHENG_PANEL_AVDD_GPIO', 'SHENG_PANEL_RESET_GPIO'):

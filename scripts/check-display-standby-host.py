@@ -80,6 +80,47 @@ for idx in ret_positions:
     if 'restoreDsiVideoRegs(st);' not in window:
         raise SystemExit(f'FAIL: executeEnterStandby() error return missing restoreDsiVideoRegs(st): {window!r}')
 
+# executeEnterStandby() runs unlocked across IOSleep(120), so it must take forSystemSleep captured under st->lock
+# (combining st->inSystemSleep and sheng_system_sleeping) instead of reading st->inSystemSleep unlocked.
+if 'bool forSystemSleep)' not in enter_body or 'sheng_panel_power_wanted(forSystemSleep ? 1 : 0)' not in enter_body:
+    raise SystemExit('FAIL: executeEnterStandby() must use locked-captured forSystemSleep for panel bias cut')
+if 'st->inSystemSleep' in enter_body:
+    raise SystemExit('FAIL: executeEnterStandby() must not read st->inSystemSleep unlocked')
+if '__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)' not in standby_src:
+    raise SystemExit('FAIL: standbyWorkerThread() must include sheng_system_sleeping when deciding system-sleep bias cut')
+# Panel cold-init failure on wake must not send SLEEP_OUT/DISPLAY_ON and must use sheng_disp_standby_after_exit().
+exit_start = standby_src.index('bool executeExitStandby(')
+exit_end = standby_src.index('void standbyWorkerThread(', exit_start)
+exit_body = standby_src[exit_start:exit_end]
+for marker in ('sheng_panel_power_needs_init()', 'if (!panelInitFailed) {', 'else if (!finalRestore)'):
+    if marker not in exit_body:
+        raise SystemExit(f'FAIL: executeExitStandby() missing panel-init failure guard {marker!r}')
+if 'sheng_disp_standby_after_exit(' not in standby_src:
+    raise SystemExit('FAIL: standbyWorkerThread() must use sheng_disp_standby_after_exit() for wake failure recovery')
+
+# standbyWaitAwakeSlow() must NEVER clear st->inSystemSleep (a late lockscreen frame must skip DPU MMIO, not cancel sleep),
+# and sleep_quiesce() must arm gStandbyWaitNeeded so wait_awake() fast-path cannot bypass it.
+wait_start = standby_src.index('bool standbyWaitAwakeSlow()')
+wait_end = standby_src.index('extern "C" void sheng_display_standby_probe(', wait_start)
+wait_body = standby_src[wait_start:wait_end]
+if 'st->inSystemSleep = false;' in wait_body:
+    raise SystemExit('FAIL: standbyWaitAwakeSlow() must never clear st->inSystemSleep')
+if 'SHENG_DISP_WAIT_SKIP_FLIP' not in wait_body:
+    raise SystemExit('FAIL: standbyWaitAwakeSlow() must return false on SHENG_DISP_WAIT_SKIP_FLIP')
+quiesce_start = standby_src.index('extern "C" void sheng_display_standby_sleep_quiesce(')
+quiesce_end = standby_src.index('extern "C" void sheng_display_standby_wake_async(', quiesce_start)
+quiesce_body = standby_src[quiesce_start:quiesce_end]
+if '__atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);' not in quiesce_body:
+    raise SystemExit('FAIL: sheng_display_standby_sleep_quiesce() must arm gStandbyWaitNeeded')
+# notify(true) must arm gStandbyWaitNeeded immediately so a flip calling wait_awake() during the 500 ms debounce
+# cancels wantOff instead of letting the worker blank an actively flipping display.
+notify_start = standby_src.index('extern "C" void sheng_display_standby_notify(')
+notify_end = standby_src.index('extern "C" bool sheng_display_standby_wait_awake(', notify_start)
+notify_body = standby_src[notify_start:notify_end]
+if '__atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);' not in notify_body:
+    raise SystemExit('FAIL: sheng_display_standby_notify(true) must arm gStandbyWaitNeeded during debounce')
+if '__atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);' not in notify_body:
+    raise SystemExit('FAIL: sheng_display_standby_notify(false) must clear gStandbyWaitNeeded when awake')
 # Verify BootDiagExport.c, LegacyDisplayProbe.cpp, ShengSleep.cpp, TouchProbe.cpp, and builder wiring.
 export_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_panel_off_park', 'sheng_cpufreq_panel_off_park_control',

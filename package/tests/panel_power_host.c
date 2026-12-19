@@ -157,6 +157,23 @@ static void control_values(void)
     CHECK(!sheng_panel_pin_is_output((1u << 9) | (1u << 2)));   // function 1: not a GPIO
 }
 
+static void power_init_state_machine(void)
+{
+    int st = ShengPanelStateReady;
+    CHECK(sheng_panel_state_rails_on(st) && !sheng_panel_state_needs_init(st));
+    // Platform sleep cuts rails -> Off (rails off, needs init).
+    st = sheng_panel_state_after_off(st);
+    CHECK(st == ShengPanelStateOff && !sheng_panel_state_rails_on(st) && sheng_panel_state_needs_init(st));
+    // Wake init failure -> Uninited (rails stay on, still needs init, never treated as Ready).
+    st = sheng_panel_state_after_on(-17);
+    CHECK(st == ShengPanelStateUninited && sheng_panel_state_rails_on(st) && sheng_panel_state_needs_init(st));
+    // A subsequent sleep can still cut rails from Uninited.
+    CHECK(sheng_panel_state_after_off(st) == ShengPanelStateOff);
+    // Retry succeeds -> Ready (rails on, init complete).
+    st = sheng_panel_state_after_on(0);
+    CHECK(st == ShengPanelStateReady && sheng_panel_state_rails_on(st) && !sheng_panel_state_needs_init(st));
+}
+
 int main(void)
 {
     long_packet_layout();
@@ -164,6 +181,7 @@ int main(void)
     init_sequence_matches_linux();
     panel_power_order();
     control_values();
+    power_init_state_machine();
     printf("panel power host: %u checks PASS\n", checks);
     return 0;
 }

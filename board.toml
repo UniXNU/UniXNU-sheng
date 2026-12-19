@@ -320,10 +320,13 @@ ramdisk_max_bytes = 199229440
 #    so Metal GPU cloning runs during AirPlay Screen Mirroring.
 # 3. appstoreagent MacLaunchServicesCatalog (26C5035r fat +0x6d3388): scan @"/System/Volumes/Data" so installed Mac App Store
 #    apps are recognized across separate APFS containers.
+# 4. AppPredictionClient +[ATXAppDisplayIdentifiers supportsAppWithRecord:] (26C5035r dyld_shared_cache_arm64e.11 +0x7389ac4):
+#    redirect URLByStandardizingPath to URLByResolvingSymlinksInPath so firmlinked user apps and Safari appear in Apps.app.
 "text_fixups" = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
   "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
 ]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."install"]
