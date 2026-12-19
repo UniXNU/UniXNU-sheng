@@ -1020,6 +1020,13 @@ command = "clang++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undef
 revision = "0b6ceababe205ca23f5b9de4cb582c3a28e8e338"
 result = "Added opt-in post-load WCN7850 PCIe ASPM L1 control (wifi-aspm=0|1, kern.unixnu_wifi_aspm, [wifi aspm]), opt-in platform-sleep radio-off and MHI M3 suspend/resume (kern.unixnu_wifi_sleep_off=0..2 with weak_import fallback when NW_M3_BUSY is absent), and preserved _nw_wifi_m3_request/_nw_wifi_m3_state in build-ath12k-wifi.py. power_bus_host (14 checks) and check-wifi-log-export-host.py PASS; WifiProbe.cpp and WifiNet.cpp compile cleanly with XNU flags and -Werror against both upstream and MHI-M3 Ath12kWifi headers."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/WifiNet.cpp"
+command = "python3 scripts/check-wifi-log-export-host.py && python3 scripts/check-sheng-sleep-host.py"
+revision = "be43539592d786fed3046293653927d90c3bacdc"
+result = "Fixed MHI M3 wake ordering in sheng_wifi_sleep_radio(0): wait up to 8000 ms for nw_wifi_m3_state() to leave NW_M3_BUSY/NW_M3_SUSPENDED before queueing nw_wifi_power(1), update sheng_wifi_sleep_stats[5], and log the wake state. check-wifi-log-export-host.py (11 checks), check-sheng-sleep-host.py (467 checks), and a 6-scenario ASan/UBSan host harness extracting sheng_wifi_sleep_radio pass."
+
 [[area]]
 id = "audio"
 status = "implemented"
