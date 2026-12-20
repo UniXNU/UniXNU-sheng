@@ -1760,7 +1760,7 @@ result = "The iPadOS 27 payload runtime prepares IPSW trust modules, source-buil
 [[area.evidence]]
 kind = "source"
 reference = ".github/workflows/package.yml"
-result = "The package workflow runs zero-config on forks using default platform seed 00000001 (with aks-data-identity=2 generating per-device AKS identity on first boot), optional data_size_gib override, init_data=true, and default unixnu/password account when secrets are unset. Pins uefi-sheng 39e7a6ea91b80941cdf9e1dafaad7264909c2d06, ShengHidInput 57ad33add7ec79c129c0c657307e009c2f09ff3a, and ShengNovatekTouch 3a7a0be1334fbebaea5081400e2d5481de4a26b4; removes --skip-extract and all stylus code."
+result = "The package workflow runs zero-config on forks using default platform seed 00000001 (with aks-data-identity=2 generating per-device AKS identity on first boot), optional data_size_gib override, init_data=true, and default unixnu/password account when secrets are unset. Pins uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58, ShengHidInput 57ad33add7ec79c129c0c657307e009c2f09ff3a, and ShengNovatekTouch 3a7a0be1334fbebaea5081400e2d5481de4a26b4; removes --skip-extract and all stylus code."
 
 [[area.evidence]]
 kind = "source"
