@@ -1405,7 +1405,13 @@ void dpWorker(void *param, wait_result_t) {
         IOLockUnlock(st->lock);
 
         if (wakePending) {
-            if (&sheng_display_standby_wait_awake) (void)sheng_display_standby_wait_awake();
+            if (&sheng_display_standby_wait_awake && !sheng_display_standby_wait_awake()) {
+                IOLockLock(st->lock);
+                if (!st->systemSleeping) st->wakePending = true;
+                IOLockUnlock(st->lock);
+                IOSleep(50);
+                continue;
+            }
             IOSleep(150);
             IOLockLock(st->lock);
             const bool stillSleeping = st->systemSleeping;

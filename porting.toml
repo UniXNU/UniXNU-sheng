@@ -553,6 +553,13 @@ revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
 result = "Added opt-in QSH ALS auto-brightness (als=0 default, als=1 observe-only, als=2 closed-loop) using integer-only IEEE-754/curve math, EMA smoothing, hysteresis, manual override pause, and NO_WAKEUP display-off gating. Audit fixes: always enable on SUID_EVENT even while display is off, align floor to 1355 mNits (matching #244 kMacMarketingTable[0]/DBV 100), ignore duplicate NEW_SERVER for the same node:port, and relabel native_als_stats[12] to suppressed samples (sup=%d). All host tests PASS (qsh_als 123, qrtr 41, backlight curve 394204+129809+129809, power policy 8441+44, standby 212x2, 154 IOLog checks)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDp.cpp"
+revision = "d43dce8abf3e44bb74a16a8f45e5efd6f405f1a0"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-log-formats.py"
+result = "Re-armed wakePending and retried after IOSleep(50) in dpWorker when sheng_display_standby_wait_awake() returns false instead of discarding the bool return value and sleeping 150 ms into gated clocks. All host suites PASS (sheng_dp_core_host 208x2, display_standby_host 212x2, panel_power_host 221x2, sheng_sleep_host 467, 156 IOLog checks)."
+
 [[area]]
 id = "input"
 status = "implemented"
