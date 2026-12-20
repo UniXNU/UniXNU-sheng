@@ -2454,30 +2454,37 @@ status = "implemented"
 components = ["QcomCamera"]
 paths = ["drivers/QcomCamera", "drivers/QcomCamera/**", "package/CameraProbe.cpp", "package/ShengUvcProto.h", "package/ShengVirtualUvc.cpp", "package/tests/sheng_uvc_host.cpp", "scripts/build-qcom-camera.py", "scripts/build-sheng-uvc.py", "scripts/usb-uvc-26C5035r.json"]
 inputs = ["SM8550 Titan 780 CAMSS register maps, clocks, IRQs, and SMMU SIDs verified against upstream Linux (sm8550.dtsi, gcc-sm8550.c, camcc-sm8550.c, i2c-qcom-cci.c, camss-csiphy-3ph-1-0.c, camss-csid-gen3.c, camss-vfe-gen3.c).", "macOS 27.3 (26C5035r) IOUSBHostFamily ABI fixture scripts/usb-uvc-26C5035r.json (SHA-256 d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9)."]
-configuration = ["drivers/QcomCamera is a submodule of https://github.com/UniXNU/QcomCamera (commit 9b422724914f1ad1db3de98855dee3f45d07e769).", "On macOS 27.3, enabled by default (cam=0 disables) and started asynchronously after USB initialization in package/CameraProbe.cpp; other targets remain gated by cam=1.", "Pure-kernel Virtual UVC 1.1 host controller (package/ShengVirtualUvc.cpp) subclasses AppleUSBHostController and AppleUSBHostPort so built-in macOS UVCAssistant/cameracaptured expose probed sensors with zero userspace extensions or signing.", "package/BootWatchdogPolicy.c keeps com.apple.cameracaptured enabled on macOS 27.3 (still disabled on non-macOS targets).", "Uses shared active RPMh TCS 2 serialized under AppsSmmuLock without enabling RSC_DRV_IRQ_ENABLE bit 2."]
+configuration = ["drivers/QcomCamera is a submodule of https://github.com/UniXNU/QcomCamera (commit e84684dd850a3c9e4bd5dd3c1ed680af861c92af).", "On macOS 27.3, enabled by default (cam=0 disables) and started asynchronously after USB initialization in package/CameraProbe.cpp; other targets remain gated by cam=1.", "Pure-kernel Virtual UVC 1.1 host controller (package/ShengVirtualUvc.cpp) subclasses AppleUSBHostController and AppleUSBHostPort so built-in macOS UVCAssistant/cameracaptured expose probed sensors with zero userspace extensions or signing.", "package/BootWatchdogPolicy.c keeps com.apple.cameracaptured enabled on macOS 27.3 (still disabled on non-macOS targets).", "Uses shared active RPMh TCS 2 serialized under AppsSmmuLock without enabling RSC_DRV_IRQ_ENABLE bit 2."]
 procedure = ["Run drivers/QcomCamera/tools/check.sh (8 ASan/UBSan host tests including RAW10->YUY2 and grab_yuy2, arm64e section placement, mainline register verification).", "Run package/tests/sheng_uvc_host.cpp with ASan/UBSan and -Werror.", "Verify all 385 AppleUSBHostController and 343 AppleUSBHostPort PAC vtable slots with scripts/build-sheng-uvc.py against scripts/usb-uvc-26C5035r.json.", "Verify live rear/front capture in Photo Booth / FaceTime on sheng hardware."]
-findings = ["Supports rear S5KJN1 (4080x2296 RAW10 GRBG -> 1280x720 YUY2 @ 30fps, PID 0x8551) and front OV32D40 (3264x1836 RAW10 BGGR -> 1280x720 YUY2 @ 30fps, PID 0x8550), plus optional rear depth OV02B1B probe.", "Rear enumerates on port 1 and front on port 2 so front matches first in IOKit LIFO discovery as default systemPreferredCamera.", "Only physically probed sensors are published as virtual USB ports; HW start failures throttle retries to 500 ms and idle Bulk-IN closes sensors after 500 ms.", "Uses IOLockSleepDeadline/IOLockWakeup with zero busy-polling and zero per-frame logging.", "ShengVirtualUvc.late.o places 210 B in __TEXT,__const and 464 B in __TEXT,__cstring; QcomCamera tables stay in __DATA,__firmware (0 B in __TEXT,__const)."]
+findings = ["Supports rear S5KJN1 (4080x2296 RAW10 GRBG -> 1280x720 YUY2 @ 30fps, PID 0x8551) and front OV32D40 (3264x1836 RAW10 BGGR -> 1280x720 YUY2 @ 30fps, PID 0x8550), plus optional rear depth OV02B1B probe.", "Rear enumerates on port 1 and front on port 2 so front matches first in IOKit LIFO discovery as default systemPreferredCamera.", "Only physically probed sensors are published as virtual USB ports; HW start failures throttle retries to 500 ms and idle Bulk-IN closes sensors after 500 ms.", "Uses IOLockSleepDeadline/IOLockWakeup with zero busy-polling and zero per-frame logging.", "ShengVirtualUvc.late.o places 210 B in __TEXT,__const and 464 B in __TEXT,__cstring; QcomCamera tables stay in __DATA,__firmware (0 B in __TEXT,__const).", "f6f2ff8 fixed SCR0.CLIENTPD polarity, top-down exact-SID APPS_SMMU bypass sharing cb_idx 69 without TLBSYNC (fixing SMR[9] synchronous external abort), BCM TCS votes (CN0=0x60004001, MM0=0x60800200, MM1=0x60000001), and CSID_LITE edge-rising INTIDs (637/408).", "e84684d switched per-frame cache maintenance from dc civac over full 11.2 MiB pool to dc ivac over sensor raw_bytes using ctr_el0 cache line size (7.14 MiB for front OV32D40)."]
 completion = ["Both sensors probe, stream RAW10 via VFE_LITE/CSID_LITE, debayer directly to 1280x720 YUY2, and deliver frames to macOS apps via pure-kernel Virtual UVC 1.1 on hardware."]
-limits = ["Not yet verified on live sheng hardware (package CI intentionally held until offline verification completes)."]
-next_action = ["Run full macOS 16K package CI when ready and validate rear/front camera streaming on sheng hardware."]
+limits = ["e84684d cache invalidation optimization and rear S5KJN1 switching await post-CI hardware re-check; f6f2ff8 was verified live in Photo Booth on sheng macOS 27.3 with zero crash."]
+next_action = ["Run full macOS 16K package CI and re-verify e84684d live capture and rear/front switching on sheng hardware."]
 
 [[area.evidence]]
 kind = "host"
-reference = "https://github.com/UniXNU/QcomCamera/commit/9b422724914f1ad1db3de98855dee3f45d07e769"
-revision = "9b422724914f1ad1db3de98855dee3f45d07e769"
+reference = "https://github.com/UniXNU/QcomCamera/commit/e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
+revision = "e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
 command = "./tools/check.sh"
-result = "All 8 ASan+UBSan+-Werror host test suites (including direct RAW10->YUY2 debayer and frame-wait grab_yuy2), arm64e compile and section checks (__TEXT,__const = 0 B), and verify-mainline.py passed; GitHub Actions CI run 50624398896 passed."
+result = "All 8 ASan+UBSan+-Werror host test suites, freestanding arm64e compile and section checks (__TEXT,__const = 0 B), and verify-mainline.py passed."
+
+[[area.evidence]]
+kind = "device"
+reference = "https://github.com/UniXNU/QcomCamera/commit/f6f2ff87e8e41bda66372098c305408bef988bb7"
+revision = "f6f2ff87e8e41bda66372098c305408bef988bb7"
+command = "Photo Booth live test on sheng macOS 27.3 (26C5035r)"
+result = "Both Rear and Front cameras enumerated via ShengVirtualUvcController; Photo Booth rendered live video cleanly with zero crash or reboot, and cooled cleanly after closing."
 
 [[area.evidence]]
 kind = "host"
 reference = "package/tests/sheng_uvc_host.cpp"
-revision = "9b422724914f1ad1db3de98855dee3f45d07e769"
+revision = "e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
 command = "clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wshadow -Wconversion -Wsign-conversion -fsanitize=address,undefined package/tests/sheng_uvc_host.cpp"
 result = "PASS sheng_uvc_host: validated UVC 1.1 182 B config descriptor tree, YUY2 GUID, 1280x720@30fps frame descriptor, UTF-16LE string descriptors, 34 B Probe/Commit defaults, 12 B payload headers, and 29-chunk Bulk-IN frame reassembly."
 
 [[area.evidence]]
 kind = "host"
 reference = "scripts/build-sheng-uvc.py"
-revision = "9b422724914f1ad1db3de98855dee3f45d07e769"
+revision = "e84684dd850a3c9e4bd5dd3c1ed680af861c92af"
 command = "xcrun clang++ -target arm64e-apple-macos27.0 -mkernel -std=gnu++2b -Oz -Wall -Wextra -Werror package/ShengVirtualUvc.cpp + verify_uvc_object(scripts/usb-uvc-26C5035r.json)"
 result = "PASS PAC VERIFY: 385 AppleUSBHostController + 343 AppleUSBHostPort vtable slots signed with original 26C5035r diversities, 219 bindings, 4 data symbols, uvc-bindings.S/uvc-addresses.S assembled cleanly, llvm-objcopy globalized __GLOBAL__sub_I_ShengVirtualUvc.cpp, and CameraProbe.cpp + QcomCameraDarwin.cpp compiled cleanly against MacOSX.sdk Kernel headers."
