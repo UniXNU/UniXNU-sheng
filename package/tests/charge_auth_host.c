@@ -206,10 +206,205 @@ static void delayed_svid_and_throttle(void) {
     require(no_svid.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
             "Permanent SVID=0 did not stop cleanly after 5 retries");
 }
+static void sharkywoa_parity(void) {
+    ShengChargeAuth a;
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    uint8_t request[52], reply[52];
+
+    /* 1. Already PD_VERIFIED=1 && FASTCHGMODE=1 skips PDO2/HostRole/VDM completely. */
+    {
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        unsigned saw_pdo2 = 0, saw_vdm = 0, saw_pd_ver = 0, saw_fastchg = 0;
+        for (unsigned g = 0; g < 100 && a.state != ChargeDone; ++g) {
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (a.state == ChargeCheckPdVerified && prop == 0x18 && op == 0x50) saw_pd_ver = 1;
+            if (a.state == ChargeCheckFastchg && prop == 0x2b && op == 0x50) saw_fastchg = 1;
+            if (a.state == ChargeAdapterCheck && prop == 0x19 && op == 0x50) saw_pdo2 = 1;
+            if (op == 0x51 && prop >= 0x0d && prop <= 0x11) saw_vdm = 1;
+            memset(reply, 0, sizeof reply);
+            store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
+            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18 || prop == 0x2b)) store(reply + 16, 1);
+            require(sheng_charge_auth_receive(&a, reply, 24, now), "already-verified reply rejected");
+        }
+        require(saw_pd_ver && saw_fastchg && !saw_pdo2 && !saw_vdm && a.adapter_verified == 1 && a.state == ChargeDone,
+                "PD_VERIFIED=1 && FASTCHGMODE=1 did not skip VDM");
+    }
+
+    /* 2. PD_VERIFIED=1 && FASTCHGMODE=0 falls through to PDO2. */
+    {
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        unsigned saw_pdo2 = 0;
+        for (unsigned g = 0; g < 20 && !saw_pdo2; ++g) {
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (a.state == ChargeAdapterCheck && prop == 0x19 && op == 0x50) {saw_pdo2 = 1; break;}
+            memset(reply, 0, sizeof reply);
+            store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
+            if (op == 0x50 && (prop == 3 || prop == 0xa5 || prop == 0x18)) store(reply + 16, 1);
+            sheng_charge_auth_receive(&a, reply, 24, now);
+        }
+        require(saw_pdo2, "PD_VERIFIED=1 && FASTCHGMODE=0 did not proceed to PDO2");
+    }
+
+    /* 3. HostRole timeout (3000 ms) and host_ready < 0 both fall back to SVID (0x17); -16 aborts cleanly. */
+    for (int mode = 0; mode < 3; ++mode) {
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        unsigned saw_svid = 0;
+        uint64_t host_entered = 0;
+        for (unsigned g = 0; g < 120 && a.state != ChargeDone && a.state != ChargeFailed && !saw_svid; ++g) {
+            if (a.state == ChargeHostRole) {
+                if (!host_entered) host_entered = now;
+                if (mode == 0) a.host_ready = 0;          /* timeout after 3000 ms */
+                else if (mode == 1) a.host_ready = -95;   /* SET_UOR error -> fallback */
+                else a.host_ready = -16;                  /* DP Alt-Mode guard -> abort */
+            }
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (prop == 0x17 && op == 0x50 && a.state == ChargeAdapterCheck) {saw_svid = 1; break;}
+            memset(reply, 0, sizeof reply);
+            store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
+            if (op == 0x50 && (prop == 3 || prop == 0xa5)) store(reply + 16, 1);
+            else if (op == 0x50 && prop == 0x19) store(reply + 16, 0x2d12c);
+            sheng_charge_auth_receive(&a, reply, 24, now);
+        }
+        if (mode == 0) {
+            require(saw_svid && (now - host_entered) == 3000, "HostRole timeout did not fall back to SVID at 3000 ms");
+        } else if (mode == 1) {
+            require(saw_svid, "HostRole error (-95) did not fall back to SVID");
+        } else {
+            require(!saw_svid && a.state == ChargeFailed && a.result == -16, "DP Alt-Mode (-16) did not abort cleanly");
+        }
+    }
+
+    /* 4. VDM5 waits 500 ms after VDM4, digest 0x11 waits 500 ms after VDM5, transient VdmState err keeps polling,
+     *    and AdapterId retries 14 zeros and succeeds on the 15th read. */
+    {
+        struct firmware fw = {0};
+        unsigned id_reads = 0, vdm_err_injected = 0;
+        uint64_t vdm4_ok_at = 0, vdm5_sent_at = 0, vdm5_ok_at = 0, digest_sent_at = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        for (unsigned g = 0; g < 300 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x51 && prop == 0x11) vdm5_sent_at = now;
+            if (op == 0x50 && prop == 0x11) digest_sent_at = now;
+            unsigned rn = answer(&fw, request, n, reply);
+            if (a.state == ChargeVdmState && op == 0x50 && prop == 0x1a && a.vdm_command == 2 && !vdm_err_injected) {
+                vdm_err_injected = 1;
+                store(reply + 20, 5); /* transient error */
+            } else if (a.state == ChargeAdapterId && op == 0x50 && prop == 0x16 && id_reads++ < 14) {
+                store(reply + 16, 0);
+            }
+            require(sheng_charge_auth_receive(&a, reply, rn, now), "timing test reply rejected");
+            if (op == 0x50 && prop == 0x1a && fw.vdm == 4 && !vdm4_ok_at) vdm4_ok_at = now;
+            if (op == 0x50 && prop == 0x1a && fw.vdm == 5 && !vdm5_ok_at) vdm5_ok_at = now;
+        }
+        require(a.state == ChargeDone && a.adapter_verified == 1 && id_reads == 15,
+                "AdapterId 15-try retry or transient VdmState poll failed");
+        require(vdm4_ok_at && vdm5_sent_at - vdm4_ok_at == 500, "VDM5 did not wait 500 ms after VDM4");
+        require(vdm5_ok_at && digest_sent_at - vdm5_ok_at == 500, "VDM digest (0x11) did not wait 500 ms after VDM5");
+    }
+
+    /* 5. Whole-MiPPS retry (3 attempts x 1000 ms) on HMAC mismatch: succeeds on 2nd attempt, gives up after 3rd. */
+    {
+        struct firmware flaky = {.corrupt = 1};
+        unsigned pd_marks = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        for (unsigned g = 0; g < 600 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x51 && prop == 0x18) {
+                pd_marks++;
+                if (pd_marks == 1) flaky.corrupt = 0; /* 2nd attempt succeeds */
+            }
+            unsigned rn = answer(&flaky, request, n, reply);
+            sheng_charge_auth_receive(&a, reply, rn, now);
+        }
+        require(pd_marks == 2 && a.mipps_attempts == 1 && a.adapter_verified == 1 && a.state == ChargeDone,
+                "Whole-MiPPS retry did not recover on 2nd attempt");
+
+        struct firmware bad = {.corrupt = 1};
+        pd_marks = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        now = 0;
+        for (unsigned g = 0; g < 900 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x51 && prop == 0x18) pd_marks++;
+            unsigned rn = answer(&bad, request, n, reply);
+            sheng_charge_auth_receive(&a, reply, rn, now);
+        }
+        require(pd_marks == 3 && a.mipps_attempts == 2 && !a.adapter_verified && a.state == ChargeFailed,
+                "Whole-MiPPS retry did not stop cleanly after 3 attempts");
+    }
+
+    /* 6. FG1 fails 10 initial tries -> continues to FG2 + MiPPS -> schedules 1 late FG1 retry at +15000 ms. */
+    {
+        struct firmware f = {0};
+        unsigned fg1_challenges = 0, allow_fg1 = 0;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_observe(&a, 1, 6, 0);
+        uint64_t now = 0;
+        for (unsigned g = 0; g < 400 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+            if (a.state == ChargeHostRole) a.host_ready = 1;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+            if (op == 0x51 && prop == 1 && request[48] == 0) fg1_challenges++;
+            unsigned rn = answer(&f, request, n, reply);
+            if (op == 0x50 && prop == 1 && request[48] == 0 && !allow_fg1) reply[16] ^= 1;
+            sheng_charge_auth_receive(&a, reply, rn, now);
+        }
+        require(fg1_challenges == 10 && a.fg1_failed && !(a.gauge_verified & 1u) && (a.gauge_verified & 2u) &&
+                a.adapter_verified == 1 && a.fg1_late_due_ms != 0,
+                "FG1 10-try failure did not continue to FG2/MiPPS and schedule late FG1 retry");
+        require(sheng_charge_auth_wait_ms(&a, now) > 0, "wait_ms ignored pending late FG1 retry");
+        /* Pull late retry forward by advancing past fg1_late_due_ms and allow FG1 to succeed. */
+        allow_fg1 = 1;
+        now = a.fg1_late_due_ms;
+        for (unsigned g = 0; g < 100 && !(a.gauge_verified & 1u); ++g) {
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            if (!n) continue;
+            unsigned rn = answer(&f, request, n, reply);
+            sheng_charge_auth_receive(&a, reply, rn, now);
+        }
+        require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
+    }
+}
 int main(void) {
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
     delayed_svid_and_throttle();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry and diagnostic throttle");
+    sharkywoa_parity();
+    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
 }

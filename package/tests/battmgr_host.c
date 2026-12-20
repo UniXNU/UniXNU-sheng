@@ -791,6 +791,41 @@ int main(void)
         board_answers = 0;
     }
 
+    /* SharkyWoA bm_evaluate_sdp_cdp_icl() parity:
+     * 1) BmUsbAdapter=6/7/8 (PD/DRP/PPS) never sends OP_USB_SET(5) even when BmRealType=1 (SDP) and ICL is low.
+     * 2) BmRealType=3 (CDP) beats BmUsbAdapter=1 (SDP) and sets 1500 mA.
+     * 3) BmRealType=6 (PD) beats BmUsbAdapter=1 (SDP) and never sends OP_USB_SET(5). */
+    {
+        board_answers = 1;
+        usb_set_count = 0;
+        usb_set_result = 0;
+        usb[0] = 1; usb[4] = 500000; usb[5] = 500000;
+        usb[6] = 1; usb[7] = 6; board[0x07] = 1; /* adap=PD, real_type=SDP */
+        sheng_battmgr_init(&b);
+        b.sdp_limit_ua = 900000u;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+
+        usb[6] = 1; usb[7] = 1; board[0x07] = 3; /* adap=SDP, real_type=CDP -> 1500 mA */
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 24);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(usb_set_count == 1 && usb_set[5] == 1500000u);
+        run_cycle(&b); /* read back after OP_USB_SET(5) */
+
+        usb_set_count = 0;
+        usb[5] = 500000;
+        usb[6] = 1; usb[7] = 1; board[0x07] = 6; /* adap=SDP, real_type=PD -> skip */
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+        board[0x07] = 0;
+        board_answers = 0;
+    }
+
     printf("PASS battery manager: %u checks\n", checks);
     return 0;
 }
