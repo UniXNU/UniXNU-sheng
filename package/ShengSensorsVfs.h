@@ -14,6 +14,14 @@
 extern "C" {
 #endif
 
+#if defined(__APPLE__) && defined(XNU_TARGET_OS_OSX)
+#define SHENG_VFS_DC __attribute__((section("__DATA,__firmware")))
+#elif defined(__APPLE__)
+#define SHENG_VFS_DC __attribute__((section("__DATA_CONST,__const")))
+#else
+#define SHENG_VFS_DC
+#endif
+
 typedef struct {
     const char *path;     /* normalized relative path, forward slashes, no leading slash */
     const uint8_t *data;
@@ -125,7 +133,7 @@ static inline void sheng_sns_vfs_shutdown(ShengSensorsVfs *v)
 
 static inline int sheng_sns_lookup_virtual(const char *norm, const char **out_data, uint32_t *out_len)
 {
-    static const char kSnsRegCfg[] =
+    static const char kSnsRegCfg[] SHENG_VFS_DC =
         "version=14\n"
         "file=hw_platform=/sys/devices/soc0/hw_platform\n"
         "file=platform_subtype=/sys/devices/soc0/platform_subtype\n"
@@ -136,14 +144,27 @@ static inline int sheng_sns_lookup_virtual(const char *norm, const char **out_da
         "file=output=/mnt/vendor/persist/sensors/registry/registry\n"
         "property=persist.vendor.sensors.enable.property=/mnt/vendor/persist/sensors/registry/file1\n"
         "property=persist.vendor.sensors.enable.property1=/mnt/vendor/persist/sensors/registry/file2\n";
+    static const char vp0[] SHENG_VFS_DC = "vendor/etc/sensors/sns_reg_config";
+    static const char vp1[] SHENG_VFS_DC = "sys/devices/soc0/hw_platform";
+    static const char vp2[] SHENG_VFS_DC = "sys/devices/soc0/platform_subtype";
+    static const char vp3[] SHENG_VFS_DC = "sys/devices/soc0/platform_subtype_id";
+    static const char vp4[] SHENG_VFS_DC = "sys/devices/soc0/platform_version";
+    static const char vp5[] SHENG_VFS_DC = "sys/devices/soc0/soc_id";
+    static const char vp6[] SHENG_VFS_DC = "sys/devices/soc0/revision";
+    static const char vd1[] SHENG_VFS_DC = "QRD\n";
+    static const char vd2[] SHENG_VFS_DC = "Unknown\n";
+    static const char vd3[] SHENG_VFS_DC = "0\n";
+    static const char vd4[] SHENG_VFS_DC = "65536\n";
+    static const char vd5[] SHENG_VFS_DC = "519\n";
+    static const char vd6[] SHENG_VFS_DC = "2.0\n";
     static const struct { const char *path; const char *data; uint32_t len; } kVirt[] = {
-        { "vendor/etc/sensors/sns_reg_config", kSnsRegCfg, (uint32_t)(sizeof(kSnsRegCfg) - 1u) },
-        { "sys/devices/soc0/hw_platform",         "QRD\n",     4u },
-        { "sys/devices/soc0/platform_subtype",    "Unknown\n", 8u },
-        { "sys/devices/soc0/platform_subtype_id", "0\n",       2u },
-        { "sys/devices/soc0/platform_version",    "65536\n",   6u },
-        { "sys/devices/soc0/soc_id",              "519\n",     4u },
-        { "sys/devices/soc0/revision",            "2.0\n",     4u },
+        { vp0, kSnsRegCfg, (uint32_t)(sizeof(kSnsRegCfg) - 1u) },
+        { vp1, vd1, 4u },
+        { vp2, vd2, 8u },
+        { vp3, vd3, 2u },
+        { vp4, vd4, 6u },
+        { vp5, vd5, 4u },
+        { vp6, vd6, 4u },
     };
     for (size_t i = 0; i < sizeof(kVirt) / sizeof(kVirt[0]); ++i) {
         if (sheng_sns_eq_ci(norm, kVirt[i].path)) {
@@ -164,28 +185,30 @@ static inline const char *sheng_sns_basename(const char *norm)
 
 static inline const char *sheng_sns_strip_prefix(const char *norm)
 {
+    static const char p00[] SHENG_VFS_DC = "readonly/vendor/firmware/";
+    static const char p01[] SHENG_VFS_DC = "readonly/firmware/";
+    static const char p02[] SHENG_VFS_DC = "readonly/";
+    static const char p03[] SHENG_VFS_DC = "readwrite/";
+    static const char p04[] SHENG_VFS_DC = "mnt/vendor/persist/sensors/registry/registry/";
+    static const char p05[] SHENG_VFS_DC = "mnt/vendor/persist/sensors/registry/";
+    static const char p06[] SHENG_VFS_DC = "mnt/vendor/persist/sensors/";
+    static const char p07[] SHENG_VFS_DC = "mnt/vendor/persist/";
+    static const char p08[] SHENG_VFS_DC = "persist/sensors/registry/registry/";
+    static const char p09[] SHENG_VFS_DC = "persist/sensors/registry/";
+    static const char p10[] SHENG_VFS_DC = "persist/sensors/";
+    static const char p11[] SHENG_VFS_DC = "persist/";
+    static const char p12[] SHENG_VFS_DC = "odm/etc/sensors/config/";
+    static const char p13[] SHENG_VFS_DC = "vendor/etc/sensors/config/";
+    static const char p14[] SHENG_VFS_DC = "etc/sensors/config/";
+    static const char p15[] SHENG_VFS_DC = "sensors/config/";
+    static const char p16[] SHENG_VFS_DC = "sensors/registry/registry/";
+    static const char p17[] SHENG_VFS_DC = "sensors/registry/";
+    static const char p18[] SHENG_VFS_DC = "sensors/";
+    static const char p19[] SHENG_VFS_DC = "vendor/etc/";
+    static const char p20[] SHENG_VFS_DC = "odm/etc/";
     static const char *const kPrefixes[] = {
-        "readonly/vendor/firmware/",
-        "readonly/firmware/",
-        "readonly/",
-        "readwrite/",
-        "mnt/vendor/persist/sensors/registry/registry/",
-        "mnt/vendor/persist/sensors/registry/",
-        "mnt/vendor/persist/sensors/",
-        "mnt/vendor/persist/",
-        "persist/sensors/registry/registry/",
-        "persist/sensors/registry/",
-        "persist/sensors/",
-        "persist/",
-        "odm/etc/sensors/config/",
-        "vendor/etc/sensors/config/",
-        "etc/sensors/config/",
-        "sensors/config/",
-        "sensors/registry/registry/",
-        "sensors/registry/",
-        "sensors/",
-        "vendor/etc/",
-        "odm/etc/",
+        p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10,
+        p11, p12, p13, p14, p15, p16, p17, p18, p19, p20,
     };
     for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
         if (sheng_sns_starts_ci(norm, kPrefixes[i])) return norm + sheng_sns_len(kPrefixes[i]);
@@ -195,17 +218,24 @@ static inline const char *sheng_sns_strip_prefix(const char *norm)
 
 static inline int sheng_sns_is_config_dir(const char *norm)
 {
-    return sheng_sns_eq_ci(norm, "odm/etc/sensors/config") ||
-           sheng_sns_eq_ci(norm, "vendor/etc/sensors/config") ||
-           sheng_sns_eq_ci(norm, "etc/sensors/config") ||
-           sheng_sns_eq_ci(norm, "sensors/config");
+    static const char c0[] SHENG_VFS_DC = "odm/etc/sensors/config";
+    static const char c1[] SHENG_VFS_DC = "vendor/etc/sensors/config";
+    static const char c2[] SHENG_VFS_DC = "etc/sensors/config";
+    static const char c3[] SHENG_VFS_DC = "sensors/config";
+    return sheng_sns_eq_ci(norm, c0) ||
+           sheng_sns_eq_ci(norm, c1) ||
+           sheng_sns_eq_ci(norm, c2) ||
+           sheng_sns_eq_ci(norm, c3);
 }
 
 static inline int sheng_sns_is_registry_dir(const char *norm)
 {
-    return sheng_sns_eq_ci(norm, "mnt/vendor/persist/sensors/registry/registry") ||
-           sheng_sns_eq_ci(norm, "persist/sensors/registry/registry") ||
-           sheng_sns_eq_ci(norm, "sensors/registry/registry");
+    static const char r0[] SHENG_VFS_DC = "mnt/vendor/persist/sensors/registry/registry";
+    static const char r1[] SHENG_VFS_DC = "persist/sensors/registry/registry";
+    static const char r2[] SHENG_VFS_DC = "sensors/registry/registry";
+    return sheng_sns_eq_ci(norm, r0) ||
+           sheng_sns_eq_ci(norm, r1) ||
+           sheng_sns_eq_ci(norm, r2);
 }
 
 static inline int sheng_sns_match_ro(const ShengSensorsVfs *v, const char *norm, const ShengSensorRegFile **out_f)
