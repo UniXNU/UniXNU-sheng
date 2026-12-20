@@ -314,6 +314,42 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
           key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
 
+      - name: build root storage
+        if: steps.refs.outputs.uses_seed == 'true'
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: stage root storage
+        if: steps.refs.outputs.uses_seed == 'true'
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p artifacts
+          cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
+          zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+          ls -l artifacts/
+
+      - name: root storage image
+        if: steps.refs.outputs.uses_seed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-storage-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          if-no-files-found: error
+          path: artifacts/
+
       - name: installation seed backup
         if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         uses: actions/upload-artifact@v4
