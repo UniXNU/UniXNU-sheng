@@ -2270,7 +2270,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   }
   if (&native_als_stats && native_als_stats[0]) {
     char row[200];
-    snprintf(row, sizeof row, "[als] m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d dis=%d man=%d on=%d txe=%d",
+    snprintf(row, sizeof row, "[als] m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d",
              native_als_stats[0], native_als_stats[1], native_als_stats[2], native_als_stats[3], native_als_stats[4], native_als_stats[5],
              native_als_stats[6], native_als_stats[7], native_als_stats[8], native_als_stats[9], native_als_stats[10], native_als_stats[11],
              native_als_stats[12], native_als_stats[13], native_als_stats[14], native_als_stats[15]);

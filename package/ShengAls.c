@@ -16,7 +16,7 @@
  *     4 suid found, 5 enabled, 6 streaming, <0 error), [2] remote node, [3] remote port,
  * [4] rx indications, [5] parse errors, [6] samples accepted, [7] tx requests,
  * [8] last millilux, [9] smoothed millinits, [10] last target nits, [11] backlight updates applied,
- * [12] disable requests sent, [13] manual overrides, [14] display active, [15] tx errors. */
+ * [12] suppressed samples (display off), [13] manual overrides, [14] display active, [15] tx errors. */
 volatile int32_t native_als_stats[16];
 
 extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg) __attribute__((weak_import));
@@ -148,7 +148,7 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         gAls.als_suid = ev.found_suid;
         gAls.has_suid = 1;
         native_als_stats[1] = 4;
-        if (active) send_enable();
+        send_enable();
         return;
     }
 
@@ -196,6 +196,7 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
         native_als_stats[3] = -1;
         return;
     }
+    if (gAls.svc_up && gAls.remote_node == node && gAls.remote_port == port) return;
     gAls.remote_node = node;
     gAls.remote_port = port;
     gAls.svc_up = 1;

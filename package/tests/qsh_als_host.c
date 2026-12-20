@@ -267,7 +267,7 @@ static void test_controller_behavior(void)
     const uint32_t pts[] = {0u, 1000u, 10000u, 50000u, 150000u, 500000u, 2000000u, 10000000u, 50000000u};
     for (unsigned i = 0; i < sizeof(pts)/sizeof(pts[0]); ++i) {
         uint32_t y = sheng_als_curve_mnits(pts[i]);
-        CHECK(y >= prev && y >= 2000u && y <= 500000u);
+        CHECK(y >= prev && y >= SHENG_ALS_MIN_MILLINITS && y <= 500000u);
         prev = y;
     }
     int32_t out = 0;
@@ -285,7 +285,7 @@ static void test_controller_behavior(void)
     CHECK(sheng_als_ctrl_sample(&dn, 10000000u, 0u, &out));
     (void)sheng_als_ctrl_sample(&up, 10000000u, 1000u, &out);
     (void)sheng_als_ctrl_sample(&dn, 0u, 1000u, &out);
-    const uint32_t up_step = up.smoothed_mnits - 2000u;
+    const uint32_t up_step = up.smoothed_mnits - SHENG_ALS_MIN_MILLINITS;
     const uint32_t dn_step = 500000u - dn.smoothed_mnits;
     CHECK(up_step > dn_step * 3u);
 
@@ -340,6 +340,10 @@ static void test_lifecycle(void)
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gTxCount == 2u && native_als_stats[12] == 1 && gBlUpdates == 1u);
 
+    /* Duplicate NEW_SERVER for the same node:port must not restart the stream */
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(gTxCount == 2u && native_als_stats[1] == 6);
+
     /* NaN sample increments parse errors; display-on resumes updates immediately */
     sheng_als_notify_display(1);
     n = build_als_event_pb(pb, sizeof pb, als, 0x7FC00000u, 1);
@@ -352,6 +356,25 @@ static void test_lifecycle(void)
     /* DEL_SERVER resets stage cleanly */
     feed_ctrl(QCOM_QRTR_DEL_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
     CHECK(native_als_stats[1] == 1 && native_als_stats[2] == -1);
+
+    /* SUID_EVENT arriving while display is off must still enable ON_CHANGE_CFG (NO_WAKEUP) */
+    gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gNowMs = 1000u;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    sheng_als_notify_display(0);
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG && native_als_stats[1] == 5);
+    const int32_t sup_before = native_als_stats[12];
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(native_als_stats[12] == sup_before + 1 && gBlUpdates == 0u);
+    sheng_als_notify_display(1);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((140000ull << 16) / 1000u));
 }
 
 int main(void)

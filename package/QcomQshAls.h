@@ -33,8 +33,8 @@ extern "C" {
 #define QSH_MSGID_STD_ON_CHANGE_CFG     514u
 #define QSH_MSGID_STD_SENSOR_EVENT      1025u
 
-/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng) */
-#define SHENG_ALS_MIN_NITS              2u
+/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng, SharkyWoA g_PctToDbv[0] = DBV 100) */
+#define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
 #define SHENG_ALS_MAX_NITS              500u
 #define SHENG_ALS_MAX_MILLILUX          100000000u  /* 100,000 lux */
 #define SHENG_ALS_OVERRIDE_PAUSE_MS     300000u     /* 5 min pause after manual slider change */
@@ -353,18 +353,18 @@ static inline void sheng_als_ctrl_init(ShengAlsController *c)
 
 static inline uint32_t sheng_als_clamp_mnits(int64_t v)
 {
-    const int64_t lo = (int64_t)SHENG_ALS_MIN_NITS * 1000LL;
+    const int64_t lo = (int64_t)SHENG_ALS_MIN_MILLINITS;
     const int64_t hi = (int64_t)SHENG_ALS_MAX_NITS * 1000LL;
     if (v < lo) return (uint32_t)lo;
     if (v > hi) return (uint32_t)hi;
     return (uint32_t)v;
 }
 
-/* Piecewise curve matching sheng panel range [2..500] nits across indoor/outdoor lux. */
+/* Piecewise curve matching sheng panel range [1.355..500] nits across indoor/outdoor lux. */
 static inline uint32_t sheng_als_curve_mnits(uint32_t mlux)
 {
     static const struct { uint32_t mlux; uint32_t mnits; } kAnchors[] = {
-        {       0u,   2000u },
+        {       0u, SHENG_ALS_MIN_MILLINITS },
         {   10000u,  30000u },  /*    10 lux ->  30 nits */
         {   50000u,  80000u },  /*    50 lux ->  80 nits */
         {  150000u, 140000u },  /*   150 lux -> 140 nits */
