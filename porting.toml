@@ -861,6 +861,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-sensors-fastrpc-host.py"
 result = "Added ShengTftp.c, ShengFastRpc.cpp (-Oz), and ALS/QRTR/FastRPC/TFTP/VFS headers to build-gop-legacy-display-27.py object and source-fingerprint lists; keyboard build units unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "2b40a2c0536be2c24b99a9dc94255519741e6e66"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py"
+result = "Compiled ShengAls.c and ShengTftp.c with -Oz for __PRELINK_TEXT headroom; keyboard build units unchanged."
+
 [[area]]
 id = "gpu"
 status = "implemented"
@@ -1302,6 +1309,13 @@ reference = "package/ShengAdsp.h"
 revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qrtr-host.py"
 result = "Raised SHENG_ADSP_MAX_MESSAGE to 1200u for TFTP-over-QRTR packets and wired ShengTftp/ShengFastRpc startup in ShengQrtr.c when als!=0; USB stacks unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "2b40a2c0536be2c24b99a9dc94255519741e6e66"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py"
+result = "Compiled ShengAls.c and ShengTftp.c with -Oz for __PRELINK_TEXT headroom; USB stacks unchanged."
 
 [[area]]
 id = "network"
