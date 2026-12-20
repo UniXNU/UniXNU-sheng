@@ -276,6 +276,28 @@ jobs:
               raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
           PY
 
+      - name: prepare macOS installation
+        if: steps.refs.outputs.uses_seed == 'true' && inputs.os == 'macos'
+        working-directory: UniXNU
+        env:
+          UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          UNIXNU_GPU_BACKEND: native
+          OS_PROFILE: ${{ inputs.os }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram }}
+        run: |
+          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
+          if [ "$PAGE_SIZE" = "4k" ]; then DEFCONFIG=sheng_macos_4k_defconfig; else DEFCONFIG=sheng_macos_defconfig; fi
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py
+
       - name: package
         working-directory: device
         env:
@@ -315,7 +337,7 @@ jobs:
           key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
 
       - name: build root storage
-        if: steps.refs.outputs.uses_seed == 'true'
+        if: steps.refs.outputs.uses_seed == 'true' && inputs.os == 'macos'
         working-directory: UniXNU
         run: |
           python3 - <<'PY'
@@ -328,11 +350,11 @@ jobs:
           for window in ctx.board['userdata']['windows']:
               name = window['name']
               objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          subprocess.run(['./unixnu', 'build', 'userdata', '-D', '../device', '--os', 'macos-27', *objects], check=True)
           PY
 
       - name: stage root storage
-        if: steps.refs.outputs.uses_seed == 'true'
+        if: steps.refs.outputs.uses_seed == 'true' && inputs.os == 'macos'
         env:
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
@@ -342,7 +364,7 @@ jobs:
           ls -l artifacts/
 
       - name: root storage image
-        if: steps.refs.outputs.uses_seed == 'true'
+        if: steps.refs.outputs.uses_seed == 'true' && inputs.os == 'macos'
         uses: actions/upload-artifact@v4
         with:
           name: root-storage-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
