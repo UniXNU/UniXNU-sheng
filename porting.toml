@@ -581,6 +581,13 @@ revision = "82c7918d64323ac8065adec9df01e9d21eb29db4"
 command = "xcrun clang++ -std=gnu++2b -Wall -Wextra -Werror (stub XNU headers) && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
 result = "Fixed XNU kernel build of ShengFastRpc.cpp: replaced missing IOKit/IOMemoryMap.h with IOKit/IOMemoryDescriptor.h, added IOKit/IOLocks.h and kern/sched_prim.h, used const_cast<uint32_t *> before reinterpret_cast<event_t>, replaced deprecated volatile ++ with + 1, and cast kIODirectionInOut/kIOMemoryPhysicallyContiguous to IOOptionBits. Strict stub compile, sensors_fastrpc (153 checks), and 154 IOLog checks PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengSensorsRegistryData.h"
+revision = "2b40a2c0536be2c24b99a9dc94255519741e6e66"
+command = "xcrun size -m && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-log-formats.py"
+result = "Moved kShengSensorRegBlob (107300 B) and kShengSensorRegPaths (1316 B) into __DATA,__firmware on macOS (XNU_TARGET_OS_OSX, matching touch/keyboard firmware placement) and __DATA_CONST,__const on other Darwin builds (verified 0 B in __TEXT,__const/__TEXT,__cstring via size -m), keeping kShengSensorRegFiles (1200 B) relocatable in __DATA,__const; compiled ShengAls.c and ShengTftp.c with -Oz in build-gop-legacy-display-27.py to clear the 107432 B (0x1a3a8) __PRELINK_TEXT overflow (0x1f5af8 vs 0x1db750 in CI run 50602390066); all host suites PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
