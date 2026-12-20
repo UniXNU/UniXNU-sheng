@@ -338,6 +338,8 @@ jobs:
           path: |
             UniXNU/out/sheng/**/logs/
             UniXNU/out/sheng/**/tree/.cache/xnu-work/*.log
+            UniXNU/out/sheng/**/tree/build/**/compile.log
+            UniXNU/out/sheng/**/tree/build/**/compile-command.json
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
