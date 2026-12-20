@@ -1226,6 +1226,13 @@ revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AudioProbe.cpp"
+revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
+command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
+result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS; USB stacks unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
