@@ -52,21 +52,29 @@ void testImmediateTopAndStepRamp() {
     const auto cfg = sheng_gpu_dcvs_make_config(3, 6, 400, true, 90, 5);
     ShengGpuDcvsState st = {};
 
-    // 45% busy jumps immediately from L3 -> L8 (680 MHz)
+    // 85% busy jumps immediately from L3 -> L8 (680 MHz)
     auto in = baseInput(3);
-    in.sum_busy = 7200000ull; // 45%
+    in.sum_busy = 13600000ull; // 85%
     auto d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
     CHECK(d.want == SHENG_GPU_TOP && d.reason == 1 && !d.display_boosted);
 
-    // 25% busy steps +2 from L3 -> L5
+    // 45% busy scales smoothly by 1.1x need_mhz (not jumping straight to L8)
+    in = baseInput(3);
+    in.sum_busy = 7200000ull; // 45%
+    in.need_mhz = 350ull;     // 350 * 1.1 = 385 -> L4 (401 MHz)
+    d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
+    CHECK(d.want == 4 && d.reason == 2);
+
+    // 25% busy with low need_mhz does NOT apply an artificial +2 jump; obeys active_floor=6
     in = baseInput(3);
     in.sum_busy = 4000000ull; // 25%
+    in.need_mhz = 200ull;     // 200 * 1.1 = 220 -> L1 (< cur)
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
-    CHECK(d.want == 5 && d.reason == 2);
+    CHECK(d.want == 6 && d.reason == 7);
 
-    // 25% busy from L7 caps at L8
+    // High need_mhz caps at L8
     in = baseInput(7);
-    in.sum_busy = 4000000ull;
+    in.need_mhz = 700ull;
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
     CHECK(d.want == SHENG_GPU_TOP && d.reason == 2);
 }
@@ -110,10 +118,10 @@ void testActiveFloorAndAntiSawtoothHysteresis() {
     const auto cfg = sheng_gpu_dcvs_make_config(3, 6, 400, true, 90, 5);
     ShengGpuDcvsState st = {};
 
-    // Starting at L8 with light active load (10% busy): requires 8 + hold windows to step down L8->L7
+    // Starting at L8 with light active load (10% busy): requires 4 + hold windows to step down L8->L7
     auto in = baseInput(8);
-    in.hold = 1; // just stepped up -> needs 9 windows
-    for (unsigned i = 0; i < 8; ++i) {
+    in.hold = 1; // just stepped up -> needs 5 windows
+    for (unsigned i = 0; i < 4; ++i) {
         auto d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
         CHECK(d.want == 8);
     }
