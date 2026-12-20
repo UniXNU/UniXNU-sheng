@@ -82,7 +82,13 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // are split at spaces.
 // ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
-char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    "disable-jobs=com.apple.ReportMemoryException "
+#else
+    "disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException "
+#endif
+    "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
     " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
@@ -90,7 +96,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.cameracaptured,com.apple.ReportMemoryException";
+ "com.apple.ReportMemoryException";
 #endif
 static char policy[6144],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
