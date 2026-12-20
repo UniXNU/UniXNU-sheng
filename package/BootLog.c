@@ -258,6 +258,7 @@ extern volatile uint64_t native_ufs_store_rd_ops __attribute__((weak_import)), n
     native_ufs_store_max_ticks __attribute__((weak_import));
 // Command slots (ShengUfs RootCommands.h) and the root windows' reads: their count, transport time and integrity check time (CNTPCT ticks).
 extern void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern int native_ufs_slot_restore_rc(uint32_t *, uint32_t *) __attribute__((weak_import));
 extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
 extern volatile uint64_t native_ufs_block_reads __attribute__((weak_import)), native_ufs_read_ticks __attribute__((weak_import)),
     native_ufs_verify_ticks __attribute__((weak_import));
@@ -3120,6 +3121,11 @@ static void writer(void *arg, wait_result_t result) {
   h.version = 5; h.header_bytes = sizeof h;
   h.export_blocks = export_region; h.export_below = export_region; h.boot_id = log_ticks(); h.first_lba = first; h.window_blocks = (uint32_t)blocks;
   h.msg_first = LogMsgFirst; h.msg_blocks = LogMsgBlocks; h.slot_first = LogSlotFirst; h.slot_blocks = LogSlotBlocks; h.slot_count = slot_count;
+  if (&native_ufs_slot_restore_rc) {
+    uint32_t slotRc = 0, slotCs = 0;
+    if (native_ufs_slot_restore_rc(&slotRc, &slotCs) && slotRc != 0)
+      IOLog("boot log: slot restore rc=%u scsi/sense=%08x\n", slotRc, slotCs);
+  }
   h.gpt_open = h.gpt_last = &native_ufs_store_gpt_check ? native_ufs_store_gpt_check() : 0xff;
   if (!PE_parse_boot_argn("build-tag", boot_log_tag, sizeof boot_log_tag) && &boot_progress_tag)
     strlcpy(boot_log_tag, boot_progress_tag(), sizeof boot_log_tag);
