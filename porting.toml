@@ -1184,6 +1184,13 @@ revision = "ddeab4c3fb5f94edc5857e05153d5e18dbc9789a"
 command = "cc -std=c11 -Oz -Wall -Wextra -Werror -c package/ShengAudioReach.c package/ShengCs35Halo.c"
 result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB saved); USB code unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/7c13943a757cd5e0234b51e13b159c858de6b57b"
+revision = "7c13943a757cd5e0234b51e13b159c858de6b57b"
+command = "git update-index --cacheinfo 160000,7c13943a757cd5e0234b51e13b159c858de6b57b,drivers/QcomDwc3"
+result = "Bumped drivers/QcomDwc3 to 7c13943a757cd5e0234b51e13b159c858de6b57b (UniXNU/QcomDwc3#4): aligned UCSI 1.2/2.0 PPM init, strict ACK_CC/ACK_CI, CCI_BUSY CANCEL, async IND_READ stale CC cleanup, and gUcsi.ready gating with SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88); ASan/UBSan ucsi_host tests and check-sheng-dp-host.py (208 C + 208 C++ checks) PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1490,6 +1497,13 @@ reference = "package/ShengPanelPower.h"
 revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
 command = "python3 scripts/check-panel-power-host.py && python3 scripts/check-display-standby-host.py"
 result = "Moved ShengPanelPower.h (704 B) and ShengDisplayStandby.h (48 B) read-only tables to __DATA_CONST,__const under __APPLE__ to clear __PRELINK_TEXT; all host tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengChargeAuth.c"
+revision = "e7449e9057d85c108d2eeb2212a264a22945dfc9"
+command = "python3 scripts/check-charger-auth-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
+result = "Aligned ShengChargeAuth, ShengBattmgr check_limit(), and ShengBattery observeCable() 1:1 with SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88); all host parity tests PASS (16671 battery checks + 25 contract checks, 154 literal IOLog checks)."
 
 [[area]]
 id = "packaging"
