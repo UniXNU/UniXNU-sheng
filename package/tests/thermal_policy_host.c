@@ -495,6 +495,28 @@ static void test_battery_thermal_bypass_policy(void)
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 57, 82000) == 0u && active == 0u);
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 1, 75, 82000) == 60u && active == 1u);
     assert(sheng_battery_thermal_bypass_update(&active, 1, 0u, 0, 75, 82000) == 0u && active == 0u);
+
+    /* Gated step policy: cool battery (32 C) blocks transient SoC >= 80 C spikes; warm battery (>= 40 C) requires 30 s sustain. */
+    ShengBatteryThermalBypass st = {0};
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 85000, 32000, 0) == 0u && !st.active && !st.hot_pending);
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 85000, 32000, 60000) == 0u && !st.active && !st.hot_pending);
+    /* Warm battery >= 40 C starts sustain timer but does not trigger until 30 s continuous. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, 40000, 100000) == 0u && !st.active && st.hot_pending);
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, 40000, 129999) == 0u && !st.active && st.hot_pending);
+    /* Dip below 80 C resets sustain timer. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 79999, 40000, 130000) == 0u && !st.active && !st.hot_pending);
+    /* Full 30 s sustain with battery >= 40 C activates 60% bypass. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, 41000, 200000) == 0u && !st.active && st.hot_pending);
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, 41000, 230000) == 60u && st.active);
+    /* Hysteresis holds while battery >= 36 C, SoC >= 58%, SoC temp >= 70 C. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 58, 70000, 36000, 240000) == 60u && st.active);
+    /* Exits when battery cools below 36 C. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, 35999, 250000) == 0u && !st.active);
+    /* Unknown battery temp (THERMAL_NONE) still requires 30 s sustained SoC >= 80 C. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, THERMAL_NONE, 300000) == 0u && !st.active && st.hot_pending);
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 0u, 1, 65, 82000, THERMAL_NONE, 330000) == 60u && st.active);
+    /* Manual limit overrides and clears state. */
+    assert(sheng_battery_thermal_bypass_step(&st, 1, 80u, 1, 65, 82000, 42000, 340000) == 80u && !st.active && !st.hot_pending);
 }
 
 static void test_anti_lmh_soft_cap(void)

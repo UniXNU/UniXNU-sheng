@@ -1233,6 +1233,13 @@ revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
 command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
 result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS; USB stacks unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "d8c0c85a8096ac57810c5afea607bc82c1f8a156"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Switched ShengBattery.cpp to sheng_battery_thermal_bypass_step() (battery temp >= 40 C + 30 s SoC sustain gate); USB stacks unchanged; all host tests PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1574,6 +1581,13 @@ reference = "package/ShengPowerPolicy.h"
 revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
 command = "python3 scripts/check-power-policy-host.py"
 result = "Aligned SHENG_BL_MACOS_MIN_LEVEL to 100u (SharkyWoA g_PctToDbv[0]) and clamped LPM scaling at >= 100 so 0% slider stays readable under Low Power Mode; 8441 C + 44 C++ checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengChargeAuth.c"
+revision = "d8c0c85a8096ac57810c5afea607bc82c1f8a156"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Gated automatic smart_chg 60% thermal bypass on battery temp >= 40 C (exit < 36 C) and 30 s continuous SoC >= 80 C so transient launch spikes never halt fast charging, and added bounded PDO2 background re-probes (15s, 30s, 60s) after PD reconnect in ShengChargeAuth; all host suites PASS (16671 battery + 25 contract checks, charge-auth, thermal policy, 154 literal IOLog checks)."
 
 [[area]]
 id = "packaging"
@@ -2149,6 +2163,13 @@ revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
 command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
 result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS; diagnostics unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/charge_auth_host.c"
+revision = "d8c0c85a8096ac57810c5afea607bc82c1f8a156"
+command = "python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py"
+result = "Added host regression tests for gated battery thermal bypass and bounded PDO2 background re-probe recovery; both suites PASS."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -2293,3 +2314,10 @@ reference = "https://github.com/UniXNU/QcomIris/commit/023b83fea6f9a2bac9fcf3ac0
 revision = "023b83fea6f9a2bac9fcf3ac013d525168aa9414"
 command = "bash drivers/QcomIris/tools/check.sh"
 result = "Bumped drivers/QcomIris to 023b83fea6f9a2bac9fcf3ac013d525168aa9414 (UniXNU/QcomIris#2): forward HFI_PROP_AV1_FILM_GRAIN_PRESENT and HFI_PROP_AV1_SUPER_BLOCK_ENABLED on the output port after SOURCE_CHANGE, record SetStage cap value, reject unsupported encoder codecs before HFI_CMD_OPEN, allow AV1 display-delay (decode-order) control, reset parameterSetsSize for VP9, and skip duplicating in-band AV1 OBU_SEQUENCE_HEADER. All 11 ASan/UBSan host suites and 9/9 AV1 OBU parser tests PASS. Pending hardware retest for AV1."
+
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomIris/commit/d037ff989b174053979275f0cb444811fa397c86"
+revision = "d037ff989b174053979275f0cb444811fa397c86"
+command = "sh drivers/QcomIris/tools/check.sh"
+result = "Bumped drivers/QcomIris to d037ff989b174053979275f0cb444811fa397c86 (UniXNU/QcomIris#3): track HFI_GEN2_PICTURE_NOSHOW separately from f->error and recycle non-display frames without dropping the shared timestamp in VtHost, fixing AV1/VP9 multi-frame temporal unit drops (hl=2 25%, hl=1 48%). All ASan/UBSan host suites PASS."

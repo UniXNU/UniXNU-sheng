@@ -12,6 +12,8 @@ enum {
     HostRoleTimeoutMs = 3000,
     HostRoleSettleMs = 200,
     Pdo2SvidRetryMs = 500,
+    Pdo2ReprobeBaseMs = 15000,
+    Pdo2MaxReprobes = 3,
     VdmPollIntervalMs = 20,
     VdmStateTimeoutMs = 2000,
     VdmReadDigestDelayMs = 500,
@@ -179,11 +181,19 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
     }
 }
 uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
-    if (!a->online || !a->enabled || a->pending || now < a->due_ms) return 0;
-    if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
+    if (!a->online || !a->enabled || a->pending) return 0;
     if ((a->state == ChargeDone || a->state == ChargeFailed) &&
-        a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
-        a->fg1_late_due_ms != 0 && now >= a->fg1_late_due_ms) {
+        !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
+        a->pdo2_reprobe_due_ms = 0;
+        a->pdo2_reprobes++;
+        a->tries = 0;
+        a->diagnostic_valid &= ~(1u << ChargePdo2);
+        a->result = 0;
+        a->state = ChargeAdapterCheck;
+        a->due_ms = now;
+    } else if ((a->state == ChargeDone || a->state == ChargeFailed) &&
+               a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
+               a->fg1_late_due_ms != 0 && now >= a->fg1_late_due_ms) {
         a->fg1_late_done = 1;
         a->fg1_failed = 0;
         a->slave = 0;
@@ -191,6 +201,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         a->state = ChargeGaugeCheck;
         a->due_ms = now;
     }
+    if (now < a->due_ms) return 0;
+    if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
     case ChargeGaugeCheck:
         return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
@@ -276,6 +288,16 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         return 1;
     }
     const uint32_t value = get32(data + 16);
+    if ((a->state == ChargeDone || a->state == ChargeFailed) &&
+        !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
+        a->pdo2_reprobe_due_ms = 0;
+        a->pdo2_reprobes++;
+        a->tries = 0;
+        a->diagnostic_valid &= ~(1u << ChargePdo2);
+        a->result = 0;
+        a->state = ChargeAdapterCheck;
+        a->due_ms = now;
+    }
     switch (a->state) {
     case ChargeGaugeCheck:
         if (value == 1) {a->gauge_verified |= 1u << a->slave; gauge_done(a, now);}
@@ -321,8 +343,15 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             }
             a->diagnostic[ChargePdo2] = (int32_t)value; a->diagnostic_valid |= 1u << ChargePdo2;
             a->tries = 0;
-            if (!value) diagnostics(a, 0);
-            else {
+            if (!value) {
+                if (!a->adapter_verified && a->pdo2_reprobes < Pdo2MaxReprobes)
+                    a->pdo2_reprobe_due_ms = now + ((uint64_t)Pdo2ReprobeBaseMs << a->pdo2_reprobes);
+                else
+                    a->pdo2_reprobe_due_ms = 0;
+                diagnostics(a, 0);
+            } else {
+                a->pdo2_reprobes = 0;
+                a->pdo2_reprobe_due_ms = 0;
                 a->state = ChargeHostRole; a->host_ready = 0; a->deadline_ms = now + HostRoleTimeoutMs;
             }
         } else {
@@ -408,10 +437,12 @@ void sheng_charge_auth_timeout(ShengChargeAuth *a, uint64_t now) {
 uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {
     if (!a->enabled || !a->online || a->pending || a->state == ChargeIdle) return 0;
     if (a->state == ChargeDone || a->state == ChargeFailed) {
-        if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && a->fg1_late_due_ms != 0) {
-            const uint64_t next = (a->fg1_late_due_ms < a->due_ms) ? a->fg1_late_due_ms : a->due_ms;
-            return next > now ? (uint32_t)(next - now) : 1;
-        }
+        uint64_t next = 0;
+        if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && a->fg1_late_due_ms != 0)
+            next = (a->fg1_late_due_ms < a->due_ms) ? a->fg1_late_due_ms : a->due_ms;
+        if (!a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && (!next || a->pdo2_reprobe_due_ms < next))
+            next = a->pdo2_reprobe_due_ms;
+        if (next) return next > now ? (uint32_t)(next - now) : 1;
         return 0;
     }
     return a->due_ms > now ? (uint32_t)(a->due_ms - now) : 1;
