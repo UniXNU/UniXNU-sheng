@@ -85,6 +85,24 @@ static const char d_awdl_rxcfg[] BDE_DC = "AWDL receive-ring test variant";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
 
+extern uint32_t nw_awdl_get_dp_mode(void) __attribute__((weak_import));
+extern void nw_awdl_set_dp_mode(uint32_t mode) __attribute__((weak_import));
+static int unixnu_awdl_dp_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned awdl = 0;
+  if (!&nw_awdl_get_dp_mode || !&nw_awdl_set_dp_mode || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1)
+    return ENOTSUP;
+  int value = (int)nw_awdl_get_dp_mode();
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value < 0 || value > 4) return EINVAL;
+  nw_awdl_set_dp_mode((uint32_t)value);
+  return 0;
+}
+static const char d_awdl_dp_mode[] BDE_DC = "AWDL hardware datapath mode (0..4)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_dp_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_awdl_dp_mode, "I", d_awdl_dp_mode);
+
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
 // controller sends one about every 1.5 s. Without one in that time the previous snapshot is returned with fresh=0, or ENOENT when
