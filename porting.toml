@@ -549,9 +549,9 @@ result = "Aligned kMacMarketingTable[17], kMinLevel=100, and lMinProduct/lMidPro
 [[area.evidence]]
 kind = "host"
 reference = "package/ShengAls.c"
-revision = "4c623073f91a583af0cbcab39436e44ec866019c"
-command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
-result = "Added opt-in QSH ALS auto-brightness (als=0 default, als=1 observe-only, als=2 closed-loop) using integer-only IEEE-754/curve math, EMA smoothing, hysteresis, manual override pause, and NO_WAKEUP display-off gating. All ASan/UBSan host tests PASS (qsh_als 89, qrtr 41, backlight curve, 154 IOLog checks). Left unmerged pending on-device verification."
+revision = "77d03e20444939cfe8bb10517a151277a544985d"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
+result = "Added opt-in QSH ALS auto-brightness (als=0 default, als=1 observe-only, als=2 closed-loop) using integer-only IEEE-754/curve math, EMA smoothing, hysteresis, manual override pause, and NO_WAKEUP display-off gating. Audit fixes: always enable on SUID_EVENT even while display is off, align floor to 1355 mNits (matching #244 kMacMarketingTable[0]/DBV 100), ignore duplicate NEW_SERVER for the same node:port, and relabel native_als_stats[12] to suppressed samples (sup=%d). All host tests PASS (qsh_als 123, qrtr 41, backlight curve 394204+129809+129809, power policy 8441+44, standby 212x2, 154 IOLog checks)."
 
 [[area]]
 id = "input"
@@ -808,7 +808,7 @@ result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB sav
 [[area.evidence]]
 kind = "host"
 reference = "scripts/build-gop-legacy-display-27.py"
-revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+revision = "77d03e20444939cfe8bb10517a51277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; keyboard behavior unchanged."
 
@@ -1222,7 +1222,7 @@ result = "AudioProbe.cpp macOS low-latency port (1 ms periods, BASEPRI_PREEMPT_H
 [[area.evidence]]
 kind = "host"
 reference = "scripts/build-gop-legacy-display-27.py"
-revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+revision = "77d03e20444939cfe8bb10517a51277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
 
@@ -1384,9 +1384,9 @@ result = "Rebased macOS CoreAudio low-latency port from #182 onto 16K main prese
 [[area.evidence]]
 kind = "host"
 reference = "package/QcomQrtr.c"
-revision = "4c623073f91a583af0cbcab39436e44ec866019c"
+revision = "77d03e20444939cfe8bb10517a51277a544985d"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py"
-result = "Added optional QcomQrtrServiceEvent callback and ShengQrtr port/send/hook wrappers; sensor_pd services are only advertised when als!=0. QRTR (41 checks) and QSH ALS (89 checks) PASS under ASan/UBSan."
+result = "Added optional QcomQrtrServiceEvent callback and ShengQrtr port/send/hook wrappers; sensor_pd services are only advertised when als!=0. QRTR (41 checks) and QSH ALS (123 checks) PASS under ASan/UBSan."
 
 [[area]]
 id = "power"
@@ -2124,9 +2124,9 @@ result = "Updated backlight curve and power policy host checks to assert exact b
 [[area.evidence]]
 kind = "host"
 reference = "scripts/check-qsh-als-host.py"
-revision = "4c623073f91a583af0cbcab39436e44ec866019c"
-command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-log-formats.py"
-result = "Added qsh_als_host.c, check-qsh-als-host.py, and optional [als] BootLog row gated on als!=0; ASan/UBSan tests and 154 IOLog checks PASS."
+revision = "77d03e20444939cfe8bb10517a151277a544985d"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-boot-log-host.py && python3 scripts/check-log-formats.py"
+result = "Added qsh_als_host.c (123 ASan/UBSan checks including SUID_EVENT while display-off, duplicate NEW_SERVER idempotence, and suppression counter), check-qsh-als-host.py, and optional [als] BootLog row gated on als!=0 (sup=%d); boot-log (151 rounds) and 154 IOLog checks PASS."
 
 [[area]]
 id = "arm64e-os"
