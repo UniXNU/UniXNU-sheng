@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define SHENG_ADSP_MAX_MESSAGE 560u
+#define SHENG_ADSP_MAX_MESSAGE 1200u
 
 typedef struct ShengAdspChannel ShengAdspChannel;
 typedef struct {

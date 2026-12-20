@@ -32,9 +32,12 @@ static const QcomPdDomain kDomainsAls[] = {
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
 extern int sheng_als_enabled(void) __attribute__((weak_import));
+extern void sheng_tftp_attach(void) __attribute__((weak_import));
+extern void sheng_fastrpc_start(void) __attribute__((weak_import));
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
+static volatile uint32_t gServlocAns;
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
 {
@@ -88,7 +91,10 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
     const unsigned count = useAls ? (unsigned)(sizeof kDomainsAls / sizeof kDomainsAls[0])
                                   : (unsigned)(sizeof kDomains / sizeof kDomains[0]);
     const uint32_t n = qcom_servloc_answer(domains, count, data, length, answer, sizeof answer);
-    if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) native_qrtr_stats[7]++;
+    if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) {
+        native_qrtr_stats[7]++;
+        __atomic_add_fetch(&gServlocAns, 1u, __ATOMIC_RELEASE);
+    }
 }
 
 static void linkState(void *context, int up)
@@ -140,12 +146,32 @@ void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context)
     qcom_qrtr_set_service_hook(&gQrtr, hook, context);
 }
 
+void sheng_qrtr_set_data_hook(QcomQrtrReceive hook, void *context)
+{
+    qcom_qrtr_set_data_hook(&gQrtr, hook, context);
+}
+
+uint32_t sheng_qrtr_servloc_answered(void)
+{
+    return __atomic_load_n(&gServlocAns, __ATOMIC_ACQUIRE);
+}
+
+QcomQrtr *sheng_qrtr_handle(void)
+{
+    return &gQrtr;
+}
+
 void sheng_qrtr_start(void)
 {
     static const ShengAdspClient client = {linkState, linkReceive};
+    __atomic_store_n(&gServlocAns, 0u, __ATOMIC_RELEASE);
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
     if (&sheng_als_attach) sheng_als_attach();
-    gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
+    if (&sheng_als_enabled && sheng_als_enabled()) {
+        if (&sheng_tftp_attach) sheng_tftp_attach();
+        if (&sheng_fastrpc_start) sheng_fastrpc_start();
+    }
+    gChannel = sheng_adsp_channel("IPCRTR", 1200, 8, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }
