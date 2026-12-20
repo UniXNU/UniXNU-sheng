@@ -574,6 +574,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-log-formats.py"
 result = "Added ALS Phase 2 stack: TFTP-over-QRTR (svc 4096), FastRPC sensorspd listener over SMMU compute-cb@3 (SID 0x1003/0x0080 and 0x1063, fail-closed <4 GiB DMA), shared ShengSensorsVfs with 512 RW overlay slots and multi-chunk fwrite, and embedded stock OS3.0.305.0.WNXMIXM sensor configs (50 files, 107300 B). All ASan/UBSan suites PASS (sensors_fastrpc 153, qsh_als 123, qrtr 41, 154 IOLog checks)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengFastRpc.cpp"
+revision = "82c7918d64323ac8065adec9df01e9d21eb29db4"
+command = "xcrun clang++ -std=gnu++2b -Wall -Wextra -Werror (stub XNU headers) && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
+result = "Fixed XNU kernel build of ShengFastRpc.cpp: replaced missing IOKit/IOMemoryMap.h with IOKit/IOMemoryDescriptor.h, added IOKit/IOLocks.h and kern/sched_prim.h, used const_cast<uint32_t *> before reinterpret_cast<event_t>, replaced deprecated volatile ++ with + 1, and cast kIODirectionInOut/kIOMemoryPhysicallyContiguous to IOOptionBits. Strict stub compile, sensors_fastrpc (153 checks), and 154 IOLog checks PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
