@@ -1638,6 +1638,13 @@ revision = "d8c0c85a8096ac57810c5afea607bc82c1f8a156"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Gated automatic smart_chg 60% thermal bypass on battery temp >= 40 C (exit < 36 C) and 30 s continuous SoC >= 80 C so transient launch spikes never halt fast charging, and added bounded PDO2 background re-probes (15s, 30s, 60s) after PD reconnect in ShengChargeAuth; all host suites PASS (16671 battery + 25 contract checks, charge-auth, thermal policy, 154 literal IOLog checks)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
+command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-cpufreq-snapshot-host.py"
+result = "Aligned power/DVFS defaults with mainline SM8550 behavior: gpu-dcvs-min=1 (220 MHz OPP floor) and sheng_bright_save=0; all host tests PASS."
+
 [[area]]
 id = "packaging"
 status = "implemented"
