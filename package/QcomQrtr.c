@@ -7,7 +7,7 @@ static void put16(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static void put32(uint8_t *p, uint32_t v) {put16(p, v); put16(p + 2, v >> 16);}
 
 #define CTRL_BYTES 20u  /* command and four words */
-#define MAX_PACKET 512u
+#define MAX_PACKET 1200u
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context)
 {
@@ -79,6 +79,13 @@ void qcom_qrtr_set_service_hook(QcomQrtr *q, QcomQrtrServiceEvent hook, void *co
     q->service_hook_context = context;
 }
 
+void qcom_qrtr_set_data_hook(QcomQrtr *q, QcomQrtrReceive hook, void *context)
+{
+    if (!q) return;
+    q->data_hook = hook;
+    q->data_hook_context = context;
+}
+
 static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
 {
     const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);
@@ -115,6 +122,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         unsigned i = 0;
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
         if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
+        else if (q->data_hook) q->data_hook(q->data_hook_context, q, dst_port, src_node, src_port, data, size);
         else q->rx_unrouted++;
         if (confirm) {  /* the sender waits for this before it sends more to the port */
             const uint32_t words[4] = {src_node, src_port, 0, 0};

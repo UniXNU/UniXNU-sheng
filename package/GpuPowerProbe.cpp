@@ -2504,7 +2504,7 @@ void gpuStart() {
 // upthreshold 50). A window's work is its busy time times the frequency it ran at, so the sum holds across a level change. The
 // governor goes up at once to the lowest level at or above 1.1 x of that frequency, to the top when the span was over 85 % busy or
 // after 50 ms busy without a break; it goes down one level after 4 windows in a row (5 right after a step up) that would have needed
-// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 3,
+// at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 1,
 // 348 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
 // order.
 // The span is 1 window by default: every window is judged by itself, and a load that starts in full reaches the top one window
@@ -2673,7 +2673,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
     const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
     ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
-        bootArg("gpu-dcvs-min", 3),
+        bootArg("gpu-dcvs-min", 1),
         bootArg("gpu-dcvs-active-min", 3),
         bootArg("gpu-dcvs-idle-ms", 400),
         displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
