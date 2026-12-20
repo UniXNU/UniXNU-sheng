@@ -77,7 +77,12 @@ static uint64_t super_blocks(int fd)
     const unsigned char *s = copies[0] + 1024;
     const unsigned char *t = copies[1] + 1024;
     /* shortcut: single-device, one segment per section; review other layouts before extending. */
-    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
+    /* s+0x684..0x883 is version[256] + init_version[256], informational strings which can
+       differ in trailing padding (or kernel build info) between the two copies; compare the
+       rest of the superblock byte for byte. */
+    if (memcmp(s, t, 0x684) || memcmp(s + 0x884, t + 0x884, 3072 - 0x884))
+        fail("disagreeing F2FS superblock copies");
+    if (le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
         le32(s + 20) != 9 || le32(s + 24) != 1 ||
         le32(s + 8) + le32(s + 12) != 12 ||
         le32(s + 8) < 9 || le32(s + 8) > 12)
