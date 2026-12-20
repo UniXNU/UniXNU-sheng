@@ -369,6 +369,9 @@ ramdisk_max_bytes = 199229440
 # Mode B Stock Dolby DAP + CS35L43 HALO DSP audio server plug-in in /Library/Audio/Plug-Ins/HAL (Library/ files of addon).
 "audio_tool" = "scripts/build-sheng-audio-hal.py"
 "audio_target" = "arm64e-apple-macos27.0"
+# CoreMediaIO Camera Extension host app, qcom-camera-cli, and activation LaunchDaemon (default on, cam=0 disables).
+"camera_tool" = "scripts/build-sheng-camera.py"
+"camera_target" = "arm64e-apple-macos27.0"
 # The WiFi supplicant runs from /private/var/ngpu/bin; its job is a plist of /Library/LaunchDaemons (no launchd cache merge).
 "wifi_target" = "macos27"
 # Bluetooth: the patched daemon and BlueTool in the addon's sbin (shown over /usr/sbin), the capability library in its lib.

@@ -841,9 +841,14 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
         '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
     cam_flags = ('-I', str(CAM / 'include'), '-I', str(CAM / 'kernel'), '-Oz')
     compile_cpp(CAM / 'kernel/QcomCameraDarwin.cpp', CAM_OUT / 'QcomCameraDarwin.o', cam_flags)
+    compile_cpp(CAM / 'kernel/QcomCameraService.cpp', CAM_OUT / 'QcomCameraService.o', cam_flags)
+    cam_svc_late = CAM_OUT / 'QcomCameraService.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_QcomCameraService.cpp',
+         CAM_OUT / 'QcomCameraService.o', cam_svc_late])
     compile_cpp(KITS / 'CameraProbe.cpp', CAM_OUT / 'CameraProbe.o', cam_flags)
-    input_objects += [CAM_OUT / 'QcomCameraDarwin.o', CAM_OUT / 'CameraProbe.o']
-    print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
+    input_objects += [CAM_OUT / 'QcomCameraDarwin.o', cam_svc_late, CAM_OUT / 'CameraProbe.o']
+    print('Camera: SM8550 Titan 780 CAMSS dual-camera driver + IOUserClient (default on, cam=0 disables)')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
