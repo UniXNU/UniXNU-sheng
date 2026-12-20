@@ -53,8 +53,9 @@ SHENG_PM_ENUM {
     SHENG_LED_MODE_OFF       = 1u,
     SHENG_LED_MODE_ON        = 2u,
     // KTZ8866 exponential mode: 1.003040572^(-54) ~= 0.8487 (~85% physical nits).
+    // Floor matches SharkyWoA Adreno740-KMD g_PctToDbv[0] = 100 (dim-readable, never off).
     SHENG_BL_LPM_EXP_STEP    = 54u,
-    SHENG_BL_MACOS_MIN_LEVEL = 228u,
+    SHENG_BL_MACOS_MIN_LEVEL = 100u,
 };
 
 #undef SHENG_PM_ENUM
@@ -151,11 +152,9 @@ static inline uint32_t sheng_power_lid_sleep_cfg(uint32_t saved_cfg, uint32_t ar
 static inline uint32_t sheng_backlight_lpm_scale(uint32_t level, uint32_t power_mode)
 {
     if (level == 0u || power_mode != SHENG_PM_LOW_POWER) return level;
-    if (level >= SHENG_BL_MACOS_MIN_LEVEL) {
-        return level > SHENG_BL_LPM_EXP_STEP ? (level - SHENG_BL_LPM_EXP_STEP) : 1u;
-    }
-    const uint32_t scaled = (level * (SHENG_BL_MACOS_MIN_LEVEL - SHENG_BL_LPM_EXP_STEP)) / SHENG_BL_MACOS_MIN_LEVEL;
-    return scaled > 0u ? scaled : 1u;
+    if (level <= SHENG_BL_MACOS_MIN_LEVEL) return level;
+    const uint32_t scaled = level > SHENG_BL_LPM_EXP_STEP ? (level - SHENG_BL_LPM_EXP_STEP) : SHENG_BL_MACOS_MIN_LEVEL;
+    return scaled < SHENG_BL_MACOS_MIN_LEVEL ? SHENG_BL_MACOS_MIN_LEVEL : scaled;
 }
 
 // Convenience weak-safe readers for kernel drivers (only linked if called).

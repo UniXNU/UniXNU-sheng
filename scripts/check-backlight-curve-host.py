@@ -42,36 +42,37 @@ static void check(bool ok, const char *message) {
 }
 int main() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    check(kMinNits == 2 && kMidNits == 140 && kMaxNits == 500 && kMinLevel == 228 && kMaxLevel == 2047,
-          "macOS 17-step curve endpoints");
-    // 17-entry MacBook-style marketing table: 0 bars = 0 nits (off), 1 bar = 2 nits (visible), 12 bars = 140 nits, 16 bars = 500 nits.
+    check(kMinNits == 1 && kMinMilliNits == 1355 && kMidNits == 114 && kMaxNits == 500 && kMinLevel == 100 && kMaxLevel == 2047,
+          "macOS 17-step SharkyWoA-aligned curve endpoints");
+    // 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047).
+    static const uint32_t kSharkyDbv[17] = {
+        100, 222, 343, 465, 587, 708, 830, 952, 1074, 1195, 1317, 1439, 1560, 1682, 1804, 1925, 2047
+    };
     check(sizeof(kMacMarketingTable) / sizeof(kMacMarketingTable[0]) == 17, "17-entry marketing table");
-    check(kMacMarketingTable[0] == 0, "table[0] (0 bars) is 0 nits");
-    check(kMacMarketingTable[1] == (int32_t)(kMinNits << 16), "table[1] (1 bar) matches lMinProduct (2 nits)");
-    check(kMacMarketingTable[12] == (int32_t)(kMidNits << 16), "table[12] (12 bars) matches lMidProduct (140 nits)");
-    check(kMacMarketingTable[16] == (int32_t)(kMaxNits << 16), "table[16] (16 bars) matches lMaxProduct (500 nits)");
-    check(levelForNits(kMacMarketingTable[0]) == 0, "0 bars turns backlight off (0)");
-    check(levelForNits(kMacMarketingTable[1]) == 228, "1 bar (2 nits) stays faintly visible at kMinLevel (228)");
-    check(levelForNits(kMacMarketingTable[12]) == 1627, "12 bars (140 nits) maps to 1627");
-    check(levelForNits(kMacMarketingTable[16]) == 2047, "16 bars (500 nits) maps to 2047");
-    for (unsigned idx = 1; idx < 17; ++idx) {
-        check(kMacMarketingTable[idx] > kMacMarketingTable[idx - 1], "marketing table strictly increasing");
-        check(levelForNits(kMacMarketingTable[idx]) > levelForNits(kMacMarketingTable[idx - 1]),
-              "marketing table hardware levels strictly increasing");
+    for (unsigned idx = 0; idx < 17; ++idx) {
+        check(kMacMarketingTable[idx] > 0, "no slider bar turns backlight off");
+        check(levelForNits(kMacMarketingTable[idx]) == kSharkyDbv[idx],
+              "marketing table maps bit-exactly to SharkyWoA g_PctToDbv");
+        if (idx > 0) {
+            check(kMacMarketingTable[idx] > kMacMarketingTable[idx - 1], "marketing table strictly increasing");
+            check(levelForNits(kMacMarketingTable[idx]) > levelForNits(kMacMarketingTable[idx - 1]),
+                  "marketing table hardware levels strictly increasing");
+        }
     }
-    // 0 bars (0 nits) turns panel completely off (0); any positive request maps onto [228..2047] so 1 bar never goes black.
+    // Explicit 0/negative (display-off, sleep, lid close) still turns panel completely off (0);
+    // any positive request maps onto [100..2047] so slider bar 0 (1.355 nits = DBV 100) stays dim-readable.
     check(levelForNits(INT32_MIN) == 0, "negative request blanks panel to 0");
     check(levelForNits(0) == 0, "zero request blanks panel to 0");
-    check(levelForNits(1) == 228, "smallest positive request maps to kMinLevel (228)");
-    check(levelForNits(2 << 16) == 228, "1 bar (lMinProduct = 2 nits) maps to kMinLevel (228)");
-    check(levelForNits((2 << 16) + 1) == 228, "just above 2 nits maps to kMinLevel");
-    check(levelForNits(3 << 16) > 228 && levelForNits(3 << 16) < 400, "3 nits is softly visible");
+    check(levelForNits(1) == 100, "smallest positive request maps to kMinLevel (100)");
+    check(levelForNits(kMacMarketingTable[0]) == 100, "0 bars (DBV 100) stays dim-readable");
+    check(levelForNits(kMacMarketingTable[0] + 1) == 100, "just above bar 0 stays at kMinLevel");
+    check(levelForNits(3 << 16) > 300 && levelForNits(3 << 16) < 400, "3 nits is softly visible");
     check(levelForNits(15 << 16) == 892, "15 nits maps to 892");
     check(levelForNits(500 << 16) == 2047, "maximum endpoint");
     check(levelForNits(INT32_MAX) == 2047, "oversized request clamps");
     check(milliNitsForLevel(0) == 0, "off level reports 0 mNits");
-    check(milliNitsForLevel(1) == 2000, "low non-zero readback clamps to kMinNits");
-    check(milliNitsForLevel(228) == 2000, "floor readback matches kMinNits (2000 mNits)");
+    check(milliNitsForLevel(1) == 1355, "low non-zero readback clamps to kMinMilliNits");
+    check(milliNitsForLevel(100) == 1355, "floor readback matches kMinMilliNits (1355 mNits)");
     check(milliNitsForLevel(2047) == 500000, "max readback matches kMaxNits");
     check(milliNitsForLevel(UINT32_MAX) == 500000, "high readback clamps");
     // Display-off, sleep and lid-close still force hardware level 0.
@@ -82,15 +83,15 @@ int main() {
     check(lid_backlight_level(levelForNits(500 << 16), lid_backlight_dark(true, false, false)) == 0,
           "lid closed blanks panel to 0");
     check(lid_backlight_level(levelForNits(0), lid_backlight_dark(false, false, false)) == 0,
-          "awake 0 bars (0 nits) blanks panel to 0");
-    check(lid_backlight_level(levelForNits(2 << 16), lid_backlight_dark(false, false, false)) == 228,
-          "awake 1 bar (2 nits) stays faintly visible");
-    // Balanced Low Power Mode scaling (~85% physical nits, never turning non-zero into 0, 0 stays 0).
+          "explicit 0 blanks panel to 0");
+    check(lid_backlight_level(levelForNits(kMacMarketingTable[0]), lid_backlight_dark(false, false, false)) == 100,
+          "awake 0 bars stays dim-readable at DBV 100");
+    // Balanced Low Power Mode scaling (~85% physical nits, floored at DBV 100, 0 stays 0).
     check(sheng_backlight_lpm_scale(0, SHENG_PM_LOW_POWER) == 0, "LPM keeps 0 black");
-    check(sheng_backlight_lpm_scale(228, SHENG_PM_AUTO) == 228, "Auto preserves kMinLevel");
+    check(sheng_backlight_lpm_scale(100, SHENG_PM_AUTO) == 100, "Auto preserves kMinLevel");
     check(sheng_backlight_lpm_scale(2047, SHENG_PM_HIGH_POWER) == 2047, "High Power preserves level");
-    check(sheng_backlight_lpm_scale(228, SHENG_PM_LOW_POWER) == 174, "LPM dims kMinLevel (228->174) without turning off or lifting");
-    check(sheng_backlight_lpm_scale(414, SHENG_PM_LOW_POWER) == 360, "LPM dims 2-bar level (414->360)");
+    check(sheng_backlight_lpm_scale(100, SHENG_PM_LOW_POWER) == 100, "LPM keeps kMinLevel (100) readable");
+    check(sheng_backlight_lpm_scale(228, SHENG_PM_LOW_POWER) == 174, "LPM dims 228->174");
     check(sheng_backlight_lpm_scale(892, SHENG_PM_LOW_POWER) == 838, "LPM dims 15-nit level ~85% nits");
     check(sheng_backlight_lpm_scale(1627, SHENG_PM_LOW_POWER) == 1573, "LPM dims mid level ~85% nits");
     check(sheng_backlight_lpm_scale(2047, SHENG_PM_LOW_POWER) == 1993, "LPM dims max level ~85% nits");
@@ -107,38 +108,38 @@ int main() {
         if (fixed <= 0) {
             check(level == 0, "zero request is off (0)");
         } else {
-            check(level >= 228 && level <= 2047, "visible output bounded to [228..2047]");
+            check(level >= 100 && level <= 2047, "visible output bounded to [100..2047]");
         }
         check(level >= previous, "monotonic request mapping");
         previous = level;
-        if (fixed > (2 << 16) && fixed < (500 << 16)) {
+        if (fixed > kMacMarketingTable[0] && fixed < (500 << 16)) {
             const long double nits = fixed / 65536.0L;
             const long double ideal = logl(nits) / logl(1.003040572L);
             check(fabsl((long double)level - ideal) < 1.5L, "integer curve matches independent exponential inverse");
         }
     }
     previous = 0;
-    for (uint32_t level = 228; level <= 2047; ++level) {
+    for (uint32_t level = 100; level <= 2047; ++level) {
         const uint32_t milli = milliNitsForLevel(level);
         check(milli >= previous, "monotonic readback");
         previous = milli;
         const uint32_t roundtrip = levelForNits((int32_t)(((uint64_t)milli << 16) / 1000));
         check(abs((int)roundtrip - (int)level) <= 1, "roundtrip within one hardware level");
         const long double idealMilli = 1000.0L * powl(1.003040572L, (long double)level);
-        const long double clampedIdeal = idealMilli < 2000.0L ? 2000.0L : idealMilli > 500000.0L ? 500000.0L : idealMilli;
+        const long double clampedIdeal = idealMilli < 1355.0L ? 1355.0L : idealMilli > 500000.0L ? 500000.0L : idealMilli;
         check(fabsl((long double)milli - clampedIdeal) <= 1.0L,
               "readback matches exponential response within one millinit");
     }
-    const uint32_t q0 = levelForNits(2 << 16), q1 = levelForNits((2 << 16) + (498 << 14));
+    const uint32_t q0 = levelForNits(kMacMarketingTable[0]), q1 = levelForNits((2 << 16) + (498 << 14));
     const uint32_t q2 = levelForNits((2 << 16) + (498 << 15));
     const uint32_t q3 = levelForNits((2 << 16) + 3 * (498 << 14)), q4 = levelForNits(500 << 16);
     check(q1 - q0 > q2 - q1 && q2 - q1 > q3 - q2 && q3 - q2 > q4 - q3,
           "upper quarters increase more gradually than lower quarters");
     check(levelForNits(140 << 16) >= 1625 && levelForNits(140 << 16) <= 1630, "140 nits maps to ~1628 in exponential mode");
-    // Exact hardware checkpoints (2000 at 228 + blc2 5-point 15000, 39033, 139701, 264292, 500000 mNits).
-    check(milliNitsForLevel(228) == 2000 && milliNitsForLevel(892) == 15000 && milliNitsForLevel(1207) == 39033 &&
+    // Exact hardware checkpoints (DBV 100 = 1355 mNits + blc2 5-point 15000, 39033, 139701, 264292, 500000 mNits).
+    check(milliNitsForLevel(100) == 1355 && milliNitsForLevel(892) == 15000 && milliNitsForLevel(1207) == 39033 &&
           milliNitsForLevel(1627) == 139701 && milliNitsForLevel(1837) == 264292 &&
-          milliNitsForLevel(2047) == 500000, "exact 228 + blc2 5-point millinits");
+          milliNitsForLevel(2047) == 500000, "exact 100 + blc2 5-point millinits");
     const int nits[] = {0, 2, 15, 39, 100, 140, 265, 500};
     for (int value : nits) printf("%d nits -> level %u\n", value, levelForNits(value << 16));
 #else

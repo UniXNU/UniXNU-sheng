@@ -62,28 +62,30 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
                   kBlEn = SHENG_KTZ8866_REG_BL_EN, kBlEnBit = SHENG_KTZ8866_BL_EN_BIT;
 // The range CoreBrightness works in. The top level stands for kMaxNits: the panel's luminance has not been measured, so these set the slider's
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
+// Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
+// BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kMinNits = 2, kMinLevel = 228;
+constexpr uint32_t kMinNits = 1, kMinMilliNits = 1355, kMinLevel = 100;
+constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
 #else
 constexpr uint32_t kMinNits = 2;
-#endif
 constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
+#endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #ifdef __APPLE__
 #define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
 #define SHENG_BL_RO_CONST
 #endif
-// 17-entry MacBook-style marketing table (indices 0..16, signed 16.16 nits):
-// 0 bars = 0.00 nits (off), 1 bar = 2.00 nits (lMinProduct, faint visible image),
-// indices 2..11 match Apple Silicon MacBook Pro (2..140 nits), 12 bars = 140.00 nits (lMidProduct),
-// indices 13..15 step smoothly exponentially up to 16 bars = 500.00 nits (lMaxProduct).
+// 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047, signed 16.16 nits):
+// 0 bars (0.0%) = DBV 100 (1.355 nits, dim-readable, never off), 8 bars (50.0%) = DBV 1074 (26.07 nits),
+// 12 bars (75.0%) = DBV 1560 (113.99 nits), 16 bars (100.0%) = DBV 2047 (500.00 nits).
 static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
-    0x00000000, (int32_t)(kMinNits << 16), 0x000385a5, 0x00058d2d,
-    0x00086483, 0x000c5999, 0x0011ee4e, 0x0019a483,
-    0x00243211, 0x0032e8a8, 0x004781e2, 0x00640544,
-    (int32_t)(kMidNits << 16), 0x00c0758a, 0x0108933c, 0x016bb6ad,
-    (int32_t)(kMaxNits << 16),
+    0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,  // DBV 100, 222, 343, 465
+    0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,  // DBV 587, 708, 830, 952
+    0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,  // DBV 1074, 1195, 1317, 1439
+    0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
+    (int32_t)(kMaxNits << 16),                       // DBV 2047 (500 nits)
 };
 #endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
@@ -437,7 +439,13 @@ class ShengBacklight : public IOService {
     void publish(uint32_t value) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
-        OSNumber *minMilli = OSNumber::withNumber(kMinNits * 1000ULL, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
+        OSNumber *minMilli = OSNumber::withNumber(
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            kMinMilliNits
+#else
+            kMinNits * 1000ULL
+#endif
+            , 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
         OSNumber *currentMilli = OSNumber::withNumber(milliNitsForLevel(value), 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
@@ -486,10 +494,18 @@ class ShengBacklight : public IOService {
         }
         OSDictionary *calibration = OSDictionary::withCapacity(6);
         if (!calibration) return;
-        const struct {const char *key; uint32_t nits;} fields[] = {{"lMinProduct", kMinNits}, {"lMidProduct", kMidNits}, {"lMaxProduct", kMaxNits},
-                                                                   {"lMinPanel", kMinNits}, {"lMidPanel", kMidNits}, {"lMaxPanel", kMaxNits}};
+        const struct {const char *key; uint32_t nits;} fields[] = {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            {"lMinProduct", (uint32_t)kMacMarketingTable[0]}, {"lMidProduct", (uint32_t)kMacMarketingTable[12]},
+            {"lMaxProduct", (uint32_t)kMacMarketingTable[16]}, {"lMinPanel", (uint32_t)kMacMarketingTable[0]},
+            {"lMidPanel", (uint32_t)kMacMarketingTable[12]}, {"lMaxPanel", (uint32_t)kMacMarketingTable[16]}
+#else
+            {"lMinProduct", kMinNits << 16}, {"lMidProduct", kMidNits << 16}, {"lMaxProduct", kMaxNits << 16},
+            {"lMinPanel", kMinNits << 16}, {"lMidPanel", kMidNits << 16}, {"lMaxPanel", kMaxNits << 16}
+#endif
+        };
         for (const auto &field : fields) {
-            if (OSNumber *number = OSNumber::withNumber((uint64_t)field.nits << 16, 32)) {
+            if (OSNumber *number = OSNumber::withNumber(field.nits, 32)) {
                 calibration->setObject(field.key, number);
                 number->release();
             }
@@ -611,7 +627,7 @@ public:
     static uint32_t milliNitsForLevel(uint32_t value) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (value == 0) return 0;
-        if (value <= kMinLevel) return kMinNits * 1000;
+        if (value <= kMinLevel) return kMinMilliNits;
         if (value >= kMaxLevel) return kMaxNits * 1000;
         static const uint64_t kExpBitQ24[11] SHENG_BL_RO_CONST = {
             16828228, 16879396, 16982198, 17189684, 17612293, 18488935,
@@ -622,7 +638,7 @@ public:
             if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
         }
         const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
-        return milli < kMinNits * 1000 ? kMinNits * 1000 : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
+        return milli < kMinMilliNits ? kMinMilliNits : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
 #else
         return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
 #endif
@@ -630,11 +646,10 @@ public:
     // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        // 0 bars (0 nits) turns the backlight completely off (0), matching display-off/sleep/lid dark.
-        // Any positive request maps onto the visible [kMinLevel..kMaxLevel] exponential-inverse curve
-        // so 1 bar (2 nits = lMinProduct) stays faintly visible at kMinLevel (228) instead of going black.
+        // Display-off / sleep / lid-closed still send 0 (via lid_backlight_dark). Any positive request maps onto
+        // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 1.355 nits) stays dim-readable.
         if (fixed <= 0) return 0;
-        if (fixed <= (int32_t)(kMinNits << 16)) return kMinLevel;
+        if (fixed <= kMacMarketingTable[0]) return kMinLevel;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
         const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000 + (1ULL << 15)) >> 16;
         uint32_t low = kMinLevel, high = kMaxLevel;
