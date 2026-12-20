@@ -371,6 +371,66 @@ static inline uint32_t sheng_anti_lmh_cap_khz(
  * charge pumps and powers VSYS directly from the adapter across the full 60..100% high-heat
  * fast-charge band while leaving normal desktop 90 W charging (< 75 C) uninterrupted;
  * exits with 10 C / 2% hysteresis when SoC < 58% or temp < 70 C. */
+typedef struct {
+    uint8_t active;
+    uint8_t hot_pending;
+    uint64_t hot_since_ms;
+} ShengBatteryThermalBypass;
+
+/* Gated automatic PMIC thermal charging-bypass policy (via XM_PROP_SMART_CHG 0x70).
+ * Manual user_limit_pct (> 0) always wins and clears state.
+ * Requires external power, SoC >= 60%, sustained max SoC temp >= 80 C for >= 30 s, and
+ * (when battery temp is available) battery temp >= 40 C so transient CPU launch spikes on
+ * a cool battery never halt fast charging. Exits with hysteresis when SoC < 58%, max SoC
+ * temp < 70 C, or battery temp < 36 C. */
+static inline uint32_t sheng_battery_thermal_bypass_step(
+    ShengBatteryThermalBypass *st,
+    int enabled,
+    uint32_t user_limit_pct,
+    int external_connected,
+    int soc_pct,
+    int32_t max_soc_mc,
+    int32_t batt_temp_mc,
+    uint64_t now_ms)
+{
+    if (!st) return user_limit_pct;
+    if (user_limit_pct != 0u) {
+        st->active = 0u;
+        st->hot_pending = 0u;
+        st->hot_since_ms = 0u;
+        return user_limit_pct;
+    }
+    if (!enabled || !external_connected || soc_pct < 0 || max_soc_mc == THERMAL_NONE) {
+        st->active = 0u;
+        st->hot_pending = 0u;
+        st->hot_since_ms = 0u;
+        return 0u;
+    }
+    if (!st->active) {
+        const int batt_hot = (batt_temp_mc == THERMAL_NONE) || (batt_temp_mc >= 40000);
+        if (soc_pct >= 60 && max_soc_mc >= 80000 && batt_hot) {
+            if (!st->hot_pending) {
+                st->hot_pending = 1u;
+                st->hot_since_ms = now_ms;
+            } else if (now_ms >= st->hot_since_ms && now_ms - st->hot_since_ms >= 30000u) {
+                st->active = 1u;
+                st->hot_pending = 0u;
+            }
+        } else {
+            st->hot_pending = 0u;
+            st->hot_since_ms = 0u;
+        }
+    } else {
+        if (soc_pct < 58 || max_soc_mc < 70000 ||
+            (batt_temp_mc != THERMAL_NONE && batt_temp_mc < 36000)) {
+            st->active = 0u;
+            st->hot_pending = 0u;
+            st->hot_since_ms = 0u;
+        }
+    }
+    return st->active ? 60u : 0u;
+}
+
 static inline uint32_t sheng_battery_thermal_bypass_update(
     uint8_t *active,
     int enabled,

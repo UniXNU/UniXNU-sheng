@@ -112,7 +112,8 @@ class ShengBattery : public IOPMPowerSource {
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
     bool serialPublished = false, lastChargeFaulted = false, thermalBypassEnabled = true;
-    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0, thermalBypassActive = 0;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+    ShengBatteryThermalBypass thermalBypassState = {};
     ShengChargeAuth auth;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
@@ -237,11 +238,13 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
-            limit = sheng_battery_thermal_bypass_update(
-                &thermalBypassActive, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1, maxSocMc);
+            const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+            limit = sheng_battery_thermal_bypass_step(
+                &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
+                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
+                maxSocMc, battTempMc, chargeNowMs());
         } else {
-            thermalBypassActive = 0u;
+            thermalBypassState = {};
         }
         sheng_battmgr_set_charge_limit(&bm, limit);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;

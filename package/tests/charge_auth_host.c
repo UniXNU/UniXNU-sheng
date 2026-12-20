@@ -191,13 +191,65 @@ static void delayed_svid_and_throttle(void) {
     require(sheng_charge_auth_next(&wake_copy,now+1000,request)==24 && wake_copy.state==ChargeDiagnostics,
             "Wake refresh did not trigger immediate diagnostics");
     require(sheng_charge_auth_next(&a,now+30000,request)==24,"Diagnostics did not run after 30 s throttle window");
-    // Permanent PDO2==0 (e.g. Mac/PC 5V port) must stop cleanly without requesting host role.
+    // Permanent PDO2==0 (e.g. Mac/PC 5V port) must stop cleanly without requesting host role,
+    // and bounded background re-probes stop after 3 backoff attempts (15s, 30s, 60s).
     struct firmware no_pdo2={.pdo2_zeros=100, .non_xiaomi=1};
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
     now=0;
     complete(&a,&no_pdo2,&now);
     require(!no_pdo2.host_role_seen && !a.adapter_verified && a.retries==5 && a.state==ChargeDone,
             "Zero PDO2 partner unexpectedly requested host role or failed to converge");
+    require(a.pdo2_reprobe_due_ms != 0 && sheng_charge_auth_wait_ms(&a, now) > 0,
+            "Initial zero PDO2 did not schedule background re-probe");
+    for (unsigned rp = 0; rp < 3; ++rp) {
+        now = a.pdo2_reprobe_due_ms;
+        for (unsigned g = 0; g < 200; ++g) {
+            uint8_t req[52], rep[52];
+            if (g > 0 && (a.state == ChargeDone || a.state == ChargeFailed)) break;
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned bn = sheng_charge_auth_next(&a, now, req);
+            if (!bn) {now++; continue;}
+            if (g == 0)
+                require(bn == 24 && a.state == ChargeAdapterCheck && word(req + 16) == 0x19 && a.pdo2_reprobes == rp + 1,
+                        "Background PDO2 re-probe did not issue 0x19 read");
+            unsigned rn = answer(&no_pdo2, req, bn, rep);
+            require(sheng_charge_auth_receive(&a, rep, rn, now), "Background PDO2 re-probe reply rejected");
+        }
+        require(!no_pdo2.host_role_seen && !a.adapter_verified && a.state == ChargeDone && a.pdo2_reprobes == rp + 1,
+                "Background PDO2 re-probe count or state mismatch");
+    }
+    require(a.pdo2_reprobe_due_ms == 0 && sheng_charge_auth_wait_ms(&a, now) == 0,
+            "Background PDO2 re-probes did not stop cleanly after 3 attempts");
+    // Transient PDO2==0 during PD reconnect (exceeding initial 2.5 s window) must recover on re-probe.
+    struct firmware late_pdo2={.pdo2_zeros=6, .require_host_for_svid=1};
+    sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
+    now=0;
+    for (unsigned g = 0; g < 200 && a.state != ChargeDone && a.state != ChargeFailed; ++g) {
+        uint8_t req[52], rep[52];
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned bn = sheng_charge_auth_next(&a, now, req);
+        if (!bn) continue;
+        unsigned rn = answer(&late_pdo2, req, bn, rep);
+        require(sheng_charge_auth_receive(&a, rep, rn, now), "Late PDO2 initial reply rejected");
+    }
+    require(!a.adapter_verified && a.state==ChargeDone && a.pdo2_reprobe_due_ms != 0,
+            "Transient zero PDO2 should enter ChargeDone with scheduled re-probe");
+    now = a.pdo2_reprobe_due_ms;
+    for (unsigned g = 0; g < 400; ++g) {
+        uint8_t req[52], rep[52];
+        if (g > 0 && (a.state == ChargeDone || a.state == ChargeFailed)) break;
+        if (a.state == ChargeHostRole) {a.host_ready = 1; late_pdo2.host_role_seen = 1;}
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned bn = sheng_charge_auth_next(&a, now, req);
+        if (!bn) {now++; continue;}
+        if (g == 0)
+            require(bn == 24 && a.state == ChargeAdapterCheck && word(req + 16) == 0x19,
+                    "Late PDO2 re-probe did not issue 0x19 read");
+        unsigned rn = answer(&late_pdo2, req, bn, rep);
+        require(sheng_charge_auth_receive(&a, rep, rn, now), "Late PDO2 re-probe reply rejected");
+    }
+    require(late_pdo2.host_role_seen && a.adapter_verified==1 && a.state==ChargeDone && a.pdo2_reprobe_due_ms == 0,
+            "Delayed PD reconnect PDO2 did not recover via background re-probe");
     // Permanent SVID==0 after host role must stop cleanly after 5 bounded retries.
     struct firmware no_svid={.svid_zeros=100, .non_xiaomi=1};
     sheng_charge_auth_init(&a,&crypto); sheng_charge_auth_observe(&a,1,6,0);
