@@ -556,7 +556,7 @@ result = "Added opt-in QSH ALS auto-brightness (als=0 default, als=1 observe-onl
 [[area.evidence]]
 kind = "host"
 reference = "package/ShengDp.cpp"
-revision = "63ac3e7d5f1e965956011d9668914b490913290d"
+revision = "d43dce8abf3e44bb74a16a8f45e5efd6f405f1a0"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-log-formats.py"
 result = "Re-armed wakePending and retried after IOSleep(50) in dpWorker when sheng_display_standby_wait_awake() returns false instead of discarding the bool return value and sleeping 150 ms into gated clocks. All host suites PASS (sheng_dp_core_host 208x2, display_standby_host 212x2, panel_power_host 221x2, sheng_sleep_host 467, 156 IOLog checks)."
 
