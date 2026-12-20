@@ -2505,7 +2505,7 @@ void gpuStart() {
 // governor goes up at once to the lowest level at or above 1.1 x of that frequency, to the top when the span was over 85 % busy or
 // after 50 ms busy without a break; it goes down one level after 4 windows in a row (5 right after a step up) that would have needed
 // at most 0.8 x the next lower level, and back to the floor after 80 ms without work. `gpu-dcvs-min` is the floor level (default 1,
-// 348 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
+// 220 MHz). Each change is the same HFI GX_BW_PERF_VOTE as the boot vote, with that level's bandwidth. OPP MHz in sheng-gmu's table
 // order.
 // The span is 1 window by default: every window is judged by itself, and a load that starts in full reaches the top one window
 // later. A window is shorter than the gap between two jobs of a sparse load, so its busy share is the length of the one job in it:
@@ -2674,8 +2674,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
     ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 1),
-        bootArg("gpu-dcvs-active-min", 3),
-        bootArg("gpu-dcvs-idle-ms", 400),
+        bootArg("gpu-dcvs-active-min", 1),
+        bootArg("gpu-dcvs-idle-ms", 80),
         displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
@@ -2706,11 +2706,11 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 1000) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 0) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
-    const bool hidBoost = bootArg(kArgHidBoost, 1) != 0;
-    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), plus when gpu-dcvs-hid-boost=1 (default):
+    const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
+    // Mirror CpuFreqProbe.cpp hidActivity(): touchscreen reports ([6]), plus when gpu-dcvs-hid-boost=1 (off by default):
     // hardware/home button HID events ([4], [5]; excluding [3] idle tick) and keyboard/touchpad reports (native_keyboard_hid_stats[1]).
     auto hidActivity = [&]() -> uint32_t {
         uint32_t count = &native_hid_input_events ? native_hid_input_events[6] : 0u;

@@ -255,19 +255,13 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const unsigned tfloor = (cfg->thermal_floor >= 1u && cfg->thermal_floor <= cfg->floor) ? cfg->thermal_floor : cfg->floor;
     const bool display_bound = cfg->display_wake && in->active && in->disp_age_ns <= cfg->display_bound_ns;
 
-    if (in->sum_busy * 100ull >= in->sum_ns * 45ull || in->run_ns >= 50000000ull || display_bound) {
-        if (display_bound && in->sum_busy * 100ull < in->sum_ns * 45ull && in->cur < top)
+    if (in->sum_busy * 100ull >= in->sum_ns * 85ull || in->run_ns >= 50000000ull || display_bound) {
+        if (display_bound && in->sum_busy * 100ull < in->sum_ns * 85ull && in->cur < top)
             out.display_boosted = true;
         out.want = top;
         out.reason = 1u;
-    } else if (in->sum_busy * 100ull >= in->sum_ns * 25ull && in->cur < top) {
-        const unsigned stepped = in->cur + 2u <= top ? in->cur + 2u : top;
-        const unsigned by_need = sheng_gpu_level_for(in->need_mhz * 12ull / 10ull);
-        out.want = by_need > stepped ? by_need : stepped;
-        if (out.want > top) out.want = top;
-        out.reason = 2u;
-    } else if (sheng_gpu_level_for(in->need_mhz * 12ull / 10ull) > in->cur) {
-        out.want = sheng_gpu_level_for(in->need_mhz * 12ull / 10ull);
+    } else if (sheng_gpu_level_for(in->need_mhz * 11ull / 10ull) > in->cur) {
+        out.want = sheng_gpu_level_for(in->need_mhz * 11ull / 10ull);
         if (out.want > top) out.want = top;
         out.reason = 2u;
     } else if (in->span_active) {
@@ -276,7 +270,7 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
             out.want = min_active;
             out.reason = 7u;
         } else if (in->cur > min_active && in->peak_mhz * 10ull <= (uint64_t)sheng_gpu_mhz[in->cur - 1u] * 8ull) {
-            if (++st->down >= 8u + in->hold) {
+            if (++st->down >= 4u + in->hold) {
                 out.want = in->cur - 1u;
                 out.reason = 3u;
             }

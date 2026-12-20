@@ -1018,6 +1018,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-gpu-dcvs-policy-host.py"
 result = "Changed gpu-dcvs-min default from 3 (348 MHz) to 1 (220 MHz) to match the mainline SM8550 GPU OPP floor while keeping sheng_bright_save default 0; all gpu_dcvs_policy_host scenarios PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuDcvsPolicy.h"
+revision = "b8c1396383bb40137a742ad811440babead85dcd"
+command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Restored mainline simple_ondemand thresholds (85% top, 1.1x need_mhz, no 25% +2 jump, 4+hold step-down, 80 ms idle, active-min=1, boost-ms=0, hid-boost=0) while keeping desktop display_wake, 220 MHz floor, and 90-95 C + 1 C thermal hysteresis; all host tests PASS."
+
 [[area]]
 id = "bluetooth"
 status = "device-verified"
@@ -1645,6 +1652,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-cpufreq-snapshot-host.py"
 result = "Aligned power/DVFS defaults with mainline SM8550 behavior: gpu-dcvs-min=1 (220 MHz OPP floor) and sheng_bright_save=0; all host tests PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/GpuPowerProbe.cpp"
+revision = "b8c1396383bb40137a742ad811440babead85dcd"
+command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Restored mainline GPU DCVS defaults (active-min=1, idle-ms=80, boost-ms=0, hid-boost=0, 85% top, 1.1x need_mhz, 4+hold step-down) while preserving desktop display_wake and 1 C thermal hysteresis; all host tests PASS."
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -2239,6 +2253,13 @@ reference = "package/tests/sensors_fastrpc_host.c"
 revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-sensors-fastrpc-host.py"
 result = "Added ASan/UBSan host suite covering QcomQrtr 1200B/data_hook, QcomTftpQrtr multi-block transfer of stock sm8550_stk3bcx_0.json (8343 B), QcomFastrpcProto, QcomFastrpcListener multi-chunk fwrite, and ShengSensorsVfs (50 embedded files); 153 checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/gpu_dcvs_policy_host.cpp"
+revision = "b8c1396383bb40137a742ad811440babead85dcd"
+command = "python3 scripts/check-gpu-dcvs-policy-host.py"
+result = "Updated GPU DCVS host tests for mainline 85% top, 1.1x need_mhz scaling, and 4+hold step-down while keeping display_wake and thermal hysteresis coverage; PASS."
 
 [[area]]
 id = "arm64e-os"
