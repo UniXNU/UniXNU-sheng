@@ -2265,3 +2265,10 @@ reference = "package/VideoProbe.cpp"
 revision = "80f5551caab4f028bbdd38b1ee5640125166fe2b"
 command = "bash drivers/QcomIris/tools/check.sh"
 result = "Bumped drivers/QcomIris to 0fe88e30dcf171ba12861ab60216fb4f120dcad5 (UniXNU/QcomIris#1: 7 Gen2 HFI/session fixes, AV1 hardware decode, VP9/AV1 VideoToolbox wiring behind vt-vp9/vt-av1 default 1, and regression tests) and added cleanToPoc() after bzero() in package/VideoProbe.cpp. All 10 QcomIris host test suites PASS. Host-verified only; awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomIris/commit/023b83fea6f9a2bac9fcf3ac013d525168aa9414"
+revision = "023b83fea6f9a2bac9fcf3ac013d525168aa9414"
+command = "bash drivers/QcomIris/tools/check.sh"
+result = "Bumped drivers/QcomIris to 023b83fea6f9a2bac9fcf3ac013d525168aa9414 (UniXNU/QcomIris#2): forward HFI_PROP_AV1_FILM_GRAIN_PRESENT and HFI_PROP_AV1_SUPER_BLOCK_ENABLED on the output port after SOURCE_CHANGE, record SetStage cap value, reject unsupported encoder codecs before HFI_CMD_OPEN, allow AV1 display-delay (decode-order) control, reset parameterSetsSize for VP9, and skip duplicating in-band AV1 OBU_SEQUENCE_HEADER. All 11 ASan/UBSan host suites and 9/9 AV1 OBU parser tests PASS. Pending hardware retest for AV1."
