@@ -6,8 +6,10 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
-#include <IOKit/IOMemoryMap.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOLocks.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <string.h>
@@ -157,7 +159,7 @@ void ensureVfsInit()
 void wakeWorker(uint32_t bits)
 {
     __atomic_fetch_or(&gFrpc.eventBits, bits, __ATOMIC_RELEASE);
-    thread_wakeup(reinterpret_cast<event_t>(&gFrpc.eventBits));
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gFrpc.eventBits)));
 }
 
 uint32_t waitWorker(uint32_t timeoutMs)
@@ -166,7 +168,7 @@ uint32_t waitWorker(uint32_t timeoutMs)
     if (bits) return bits;
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
-    assert_wait_deadline(reinterpret_cast<event_t>(&gFrpc.eventBits), THREAD_UNINT, deadline);
+    assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gFrpc.eventBits)), THREAD_UNINT, deadline);
     bits = __atomic_exchange_n(&gFrpc.eventBits, 0u, __ATOMIC_ACQ_REL);
     if (bits) {
         clear_wait(current_thread(), THREAD_AWAKENED);
@@ -196,7 +198,7 @@ void onRx(void *ctx, const uint8_t *data, uint32_t length)
         gFrpc.rxCount++;
     }
     IOLockUnlock(gFrpc.rxLock);
-    native_fastrpc_stats[3]++;
+    native_fastrpc_stats[3] = native_fastrpc_stats[3] + 1;
     wakeWorker(kEvRx);
 }
 
@@ -343,7 +345,9 @@ bool mapSmmuComputeCb3()
 bool allocDma32(DmaBuf &d, size_t bytes)
 {
     d.desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0xfffff000ull);
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        bytes, 0xfffff000ull);
     if (!d.desc) return false;
     if (d.desc->prepare() != kIOReturnSuccess) {
         d.desc->release();
@@ -381,8 +385,8 @@ int flisReadCb(void *ctx, const char *path, uint8_t **outBuf, uint32_t *outLen)
     IOLockLock(gFrpc.vfsLock);
     const int rc = sheng_sns_vfs_read(&gFrpc.vfs, path, outBuf, outLen);
     IOLockUnlock(gFrpc.vfsLock);
-    if (rc == 0) native_fastrpc_stats[5]++;
-    else native_fastrpc_stats[6]++;
+    if (rc == 0) native_fastrpc_stats[5] = native_fastrpc_stats[5] + 1;
+    else native_fastrpc_stats[6] = native_fastrpc_stats[6] + 1;
     return rc;
 }
 
@@ -394,7 +398,7 @@ int flisWriteCb(void *ctx, const char *path, uint32_t offset, const uint8_t *buf
     IOLockLock(gFrpc.vfsLock);
     const int rc = sheng_sns_vfs_write_at(&gFrpc.vfs, path, offset, buf, len);
     IOLockUnlock(gFrpc.vfsLock);
-    if (rc == 0) native_fastrpc_stats[7]++;
+    if (rc == 0) native_fastrpc_stats[7] = native_fastrpc_stats[7] + 1;
     return rc;
 }
 
@@ -466,7 +470,7 @@ void pumpTx()
     if (!gFrpc.txPending || !gFrpc.ch || !__atomic_load_n(&gFrpc.chUp, __ATOMIC_ACQUIRE)) return;
     if (sheng_adsp_send(gFrpc.ch, &gFrpc.msg, static_cast<uint32_t>(sizeof(gFrpc.msg))) == 0) {
         gFrpc.txPending = 0u;
-        native_fastrpc_stats[12]++;
+        native_fastrpc_stats[12] = native_fastrpc_stats[12] + 1;
     }
 }
 
