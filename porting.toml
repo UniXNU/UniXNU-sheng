@@ -808,7 +808,7 @@ result = "Compiled ShengAudioReach.c and ShengCs35Halo.c with -Oz (~19.6 KiB sav
 [[area.evidence]]
 kind = "host"
 reference = "scripts/build-gop-legacy-display-27.py"
-revision = "77d03e20444939cfe8bb10517a51277a544985d"
+revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; keyboard behavior unchanged."
 
@@ -1222,7 +1222,7 @@ result = "AudioProbe.cpp macOS low-latency port (1 ms periods, BASEPRI_PREEMPT_H
 [[area.evidence]]
 kind = "host"
 reference = "scripts/build-gop-legacy-display-27.py"
-revision = "77d03e20444939cfe8bb10517a51277a544985d"
+revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
 
@@ -1384,7 +1384,7 @@ result = "Rebased macOS CoreAudio low-latency port from #182 onto 16K main prese
 [[area.evidence]]
 kind = "host"
 reference = "package/QcomQrtr.c"
-revision = "77d03e20444939cfe8bb10517a51277a544985d"
+revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py"
 result = "Added optional QcomQrtrServiceEvent callback and ShengQrtr port/send/hook wrappers; sensor_pd services are only advertised when als!=0. QRTR (41 checks) and QSH ALS (123 checks) PASS under ASan/UBSan."
 
