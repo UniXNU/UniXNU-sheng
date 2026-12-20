@@ -1226,6 +1226,13 @@ revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py"
 result = "Added ShengAls.c to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AudioProbe.cpp"
+revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
+command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
+result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS; USB stacks unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1387,6 +1394,13 @@ reference = "package/QcomQrtr.c"
 revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py"
 result = "Added optional QcomQrtrServiceEvent callback and ShengQrtr port/send/hook wrappers; sensor_pd services are only advertised when als!=0. QRTR (41 checks) and QSH ALS (123 checks) PASS under ASan/UBSan."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/AudioProbe.cpp"
+revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
+command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
+result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS."
 
 [[area]]
 id = "power"
@@ -2127,6 +2141,13 @@ reference = "scripts/check-qsh-als-host.py"
 revision = "77d03e20444939cfe8bb10517a151277a544985d"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-boot-log-host.py && python3 scripts/check-log-formats.py"
 result = "Added qsh_als_host.c (123 ASan/UBSan checks including SUID_EVENT while display-off, duplicate NEW_SERVER idempotence, and suppression counter), check-qsh-als-host.py, and optional [als] BootLog row gated on als!=0 (sup=%d); boot-log (151 rounds) and 154 IOLog checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/AudioProbe.cpp"
+revision = "0c6a9384af21df3dde54ee85ce2c3b032e9703b2"
+command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
+result = "Added #undef MAXPRI before RootDomain.h in AudioProbe.cpp to resolve -Werror,-Wmacro-redefined between osfmk/kern/sched.h and bsd/sys/param.h; lifecycle (26635 checks) and 154 IOLog checks PASS; diagnostics unchanged."
 
 [[area]]
 id = "arm64e-os"

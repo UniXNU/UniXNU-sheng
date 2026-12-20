@@ -46,6 +46,8 @@ extern "C" {
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// osfmk/kern/sched.h and bsd/sys/param.h (via RootDomain.h) both define MAXPRI.
+#undef MAXPRI
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <libkern/OSKextLib.h>
