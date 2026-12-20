@@ -20,10 +20,18 @@ enum {kLocalNode = 1, kLocatorPort = 1};
 
 static const char *const kAudio[] = {"avs/audio", NULL};
 static const char *const kGps[] = {"gps/gps_service", NULL};
+static const char *const kSensors[] = {"sns/sensors", "qsh/sensors", "sensors/registry", NULL};
 static const QcomPdDomain kDomains[] = {
     {"msm/adsp/audio_pd", 74, kAudio},   {"msm/adsp/root_pd", 74, NULL}, {"msm/adsp/charger_pd", 74, NULL},
     {"msm/adsp/sensor_pd", 74, NULL},    {"msm/cdsp/root_pd", 76, NULL}, {"msm/modem/root_pd", 180, kGps},
 };
+static const QcomPdDomain kDomainsAls[] = {
+    {"msm/adsp/audio_pd", 74, kAudio},      {"msm/adsp/root_pd", 74, NULL}, {"msm/adsp/charger_pd", 74, NULL},
+    {"msm/adsp/sensor_pd", 74, kSensors},   {"msm/cdsp/root_pd", 76, NULL}, {"msm/modem/root_pd", 180, kGps},
+};
+
+extern void sheng_als_attach(void) __attribute__((weak_import));
+extern int sheng_als_enabled(void) __attribute__((weak_import));
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
@@ -75,7 +83,11 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
         const uint8_t *name = qcom_qmi_tlv(&m, 0x01, &size);
         if (name) native_qrtr_stats[13] = (int32_t)(size | (size ? (uint32_t)name[0] << 8 : 0));
     }
-    const uint32_t n = qcom_servloc_answer(kDomains, sizeof kDomains / sizeof kDomains[0], data, length, answer, sizeof answer);
+    const int useAls = &sheng_als_enabled && sheng_als_enabled();
+    const QcomPdDomain *domains = useAls ? kDomainsAls : kDomains;
+    const unsigned count = useAls ? (unsigned)(sizeof kDomainsAls / sizeof kDomainsAls[0])
+                                  : (unsigned)(sizeof kDomains / sizeof kDomains[0]);
+    const uint32_t n = qcom_servloc_answer(domains, count, data, length, answer, sizeof answer);
     if (n && !qcom_qrtr_send_data(q, port, node, from, answer, n)) native_qrtr_stats[7]++;
 }
 
@@ -104,11 +116,36 @@ static void linkReceive(void *context, const uint8_t *data, uint32_t length)
     counters();
 }
 
+int sheng_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context)
+{
+    return qcom_qrtr_add_service(&gQrtr, service, instance, port, receive, context);
+}
+
+int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+    return qcom_qrtr_send_data(&gQrtr, from_port, node, port, data, length);
+}
+
+int sheng_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_out)
+{
+    const int idx = qcom_qrtr_find_remote(&gQrtr, service);
+    if (idx < 0) return -1;
+    if (node_out) *node_out = gQrtr.remote[idx].node;
+    if (port_out) *port_out = gQrtr.remote[idx].port;
+    return 0;
+}
+
+void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context)
+{
+    qcom_qrtr_set_service_hook(&gQrtr, hook, context);
+}
+
 void sheng_qrtr_start(void)
 {
     static const ShengAdspClient client = {linkState, linkReceive};
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
+    if (&sheng_als_attach) sheng_als_attach();
     gChannel = sheng_adsp_channel("IPCRTR", 1024, 8, 0, &client, NULL);
     native_qrtr_stats[0] = gChannel ? 1 : -1;
 }

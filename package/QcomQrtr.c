@@ -72,20 +72,34 @@ int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service)
     return -1;
 }
 
+void qcom_qrtr_set_service_hook(QcomQrtr *q, QcomQrtrServiceEvent hook, void *context)
+{
+    if (!q) return;
+    q->service_hook = hook;
+    q->service_hook_context = context;
+}
+
 static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
 {
     const uint32_t service = le32(w), instance = le32(w + 4), node = le32(w + 8), port = le32(w + 12);
     if (!service && !instance && !node && !port) return;  /* the end of a listing */
     for (uint32_t i = 0; i < q->remote_count; ++i) {
         if (q->remote[i].node != node || q->remote[i].port != port) continue;
-        if (add) {q->remote[i].service = service; q->remote[i].instance = instance; return;}
+        if (add) {
+            q->remote[i].service = service; q->remote[i].instance = instance;
+            if (q->service_hook) q->service_hook(q->service_hook_context, q, service, instance, node, port, 1);
+            return;
+        }
+        const uint32_t old_svc = q->remote[i].service, old_inst = q->remote[i].instance;
         q->remote[i] = q->remote[--q->remote_count];
+        if (q->service_hook) q->service_hook(q->service_hook_context, q, old_svc, old_inst, node, port, 0);
         return;
     }
     if (!add || q->remote_count == QCOM_QRTR_MAX_REMOTE) return;
     q->remote[q->remote_count].service = service; q->remote[q->remote_count].instance = instance;
     q->remote[q->remote_count].node = node; q->remote[q->remote_count].port = port;
     q->remote_count++;
+    if (q->service_hook) q->service_hook(q->service_hook_context, q, service, instance, node, port, 1);
 }
 
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
@@ -122,6 +136,11 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
         break;
     case QCOM_QRTR_BYE:
+        if (q->service_hook) {
+            for (uint32_t i = 0; i < q->remote_count; ++i)
+                q->service_hook(q->service_hook_context, q, q->remote[i].service, q->remote[i].instance,
+                                q->remote[i].node, q->remote[i].port, 0);
+        }
         q->remote_count = 0;
         q->hello_received = 0;
         break;
