@@ -44,6 +44,12 @@ typedef struct {
     volatile uint64_t out_written_host;      /* the plug-in: host time of its last write */
     volatile uint32_t out_holes;             /* the service: written periods that held a run of 64 or more silent frames */
     volatile uint32_t volume_gain_q24;       /* HAL linear gain, for level-independent dynamics thresholds */
+    volatile uint32_t in_lead_frames;        /* capture safety lead frames (0: plug-in fallback) */
+    volatile uint32_t zero_period_frames;    /* fixed ZeroTimeStampPeriod chosen once at service init */
+    volatile uint64_t out_consumed;          /* the service: timeline sample time past the last period consumed & cleared */
+    volatile int32_t base_lead, drift_min, drift_max, play_resyncs;
+    volatile int32_t base_capture, cap_resyncs, dsp_status;
+    volatile uint32_t periods_sent, periods_done, late_drops;
 } ShengAudioControl;
 
 /* Second half of the control page: the plug-in records what the audio server asked for and it does not answer (selector, object id

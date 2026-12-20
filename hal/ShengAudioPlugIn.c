@@ -30,8 +30,9 @@ enum {kShengAudioOutputMuted = 1u << 4};   // shared with AudioProbe.cpp in Shen
 #define kDeviceUID "ShengAudioDevice"
 #define kModelUID "ShengAudioModel"
 static const Float64 kRate = SHENG_AUDIO_RATE;
-// The time stamp period. It must exceed the safety offset plus an IO cycle, or the audio server never runs IO (i543: 8192, no writes).
-static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
+// The time stamp period must exceed the safety offset plus an IO cycle, or the audio server never runs IO (i543: 8192, no writes).
+// Latched once in connectService() from gControl->zero_period_frames so GetZeroTimeStamp() never jumps period mid-stream.
+static UInt32 gZeroPeriod = SHENG_AUDIO_RING_FRAMES;
 // The time stamps start at the frame IO started on, as in Apple's sample driver, not on a grid from boot: the audio server took the first
 // stamp, up to a period old, for the start, and wrote that much late (least write-ahead -734 frames with a 16384 period, i539; about
 // -9700 with 65536, i540 to i542). Sample times stay those of the shared timeline. Playback is smooth this way (i544); i545 went back to
@@ -86,6 +87,7 @@ static int connectService(void) {
     ShengAudioControl *c = control;
     if (c->magic != SHENG_AUDIO_MAGIC || c->version != SHENG_AUDIO_VERSION) {IOServiceClose(gConnect); gConnect = 0; return -1;}
     gOut = out; gIn = in; gControl = c;
+    gZeroPeriod = c->zero_period_frames ? c->zero_period_frames : SHENG_AUDIO_RING_FRAMES;
     __atomic_store_n(&c->effects_mode, 0, __ATOMIC_RELEASE);
     syncMutedState();
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
@@ -142,7 +144,39 @@ static AudioStreamBasicDescription format(UInt32 channels) {
 }
 #define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
 #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
-static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES;}
+static UInt32 periodFrames(void) {return gControl && gControl->period_frames ? gControl->period_frames : SHENG_AUDIO_PERIOD_FRAMES;}
+#if !TARGET_OS_OSX
+static UInt32 latencyFrames(void) {return gControl ? gControl->lead_frames : 2 * periodFrames();}
+#endif
+static UInt32 outputLatencyFrames(void) {
+#if TARGET_OS_OSX
+    // On macOS, lead_frames is the ring write-ahead (SafetyOffset); DeviceLatency reports only post-playhead DSP/I2S/DAC delay.
+    return periodFrames();
+#else
+    return latencyFrames();
+#endif
+}
+static UInt32 outputSafetyOffsetFrames(void) {
+#if TARGET_OS_OSX
+    return gControl && gControl->lead_frames ? gControl->lead_frames : 3 * periodFrames();
+#else
+    return latencyFrames() + 2 * periodFrames();
+#endif
+}
+static UInt32 inputLatencyFrames(void) {
+#if TARGET_OS_OSX
+    return periodFrames();
+#else
+    return SHENG_AUDIO_MIC_LATENCY_FRAMES;
+#endif
+}
+static UInt32 inputSafetyOffsetFrames(void) {
+#if TARGET_OS_OSX
+    return gControl && gControl->in_lead_frames ? gControl->in_lead_frames : periodFrames();
+#else
+    return SHENG_AUDIO_MIC_SAFETY_FRAMES;
+#endif
+}
 
 // ---- IUnknown --------------------------------------------------------------------------------------------------------------------
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
@@ -399,15 +433,15 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceCanBeDefaultDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice: REPLY(UInt32, 1);
         case kAudioDevicePropertyLatency:
-            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? SHENG_AUDIO_MIC_LATENCY_FRAMES : latencyFrames());
-        // The service takes a period lead_frames before it plays (its own queue and the DSP's); the service measures and publishes it, so
-        // the audio server writes each frame at least that early. Input uses its own smaller latency/safety offset.
+            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputLatencyFrames() : outputLatencyFrames());
+        // SafetyOffset is the ring-buffer lead/lag margin the audio server needs around the shared timeline; input and output
+        // scopes are reported separately so DAWs do not double-count output ring lead as both latency and safety offset.
         case kAudioDevicePropertySafetyOffset:
-            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? SHENG_AUDIO_MIC_SAFETY_FRAMES : latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+            REPLY(UInt32, a->mScope == kAudioObjectPropertyScopeInput ? inputSafetyOffsetFrames() : outputSafetyOffsetFrames());
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
-        case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, kZeroPeriod);
+        case kAudioDevicePropertyZeroTimeStampPeriod: REPLY(UInt32, gZeroPeriod);
         case kAudioDevicePropertyClockIsStable: REPLY(UInt32, 1);
         // Raw: the zero time stamps are exact (one host clock), so smoothing only delays the audio server's view of them.
         case kAudioDevicePropertyClockAlgorithm: REPLY(UInt32, kAudioDeviceClockAlgorithmRaw);
@@ -707,10 +741,10 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
     uint64_t anchor;
     do {seq = gControl->out_seq; anchor = gControl->out_anchor_host;} while ((seq & 1) || seq != gControl->out_seq);
     const uint64_t now = mach_absolute_time();
-    const Float64 period = gHostTicksPerFrame * kZeroPeriod;
+    const Float64 period = gHostTicksPerFrame * gZeroPeriod;
     const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
     const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(gZeroOrigin + wraps * kZeroPeriod);
+    *sampleTime = (Float64)(gZeroOrigin + wraps * gZeroPeriod);
     *hostTime = origin + (uint64_t)((Float64)wraps * period);
     *seed = 1 + seq / 2 + gZeroSeed;
     return 0;
@@ -794,7 +828,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             diag->overlaps += 1;
             if (written - t > diag->overlap_max) diag->overlap_max = (uint32_t)(written - t);
         }
+        // Never write into ring slots the kernel service already consumed & cleared: doing so would leave stale samples
+        // in the ring that play back one full ring wrap (1.37 s) later as a ghost echo.
+        const uint64_t consumed = __atomic_load_n(&gControl->out_consumed, __ATOMIC_ACQUIRE);
+        uint32_t dropped = 0;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
+            if (t < consumed) {dropped++; continue;}
             int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
             const Float32 ramp=(Float32)(i+1)/480.0f;
             const Float32 g=ramp>=1?targetGain:startGain+(targetGain-startGain)*ramp;
@@ -802,6 +841,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             dst[0]=sheng_audio_quantize(dst[0]/32767.0f+src[2*i]*g,seed,src[2*i]!=0 && g>0);
             dst[1]=sheng_audio_quantize(dst[1]/32767.0f+src[2*i+1]*g,seed^0x9e3779b9u,src[2*i+1]!=0 && g>0);
         }
+        if (dropped) gControl->late_drops = gControl->late_drops + dropped;
         if (t > gControl->out_written) gControl->out_written = t;
         gControl->out_written_host = host;
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {

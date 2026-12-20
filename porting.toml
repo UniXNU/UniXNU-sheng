@@ -1191,6 +1191,13 @@ revision = "7c13943a757cd5e0234b51e13b159c858de6b57b"
 command = "git update-index --cacheinfo 160000,7c13943a757cd5e0234b51e13b159c858de6b57b,drivers/QcomDwc3"
 result = "Bumped drivers/QcomDwc3 to 7c13943a757cd5e0234b51e13b159c858de6b57b (UniXNU/QcomDwc3#4): aligned UCSI 1.2/2.0 PPM init, strict ACK_CC/ACK_CI, CCI_BUSY CANCEL, async IND_READ stale CC cleanup, and gUcsi.ready gating with SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88); ASan/UBSan ucsi_host tests and check-sheng-dp-host.py (208 C + 208 C++ checks) PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AudioProbe.cpp"
+revision = "29b410533e411a6301a89188ef1bb9628e857a73"
+command = "python3 scripts/check-audio-lifecycle-host.py && python3 scripts/check-log-formats.py"
+result = "AudioProbe.cpp macOS low-latency port (1 ms periods, BASEPRI_PREEMPT_HIGH audioThread) preserves TCS 2 / AppsSmmuLock serialization and does not alter USB stacks; lifecycle (26635 checks) and 154 IOLog checks PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1338,6 +1345,13 @@ reference = "package/ShengStockFallbackEq.h"
 revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
 command = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -Ipackage package/tests/stock_fallback_eq_host.c"
 result = "Moved kShengFbEqStages (140 B) to __DATA_CONST,__const under __APPLE__ to free __PRELINK_TEXT; stock_fallback_eq_host ASan/UBSan PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "hal/ShengAudioPlugIn.c"
+revision = "29b410533e411a6301a89188ef1bb9628e857a73"
+command = "All 10 audio host suites + python3 scripts/build-sheng-audio-hal.py <out> arm64e-apple-macos27.0"
+result = "Rebased macOS CoreAudio low-latency port from #182 onto 16K main preserving effects_mode, volume_gain_q24, ar_stream_reserve()/kCfgOffset, CS35L43/fallback EQ, 16K PAGE_SIZE lambda, and per-client close(client). Latched ZeroTimeStampPeriod once (no dynamic period jump), enforced max-10 ms static_assert, skipped stale WriteMix frames (t < out_consumed), and added audio-* boot-args. All host suites and macOS HAL bundle build PASS (CDHash eba939f7b4cffe93ae3d95fa7cfa9495e7705247)."
 
 [[area]]
 id = "power"
@@ -2050,6 +2064,13 @@ reference = "package/tests/battmgr_host.c"
 revision = "e7449e9057d85c108d2eeb2212a264a22945dfc9"
 command = "python3 scripts/check-charger-auth-host.py && python3 scripts/check-battery-host.py"
 result = "Added SharkyWoA 1:1 parity tests to charge_auth_host.c and battmgr_host.c (PD_VERIFIED/FASTCHGMODE skip, HostRole 3000 ms SVID fallback and -16 DP guard, VDM5 500 ms delays, transient VdmState poll, AdapterId 15x100 ms retry, 3x1000 ms whole-MiPPS retry, FG1 15 s late retry, and SDP/CDP ICL priority); all host tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/audio_lifecycle_host.cpp"
+revision = "29b410533e411a6301a89188ef1bb9628e857a73"
+command = "python3 scripts/check-audio-lifecycle-host.py"
+result = "Updated audio_lifecycle_host.cpp mock gAudio with periodFrames/periodBytes/capBytes/inFlightMax for runtime-configurable macOS low-latency periods; 26635 lifecycle checks PASS."
 
 [[area]]
 id = "arm64e-os"
