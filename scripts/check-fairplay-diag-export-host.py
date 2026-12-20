@@ -124,10 +124,13 @@ int main(void) {
                 '#include <assert.h>\n#include <string.h>\n'
                 + boot_args_decl + r'''
 int main(void) {
-    /* ReportMemoryException writes a diagnostic for every advisory memory-limit crossing (cd43: 62% CPU); off on both OSes. */
-    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException ") != NULL);
+    /* ReportMemoryException writes a diagnostic for every advisory memory-limit crossing (cd43: 62% CPU); off on both OSes.
+     * macOS leaves cameracaptured enabled for the pure-kernel Virtual UVC 1.1 camera stack. */
 #if XNU_TARGET_OS_OSX
+    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.ReportMemoryException ") != NULL);
+    assert(strstr(PE_builtin_boot_args, "cameracaptured") == NULL);
     assert(strstr(macos_disabled_jobs, "com.apple.ReportMemoryException") != NULL);
+    assert(strstr(macos_disabled_jobs, "cameracaptured") == NULL);
     const char *vh = strstr(PE_builtin_boot_args, " vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd");
     assert(vh != NULL);
     const char *vh_val = vh + strlen(" vmm-hide=");
@@ -137,6 +140,7 @@ int main(void) {
     assert(strstr(PE_builtin_boot_args, "Music") == NULL);
     assert(sizeof(PE_builtin_boot_args) < 1024);
 #else
+    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException ") != NULL);
     assert(strstr(PE_builtin_boot_args, "vmm-hide") == NULL);
 #endif
     return 0;

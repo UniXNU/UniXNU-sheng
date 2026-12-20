@@ -105,9 +105,9 @@ static unsigned char scratch[4096];
 static void reset(void){enabled=1;jobs[0]=0;calls=opens=closes=md_error=open_error=short_write=chown_error=bad_owner=close_error=marker_exists=0;written_size=0;setup_arg=reset_arg=lite_arg=unlink_error=unlinks=0;enable_arg[0]=0;}
 static int run(void){return sheng_boot_watchdog_policy(NULL,(uintptr_t)scratch);}
 int main(void){
- /* macOS keeps cameracaptured and ReportMemoryException disabled even when command-line disable-jobs overrides PE_builtin_boot_args. */
+ /* macOS keeps ReportMemoryException disabled and leaves cameracaptured enabled for pure-kernel Virtual UVC 1.1. */
  reset();strcpy(jobs,"com.apple.CSCSupportd,com.apple.mdmclient.daemon.runatboot");
- assert(!run()&&strstr((char*)written_data,"<key>com.apple.cameracaptured</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.CSCSupportd</key><true/>"));
+ assert(!run()&&!strstr((char*)written_data,"com.apple.cameracaptured")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.CSCSupportd</key><true/>"));
  /* Explicit enable-jobs overrides a default disabled job without duplicate keys. */
  reset();strcpy(jobs,"com.apple.CSCSupportd");strcpy(enable_arg,"com.apple.ReportMemoryException,com.openssh.sshd");
  assert(!run()&&!strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><false/>"));
