@@ -539,6 +539,13 @@ revision = "c7c1b95a8a8c89eeb1a5c23669fc74f7944ee829"
 command = "cc -std=c11 -Os -Wall -Wextra -Werror -c package/ShengRpmb.c && size -m && python3 scripts/check-display-standby-host.py && python3 scripts/check-panel-power-host.py"
 result = "Moved ShengPanelPower.h (704 B), ShengRpmb.c (512 B), GpuIfpc.h (296 B), ShengStockFallbackEq.h (140 B), and ShengDisplayStandby.h (48 B) read-only tables to __DATA_CONST,__const (-1700 B from __TEXT/__PRELINK_TEXT vs 872 B shortfall); display_standby_host (212x2) and panel_power_host (221x2) PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AppleARMBacklight.cpp"
+revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
+command = "python3 scripts/check-backlight-curve-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
+result = "Aligned kMacMarketingTable[17], kMinLevel=100, and lMinProduct/lMidProduct/lMaxProduct 1:1 with SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047; bar 0 stays dim-readable at DBV 100 / 1355 mNits instead of turning BL_EN off). All backlight curve (394204 + 129809 + 129809), standby (212x2), and 154 IOLog checks PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1519,6 +1526,13 @@ revision = "e7449e9057d85c108d2eeb2212a264a22945dfc9"
 command = "python3 scripts/check-charger-auth-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
 result = "Aligned ShengChargeAuth, ShengBattmgr check_limit(), and ShengBattery observeCable() 1:1 with SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88); all host parity tests PASS (16671 battery checks + 25 contract checks, 154 literal IOLog checks)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengPowerPolicy.h"
+revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
+command = "python3 scripts/check-power-policy-host.py"
+result = "Aligned SHENG_BL_MACOS_MIN_LEVEL to 100u (SharkyWoA g_PctToDbv[0]) and clamped LPM scaling at >= 100 so 0% slider stays readable under Low Power Mode; 8441 C + 44 C++ checks PASS."
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -2071,6 +2085,13 @@ reference = "package/tests/audio_lifecycle_host.cpp"
 revision = "29b410533e411a6301a89188ef1bb9628e857a73"
 command = "python3 scripts/check-audio-lifecycle-host.py"
 result = "Updated audio_lifecycle_host.cpp mock gAudio with periodFrames/periodBytes/capBytes/inFlightMax for runtime-configurable macOS low-latency periods; 26635 lifecycle checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-backlight-curve-host.py"
+revision = "ca144a524f8a6ecb82b1db0f4ee3da1db990d5ba"
+command = "python3 scripts/check-backlight-curve-host.py && python3 scripts/check-power-policy-host.py"
+result = "Updated backlight curve and power policy host checks to assert exact bar 0..16 SharkyWoA g_PctToDbv roundtrip (DBV 100..2047) and LPM floor 100; all suites PASS."
 
 [[area]]
 id = "arm64e-os"
