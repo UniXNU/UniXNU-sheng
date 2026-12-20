@@ -8,6 +8,14 @@
 #include <stddef.h>
 #include "QcomFastrpcProto.h"
 
+#if defined(__APPLE__) && defined(XNU_TARGET_OS_OSX)
+#define QCOM_FLIS_DC __attribute__((section("__DATA,__firmware")))
+#elif defined(__APPLE__)
+#define QCOM_FLIS_DC __attribute__((section("__DATA_CONST,__const")))
+#else
+#define QCOM_FLIS_DC
+#endif
+
 #define FLIS_META_OFF        0x00000u
 #define FLIS_PREV_OFF        0x10000u
 #define FLIS_PREV_CAP        0x10000u /* 64 KiB */
@@ -502,7 +510,7 @@ static inline int32_t qcom_flis_dispatch(
                 const char *en = (const char *)args[1].pv;
                 if (l->log_cb) l->log_cb(l->cb_ctx, "STD_GETENV", en, 0u, 0u);
                 if (qcom_flis_streq(en, "ADSP_LIBRARY_PATH") || qcom_flis_streq(en, "DSP_LIBRARY_PATH")) {
-                    static const char kPath[] = "/vendor/dsp/adsp;/vendor/etc/sensors/config;/mnt/vendor/persist/sensors/registry/registry";
+                    static const char kPath[] QCOM_FLIS_DC = "/vendor/dsp/adsp;/vendor/etc/sensors/config;/mnt/vendor/persist/sensors/registry/registry";
                     const uint32_t plen = (uint32_t)sizeof(kPath);
                     qcom_flis_w32(args[2].pv, plen);
                     if (args[3].pv && args[3].len >= plen) {
