@@ -298,6 +298,19 @@ jobs:
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/prepare-macos-install.py
 
+      - name: unixnu fetch (refresh) before XnuPrelink pin
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu fetch --os macos-27
+      - name: use XnuPrelink with __TEXT split overflow fix (after fetch)
+        run: |
+          set -euo pipefail
+          KIT=UniXNU/kits/XnuPrelink
+          git -C "$KIT" fetch --depth=1 origin c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C "$KIT" checkout c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C UniXNU update-index --cacheinfo 160000,c9082c97af3e5445dbce5e1739d24dfa225c0042,kits/XnuPrelink
+          git -C "$KIT" log -1 --oneline
       - name: package
         working-directory: device
         env:
