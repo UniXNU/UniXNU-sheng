@@ -299,6 +299,7 @@ jobs:
           python3 ../device/scripts/prepare-macos-install.py
 
       - name: unixnu fetch (refresh) before XnuPrelink pin
+        working-directory: UniXNU
         run: |
           set -euo pipefail
           ./unixnu fetch --os macos-27
