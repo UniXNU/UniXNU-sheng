@@ -81,6 +81,13 @@ revision = "7f0c07a38cd81169cc6a79886a826cda2b662197"
 command = "python3 scripts/check-aks-diag-export-host.py && python3 tomllib check on board.toml"
 result = "Enabled aks-keybag=1 in macos-27.3-26C5035r kernel_args (912 of 1000 bytes); iPadOS overrides unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "0dfcbc71a304246a65f9076e6ca19d1c11026d53"
+command = "fastboot boot boot-8gb-dpu-vblank.img && ssh sysctl kern.unixnu_disp_diag"
+result = "Enabled dpu-vblank=1 in macos-27.3-26C5035r kernel_args (925 of 1000 bytes); verified live on sheng 8GB (5115/5115 flips/irqs, fault=0, spur=0, mean=4922us, max=9192us, err=0x0, to=0)."
+
 
 [[area.evidence]]
 kind = "host"
@@ -1338,6 +1345,13 @@ revision = "7f0c07a38cd81169cc6a79886a826cda2b662197"
 command = "python3 scripts/check-aks-diag-export-host.py && python3 tomllib check on board.toml"
 result = "Enabled aks-keybag=1 in macos-27.3-26C5035r kernel_args (912 of 1000 bytes); USB stacks unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "0dfcbc71a304246a65f9076e6ca19d1c11026d53"
+command = "fastboot boot boot-8gb-dpu-vblank.img && ssh sysctl kern.unixnu_disp_diag"
+result = "Enabled dpu-vblank=1 in macos-27.3-26C5035r kernel_args (925 of 1000 bytes); USB stacks unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2001,6 +2015,13 @@ reference = "board.toml"
 revision = "7f0c07a38cd81169cc6a79886a826cda2b662197"
 command = "python3 scripts/check-aks-diag-export-host.py && python3 tomllib check on board.toml"
 result = "Enabled aks-keybag=1 in macos-27.3-26C5035r kernel_args (912 of 1000 bytes); iPadOS overrides unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "0dfcbc71a304246a65f9076e6ca19d1c11026d53"
+command = "fastboot boot boot-8gb-dpu-vblank.img && ssh sysctl kern.unixnu_disp_diag"
+result = "Enabled dpu-vblank=1 in macos-27.3-26C5035r kernel_args (925 of 1000 bytes); verified live on sheng 8GB (5115/5115 flips/irqs, fault=0, spur=0, mean=4922us, max=9192us, err=0x0, to=0)."
 
 [[area]]
 id = "diagnostics"
