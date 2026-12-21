@@ -259,6 +259,7 @@ extern volatile uint64_t native_ufs_store_rd_ops __attribute__((weak_import)), n
 // Command slots (ShengUfs RootCommands.h) and the root windows' reads: their count, transport time and integrity check time (CNTPCT ticks).
 extern void native_ufs_slot_stats(uint32_t *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern int native_ufs_slot_restore_rc(uint32_t *, uint32_t *) __attribute__((weak_import));
+extern int native_ufs_slot_select_a(char *, unsigned) __attribute__((weak_import));
 extern void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
 extern volatile uint64_t native_ufs_block_reads __attribute__((weak_import)), native_ufs_read_ticks __attribute__((weak_import)),
     native_ufs_verify_ticks __attribute__((weak_import));
@@ -3166,6 +3167,14 @@ static void writer(void *arg, wait_result_t result) {
   uint32_t rounds_slow = 0;
   boot_log_live = &h;
   boot_log_state = 2;
+  if (&native_ufs_slot_select_a) {
+    char slotText[160];
+    IOLog("boot log: slot restore starting\n");
+    const int slotRc = native_ufs_slot_select_a(slotText, sizeof slotText);
+    IOLog("boot log: slot restore rc=%d %s\n", slotRc, slotText);
+  } else {
+    IOLog("boot log: slot restore hook missing\n");
+  }
   round_watch_start();
   uint64_t hci_committed = 0;
   uint32_t bluetooth_log = 0;
