@@ -168,6 +168,12 @@ void native_aks_keybag_lock(void) {
 void native_aks_keybag_unlock(void) {
     if (IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
 }
+extern "C" int copyin(uint64_t uaddr, void *kaddr, size_t len) __attribute__((weak_import));
+int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    if (!dst || len == 0) return 0;
+    if (!&copyin) return 14;  // EFAULT
+    return copyin(uaddr, dst, len);
+}
 uint64_t native_aks_keybag_now_seconds(void) {
     clock_sec_t sec = 0;
     clock_nsec_t nsec = 0;
