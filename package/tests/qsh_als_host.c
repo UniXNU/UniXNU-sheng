@@ -6,6 +6,7 @@
 #include <string.h>
 #include "QcomQrtr.h"
 #include "QcomQshAls.h"
+#include "ShengAlsHidCore.h"
 
 static unsigned gChecks;
 #define CHECK(v) do { \
@@ -28,6 +29,17 @@ static uint32_t gLastTxLen;
 static unsigned gTxCount;
 static unsigned gBlUpdates;
 static int32_t gLastBlNits;
+static int gHidActive;
+static unsigned gHidReports;
+static uint32_t gLastHidMlux;
+
+int sheng_als_hid_active(void) { return gHidActive; }
+
+void sheng_als_hid_report_lux(uint32_t mlux)
+{
+    gHidReports++;
+    gLastHidMlux = mlux;
+}
 
 int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
 {
@@ -375,6 +387,65 @@ static void test_lifecycle(void)
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gBlUpdates == 1u && gLastBlNits == (int32_t)((140000ull << 16) / 1000u));
+    /* macOS native CoreBrightness mode (sheng_als_hid_active == 1):
+     * ShengAls forwards hardware millilux to the IOHIDEventService and never competes with
+     * CoreBrightness by writing AppleARMBacklight directly. */
+    gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0;
+    gHidActive = 1; gHidReports = 0; gLastHidMlux = 0; gNowMs = 1000u;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(320.75f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidReports == 1u && gLastHidMlux == 320750u && gBlUpdates == 0u);
+    gHidActive = 0;
+}
+
+static void test_als_hid_core(void)
+{
+    /* Millilux to integer lux rounding and saturation */
+    CHECK(sheng_als_mlux_to_lux(0u) == 0u);
+    CHECK(sheng_als_mlux_to_lux(499u) == 0u);
+    CHECK(sheng_als_mlux_to_lux(500u) == 1u);
+    CHECK(sheng_als_mlux_to_lux(1499u) == 1u);
+    CHECK(sheng_als_mlux_to_lux(1500u) == 2u);
+    CHECK(sheng_als_mlux_to_lux(320750u) == 321u);
+    CHECK(sheng_als_mlux_to_lux(SHENG_ALS_MAX_MILLILUX) == SHENG_ALS_HID_MAX_LUX);
+    CHECK(sheng_als_mlux_to_lux(0xffffffffu) == SHENG_ALS_HID_MAX_LUX);
+
+    /* ReportInterval clamping */
+    CHECK(sheng_als_clamp_report_interval_us(0u) == SHENG_ALS_HID_DEFAULT_INTERVAL_US);
+    CHECK(sheng_als_clamp_report_interval_us(1000u) == SHENG_ALS_HID_MIN_INTERVAL_US);
+    CHECK(sheng_als_clamp_report_interval_us(100000u) == 100000u);
+    CHECK(sheng_als_clamp_report_interval_us(99999999u) == SHENG_ALS_HID_MAX_INTERVAL_US);
+
+    /* Dispatch filter: first sample, change detection, interval gating, wrap safety */
+    ShengAlsHidFilter f;
+    sheng_als_hid_filter_init(&f, 250000u);
+    CHECK(sheng_als_hid_filter_accept(&f, 100u, 1000u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 100u, 1100u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1100u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1349u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 1350u) == 1);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 100u) == 1); /* clock rollback accepted */
+    sheng_als_hid_filter_set_interval(&f, 50000u);
+    CHECK(f.report_interval_us == 50000u);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 149u) == 0);
+    CHECK(sheng_als_hid_filter_accept(&f, 101u, 150u) == 1);
+
+    /* Built-in display container UUID matches NativeLegacyDisplay/NativeHidInput FNV-1a v5 format */
+    char u0[37], u1[37];
+    sheng_als_format_container_uuid(0x0123456789abcdefull, u0);
+    sheng_als_format_container_uuid(0x0123456789abcdefull, u1);
+    CHECK(strlen(u0) == 36u && strcmp(u0, u1) == 0);
+    CHECK(u0[8] == '-' && u0[13] == '-' && u0[18] == '-' && u0[23] == '-');
+    CHECK(u0[14] == '5');
+    CHECK(u0[19] == '8' || u0[19] == '9' || u0[19] == 'A' || u0[19] == 'B');
+    char u2[37];
+    sheng_als_format_container_uuid(0xfedcba9876543210ull, u2);
+    CHECK(strcmp(u0, u2) != 0);
 }
 
 int main(void)
@@ -383,6 +454,7 @@ int main(void)
     test_f32_to_millilux();
     test_controller_behavior();
     test_lifecycle();
+    test_als_hid_core();
     printf("PASS qsh_als: %u checks\n", gChecks);
     return 0;
 }
