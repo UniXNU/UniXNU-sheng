@@ -367,12 +367,15 @@ kmod_info_t g_kernel_kmod_info = {{"kern"}};
 char boot_progress_ext[8][48];
 int native_aks_per_user_not_found(void);
 int native_aks_soft_screen_lock(void);
+int native_aks_keybag_enabled(void);
+int native_aks_passcode_reset(void);
 int proc_selfpid(void) {{ return 1; }}
 void stub_keyevents_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 void stub_keyevents_init(void) {{}}
 class IOService *native_keyevents_allocate(void) {{ return nullptr; }}
 bool PE_parse_boot_argn(const char *name, void *arg, int max_len) {{
-    if ((strcmp(name, "aks-user-notfound") == 0 || strcmp(name, "aks-screen-lock") == 0) && max_len >= 4) {{
+    if ((strcmp(name, "aks-user-notfound") == 0 || strcmp(name, "aks-screen-lock") == 0 ||
+         strcmp(name, "aks-keybag") == 0 || strcmp(name, "passcode-reset") == 0) && max_len >= 4) {{
         unsigned v = {arg_val}u;
         memcpy(arg, &v, 4);
         return true;
@@ -383,6 +386,8 @@ bool PE_parse_boot_argn(const char *name, void *arg, int max_len) {{
 int main() {{
     assert(native_aks_per_user_not_found() == {expected});
     assert(native_aks_soft_screen_lock() == {expected});
+    assert(native_aks_keybag_enabled() == {arg_val});
+    assert(native_aks_passcode_reset() == {arg_val});
     return 0;
 }}
 ''')

@@ -13,13 +13,21 @@
 #include "NativeKeyStoreIdentityFile.h"
 #define SHENG_HAVE_AKS_IDENTITY_FILE 1
 #endif
+#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST) && __has_include("NativeKeyStoreKeybagFile.h")
+#include <IOKit/IOLib.h>
+#include <kern/clock.h>
+#include <libkern/OSAtomic.h>
+#include "NativeKeyStoreKeybagFile.h"
+#define SHENG_HAVE_AKS_KEYBAG_FILE 1
+#endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int proc_selfpid(void) __attribute__((weak_import));
-#ifdef SHENG_HAVE_AKS_IDENTITY_FILE
+#if defined(SHENG_HAVE_AKS_IDENTITY_FILE) || defined(SHENG_HAVE_AKS_KEYBAG_FILE)
 extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
 extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 #endif
+extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
 extern "C" {
@@ -109,6 +117,110 @@ int native_aks_ref_key_enabled(void) {
     }
     return cached;
 }
+// Opt-in pure-integer software keybag mode (aks-keybag=1) and recovery wipe (passcode-reset=1).
+int native_aks_keybag_enabled(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("aks-keybag", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+int native_aks_passcode_reset(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        int mode = 0;
+        unsigned value = 0;
+        if (PE_parse_boot_argn("passcode-reset", &value, sizeof(value)))
+            mode = (value != 0) ? 1 : 0;
+        cached = mode;
+    }
+    return cached;
+}
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+static IOLock *volatile gKeybagLock = nullptr;
+static IOLock *keybag_lock_get(void) {
+    IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE);
+    if (!lk) {
+        IOLock *created = IOLockAlloc();
+        if (!created) return nullptr;
+        IOLock *expected = nullptr;
+        if (__atomic_compare_exchange_n(&gKeybagLock, &expected, created, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            lk = created;
+        } else {
+            IOLockFree(created);
+            lk = expected;
+        }
+    }
+    return lk;
+}
+static bool keybag_data_ready(void) {
+    return &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
+           native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV;
+}
+void native_aks_keybag_lock(void) {
+    if (IOLock *lk = keybag_lock_get()) IOLockLock(lk);
+}
+void native_aks_keybag_unlock(void) {
+    if (IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
+}
+extern "C" int copyin(uint64_t uaddr, void *kaddr, size_t len) __attribute__((weak_import));
+int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
+    if (!dst || len == 0) return 0;
+    if (!&copyin) return 14;  // EFAULT
+    return copyin(uaddr, dst, len);
+}
+uint64_t native_aks_keybag_now_seconds(void) {
+    clock_sec_t sec = 0;
+    clock_nsec_t nsec = 0;
+    clock_get_system_nanotime(&sec, &nsec);
+    return static_cast<uint64_t>(sec);
+}
+void *native_aks_keybag_alloc_scratch(size_t bytes) {
+    if (!bytes || bytes > (32u * 1024u * 1024u)) return nullptr;
+    return IOMallocData(bytes);
+}
+void native_aks_keybag_free_scratch(void *ptr, size_t bytes) {
+    if (!ptr) return;
+    if (bytes) {
+        volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
+        for (size_t i = 0; i < bytes; ++i) p[i] = 0;
+    }
+    IOFreeData(ptr, bytes);
+}
+bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[4096]) {
+    if (!keybag_data_ready() || !slotData || slotIndex > 1u) return false;
+    return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
+}
+static void native_aks_keybag_try_load(void) {
+    static volatile uint32_t gKeybagLoaded = 0;
+    if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0) return;
+    if (native_aks_keybag_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready()) return;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gKeybagLoaded, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    // Allocate the 8 KiB dual-slot buffer off the kernel stack.
+    constexpr size_t kDual = unixnu::aks_keybag::kDualSlotBytes;
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
+    if (!buf) {
+        __atomic_store_n(&gKeybagLoaded, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    memset(buf, 0, kDual);
+    int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
+    if (err == 0 || err == ENOENT) {
+        (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+    } else {
+        // Any non-ENOENT error (e.g. bad permissions/device/read failure) leaves keybag uninitialized/closed.
+        __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
+    }
+    native_aks_keybag_free_scratch(buf, kDual);
+}
+#endif
 static void aks_publish(void) {
     // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
     char row[48];
@@ -172,6 +284,10 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
 }
 void native_aks_opened(void) {
     __atomic_add_fetch(&native_aks_opens, 1u, __ATOMIC_RELAXED);
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+    // Safe outside KeybagLockGuard: loads /private/var/.unixnu-aks-keybag-v1 once Data is mounted.
+    native_aks_keybag_try_load();
+#endif
     aks_publish();
 }
 void native_aks_call(uint32_t selector, int32_t result) {
