@@ -1,5 +1,6 @@
 name: p26
-on: workflow_dispatch:
+on:
+  workflow_dispatch:
 jobs:
   t:
     runs-on: macos-26
