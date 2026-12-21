@@ -2259,7 +2259,7 @@ kind = "host"
 reference = "package/KeyStoreProbe.cpp"
 revision = "358df514084699e3b8d9a54405de518423930a38"
 command = "python3 scripts/check-aks-diag-export-host.py"
-result = "Extended KeyStoreProbe boot-arg checks to cover aks-keybag and passcode-reset, wired native_aks_keybag_copyin via weak copyin, enabled aks-keybag=1 on macos-27.3-26C5035r (912 B), and verified ARM64 kernel-stub compilation with both NativeKeyStoreIdentityFile.h and NativeKeyStoreKeybagFile.h under -Wall -Wextra -Werror (matching AppleKeyStoreState db4bbc3 sel 3/6/15/34/42/74/76/78/84/85/88/94/107/139/142)."
+result = "Extended KeyStoreProbe boot-arg checks to cover aks-keybag and passcode-reset, wired native_aks_keybag_copyin via __asm__(\"_copyin\") to avoid libkern/copyio.h macro collision, enabled aks-keybag=1 on macos-27.3-26C5035r (912 B), and verified ARM64 kernel-stub compilation with the fortify copyin() macro under -Wall -Wextra -Werror (matching AppleKeyStoreState db4bbc3)."
 
 [[area.evidence]]
 kind = "host"

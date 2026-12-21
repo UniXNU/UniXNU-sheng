@@ -168,11 +168,12 @@ void native_aks_keybag_lock(void) {
 void native_aks_keybag_unlock(void) {
     if (IOLock *lk = __atomic_load_n(&gKeybagLock, __ATOMIC_ACQUIRE)) IOLockUnlock(lk);
 }
-extern "C" int copyin(uint64_t uaddr, void *kaddr, size_t len) __attribute__((weak_import));
+// Bind directly to XNU's _copyin symbol to avoid colliding with the copyin() fortify macro in libkern/copyio.h.
+extern "C" int sheng_xnu_copyin(uint64_t uaddr, void *kaddr, size_t len) __asm__("_copyin") __attribute__((weak_import));
 int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len) {
     if (!dst || len == 0) return 0;
-    if (!&copyin) return 14;  // EFAULT
-    return copyin(uaddr, dst, len);
+    if (!&sheng_xnu_copyin) return 14;  // EFAULT
+    return sheng_xnu_copyin(uaddr, dst, len);
 }
 uint64_t native_aks_keybag_now_seconds(void) {
     clock_sec_t sec = 0;
