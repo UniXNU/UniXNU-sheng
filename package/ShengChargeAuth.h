@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #ifndef SHENG_CHARGE_AUTH_H
 #define SHENG_CHARGE_AUTH_H
-#include <stdint.h>
+#include "ShengChargePolicy.h"
 
 /* Xiaomi's PMIC GLINK authentication protocol, aligned 1:1 with
  * SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88) and xiaomi-mipps-auth.
@@ -35,6 +35,9 @@ typedef struct {
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
     uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
     uint64_t fg1_late_due_ms, pdo2_reprobe_due_ms;
+#if SHENG_IPADOS_CHARGE
+    uint8_t abi, mark_confirmed; /* DSP layout and acknowledged PD mark, scoped to the attachment */
+#endif
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 

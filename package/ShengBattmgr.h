@@ -8,7 +8,7 @@
  * port configured it). */
 #ifndef SHENG_BATTMGR_H
 #define SHENG_BATTMGR_H
-#include <stdint.h>
+#include "ShengChargePolicy.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -49,7 +49,11 @@ enum {
      * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh,
+#if SHENG_IPADOS_CHARGE
+    BmOS1Remaining1, BmOS1Full1, BmOS1Remaining2, BmOS1Full2,
+#endif
+    BmFields
 };
 
 typedef struct {
@@ -60,9 +64,13 @@ typedef struct {
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     int last_timeout;             /* the field the last timeout skipped, -1 none */
-    /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's; the port type the
-     * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
-     * (the firmware's, or -60 timed out) */
+#if SHENG_IPADOS_CHARGE
+    uint8_t abi, candidate, mixed_cycle, no_gain;
+    uint8_t sourcing, detached, ucsi_pd, awaiting_ucsi;
+    uint8_t thermal_hold;
+    uint32_t blocked_limits;
+#endif
+    /* SDP input limit (0 leaves the firmware default) and bounded writes per port type. */
     uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
@@ -95,6 +103,9 @@ typedef struct {
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
+#if SHENG_IPADOS_CHARGE
+    int gauges_valid;
+#endif
     int raw_mah, full_mah, design_mah, cycles;
     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
     uint32_t adapter_family;      /* kIOPSFamilyCode value, 0 when no adapter */
@@ -119,6 +130,18 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+#if SHENG_IPADOS_CHARGE
+/* Serialize cable changes with GLINK replies. A retired request still owns its slot. */
+void sheng_battmgr_cable_changed(ShengBattmgr *b);
+/* Return true if the old authentication and progress window must be retired. */
+int sheng_battmgr_connector(ShengBattmgr *b, uint32_t status, int first, int generation_changed, int handoff);
+/* Explicit detach and sourcing both override a late USB_ONLINE reply. */
+static inline int sheng_battmgr_input_absent(const ShengBattmgr *b) {return b->sourcing || b->detached;}
+int sheng_battmgr_port(const ShengBattmgr *b);
+/* Update once per completed cycle. Return a PD type only when a host exchange is allowed. */
+int sheng_battmgr_charge_cycle(ShengBattmgr *b, ShengBatterySnapshot *s,
+                               ShengChargeMonitor *m, int verified, uint64_t now_ms);
+#endif
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
