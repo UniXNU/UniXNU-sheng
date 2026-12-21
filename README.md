@@ -43,7 +43,7 @@ This repository carries the board driver submodules:
 - `drivers/ShengHidInput` (HID touch, buttons, and Consumer Control power/volume keys)
 - `drivers/ShengNovatekTouch` (NT36532E TDDI finger touch)
 - `drivers/ShengPreflight` (UEFI preflight checks)
-- `drivers/Ath12kWifi` (WCN7850 Wi-Fi PCIe/MHI/net stack)
+- `drivers/Ath12kWifi` (WCN7850 Wi-Fi PCIe/MHI/net stack, [iPadOS 27 scan and association checks](reports/ipados27-wifi-association.md))
 - `drivers/QcaBluetooth` (WCN7850 Bluetooth UART14/HCI stack)
 - `drivers/QcomDwc3` (USB XDCI/XHCI controller)
 - `drivers/QcomIris` (SM8550 Iris VPU decoder and VideoToolbox paravirt host)
