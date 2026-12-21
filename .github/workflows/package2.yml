@@ -130,6 +130,13 @@ jobs:
           ref: ${{ steps.refs.outputs.unixnu_ref }}
           path: UniXNU
           submodules: recursive
+      - name: use XnuPrelink with __TEXT split overflow fix
+        run: |
+          set -euo pipefail
+          KIT=UniXNU/kits/XnuPrelink
+          git -C "$KIT" fetch --depth=1 origin c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C "$KIT" checkout c9082c97af3e5445dbce5e1739d24dfa225c0042
+          git -C "$KIT" log -1 --oneline
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
