@@ -1080,7 +1080,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
-            'ShengBattery.cpp', 'ShengBattmgr.c',
+            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengChargeAuth.c', 'ShengChargeAuth.h', 'ShengChargePolicy.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]

@@ -6,7 +6,8 @@
 //
 // Design: everything runs on the service's work loop. The DSP thread's callbacks only copy a message into a small ring and signal an
 // IOInterruptEventSource (no provider: a software event), so the DSP thread never waits for this driver. One request is in flight at a
-// time; a 2 s timer gives up on an unanswered one. Battery notifications start a refresh at once, and a 60 s timer refreshes in any case
+// time. A 2 s timer gives up on an unanswered request. Notifications refresh at once and a timer refreshes
+// every 60 s, or every 10 s on iPadOS 27 while on external power or identifying the property layout
 // (the fields that hardly change, every tenth time). Charging itself is the DSP firmware's; writes synchronize keyboard attachment and the input current
 // limit on a computer's USB port (ShengBattmgr.c; boot argument usb-sdp-ma, 0 leaves the firmware's limit).
 #include <IOKit/IOLib.h>
@@ -21,6 +22,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -147,9 +149,111 @@ class ShengBattery : public IOPMPowerSource {
     }
 #endif
 
+#if SHENG_IPADOS_CHARGE
+    bool ucsiExplicitDelay = false;
+    uint64_t channelUpMs = 0;
+    uint32_t attachment = 0;
+    int lastOnline = -1;
+    ShengChargeMonitor monitor = {};
+    ShengChargeHistory history = {};
+
+    void retireAttachment() {
+        ++attachment;
+        lastOnline = -1;
+        sheng_charge_reset_progress(&monitor);
+        sheng_charge_auth_reconnect(&auth, chargeNowMs());
+        authTimer->cancelTimeout();
+    }
+
+    void updateCharge(ShengBatterySnapshot &s) {
+        const uint64_t now = chargeNowMs();
+        const int online = reading(BmUsbOnline) ? bm.value[BmUsbOnline] : -1;
+        if (online == 0 || online == 1) {
+            if (lastOnline >= 0 && online != lastOnline) retireAttachment();
+            lastOnline = online;
+        }
+        // The DSP owns the contract. Gate only our serialized host requests.
+        const bool pd = reading(BmPdVerified) && bm.value[BmPdVerified] == 1;
+        const int type = sheng_battmgr_charge_cycle(&bm, &s, &monitor, pd || auth.mark_confirmed, now);
+        auth.abi = bm.abi;
+        sheng_charge_auth_observe(&auth, type != 0, type, now);
+        if (!type) authTimer->cancelTimeout();
+        if (online == 1 && lastExternal != 1) refresh->setTimeoutMS(10000);
+    }
+
+    bool reading(unsigned field) const {return ((bm.valid >> field) & 1u) != 0;}
+
+    void reportCharge(const ShengBatterySnapshot &s) {
+        const auto read = [&](unsigned field, int divisor) {
+            return reading(field) ? bm.value[field] / divisor : INT32_MIN;
+        };
+        const int online = reading(BmUsbOnline) || sheng_battmgr_input_absent(&bm) ? s.external : -1;
+        const int port = s.external ? sheng_battmgr_port(&bm) : 0;
+        const int mah = s.gauges_valid || (reading(BmCharge) && bm.value[BmCharge] >= 0) ? s.raw_mah : INT32_MIN;
+        ShengChargeRow row = {0, 0, (int32_t)attachment, online, port, bm.abi, s.charge_known ? s.percent : INT32_MIN,
+            mah, read(BmCurrent, -1000), read(BmUsbVoltage, 1000), read(BmUsbCurrent, 1000),
+            s.temperature_valid ? s.temperature : INT32_MIN, read(BmInputSuspend, 1), read(BmPdVerified, 1),
+            (int32_t)auth.state, auth.mark_confirmed, (int32_t)sheng_charge_guard(&monitor), s.gauges_valid};
+        static_assert(sizeof(ShengChargeRow) == 72, "ShengChargeHistoryV1 record size");
+        if (sheng_charge_record(&history, &row, chargeNowMs())) {
+            OSData *data = OSData::withBytes(history.rows, sizeof history.rows);
+            if (data) {setProperty("ShengChargeHistoryV1", data); data->release();}
+        }
+        number("ShengChargeCycle", bm.cycles_done);
+        number("ShengChargeAttachment", attachment);
+        number("ShengPortType", port);
+        number("ShengChargeABI", bm.abi);
+        number("ShengChargeGuard", row.guard);
+        number("ShengChargeStalls", monitor.stalls);
+        number("ShengChargeThermalTrips", monitor.thermal_trips);
+        number("ShengChargeBlockedUSB", bm.blocked_limits);
+        number("ShengNoGainSamples", bm.no_gain);
+        number("ShengGaugeValid", row.gauges);
+        number("ShengChargeRawMAH", mah);
+        number("ShengBatteryStatus", read(BmStatus, 1));
+        number("ShengBatteryCurrentMA", row.net_ma);
+        number("ShengBatteryTemp", row.temp);
+        number("ShengUSBInputMV", row.input_mv);
+        number("ShengUSBInputMA", row.input_ma);
+        number("ShengUSBLimitMA", read(BmUsbLimit, 1000));
+        number("ShengInputSuspend", row.suspended);
+        number("ShengPDVerified", row.pd);
+        number("ShengAdvertisedWatts", read(BmPowerMax, 1));
+        number("ShengMiPPSState", row.auth_state);
+        number("ShengMiPPSVerified", row.verified);
+        number("ShengMiPPSResult", auth.result);
+        number("ShengMiPPSGaugeMask", auth.gauge_verified);
+        number("ShengMiPPSMode", chargeAuthEnabled ? 1 : 0);
+        number("ShengMiPPSTimeouts", auth.timeouts);
+        number("ShengMiPPSErrors", auth.errors);
+        const auto diagnostic = [&](unsigned field) {
+            return ((auth.diagnostic_valid >> field) & 1u) ? auth.diagnostic[field] : INT32_MIN;
+        };
+        number("ShengMiPPSHostReady", auth.host_ready);
+        number("ShengMiPPSDiscoverySVID", diagnostic(ChargeAdapterSvid));
+        const int pdo2 = diagnostic(ChargePdo2);
+        number("ShengMiPPSHasPDO2", pdo2 == INT32_MIN ? INT32_MIN : pdo2 != 0);
+        number("ShengPump1OK", diagnostic(ChargePump1Ok));
+        number("ShengPump2OK", diagnostic(ChargePump2Ok));
+        number("ShengPump1MA", diagnostic(ChargePump1Current));
+        number("ShengPump2MA", diagnostic(ChargePump2Current));
+        number("ShengPumpMV", diagnostic(ChargePumpVoltage));
+        number("ShengFastMode", diagnostic(ChargeFastMode));
+    }
+#endif
     bool observeCable() {
+#if SHENG_IPADOS_CHARGE
+        if (ucsiPending) return false; // Status from before a DSP restart is stale.
+#endif
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
+#if SHENG_IPADOS_CHARGE
+        if (sheng_battmgr_connector(&bm, status, !cableKnown, generation != cableGeneration,
+                                    !usbDisconnected && auth.online))
+            retireAttachment();
+        cableKnown = true;
+        cableGeneration = generation;
+#else
         const uint64_t now = chargeNowMs();
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
@@ -164,18 +268,35 @@ class ShengBattery : public IOPMPowerSource {
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
                           real_type >= 6 && real_type <= 8;
         sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
+#endif
         return true;
     }
 
     void ucsiSend(uint32_t n) {
         if (n) sheng_adsp_send(channel, ucsiOut, n);
-        if (qcom_ucsi_polling && qcom_ucsi_polling()) ucsiTimer->setTimeoutMS(20);
+        if ((!SHENG_IPADOS_CHARGE || !ucsiPending) && qcom_ucsi_polling && qcom_ucsi_polling()) ucsiTimer->setTimeoutMS(20);
     }
+#if SHENG_IPADOS_CHARGE
+    void settleUcsi() {
+        if (!ucsiPending) return;
+        const uint32_t left = sheng_ucsi_remaining_ms(ucsiDelayMs, ucsiExplicitDelay, bm.cycles_done != 0,
+                                                       chargeNowMs() - channelUpMs);
+        if (left) {ucsiTimer->setTimeoutMS(left); return;}
+        ucsiPending = false;
+        ucsiTimer->cancelTimeout();
+        ucsiSend(qcom_ucsi_start(ucsiOut));
+    }
+#endif
     static void ucsiTick(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (self && self->wasUp && self->ucsiPending) {
+#if SHENG_IPADOS_CHARGE
+            self->settleUcsi();
+            if (!self->ucsiPending) self->pump();
+#else
             self->ucsiPending = false;
             if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+#endif
             return;
         }
         if (self && self->wasUp && qcom_ucsi_tick) self->ucsiSend(qcom_ucsi_tick(self->ucsiOut));
@@ -204,9 +325,14 @@ class ShengBattery : public IOPMPowerSource {
     }
 
     bool ucsiExplicitlyDisconnected() {
+#if SHENG_IPADOS_CHARGE
+        // AC debounce must not hold a stale charging indication when we supply VBUS.
+        return sheng_battmgr_input_absent(&bm);
+#else
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         return ((status >> 19) & 1u) == 0;
+#endif
     }
 
     static void acDebounceAction(OSObject *owner, IOTimerEventSource *) {
@@ -220,6 +346,10 @@ class ShengBattery : public IOPMPowerSource {
     }
 
     void syncChargeLimit() {
+#if SHENG_IPADOS_CHARGE
+        // Never evaluate an automatic smart_chg transition on a partial refresh.
+        if (bm.abi != ShengAbi734 || bm.mixed_cycle || bm.in_flight) return;
+#endif
         static const char kModeOff[] SHENG_BAT_DC = "off";
         static const char kModeNav[] SHENG_BAT_DC = "nav";
         static const char kModeGlobal[] SHENG_BAT_DC = "global";
@@ -270,6 +400,9 @@ class ShengBattery : public IOPMPowerSource {
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
+#if SHENG_IPADOS_CHARGE
+            if (auth.state == ChargeHostRole && ucsiPending) return;
+#endif
             if (auth.state == ChargeHostRole) {
                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
                 // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
@@ -340,6 +473,10 @@ class ShengBattery : public IOPMPowerSource {
         syncChargeLimit();
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+#if SHENG_IPADOS_CHARGE
+        updateCharge(s);
+        reportCharge(s);
+#endif
         int debouncedExternal = s.external;
         const int debounceState = sheng_battmgr_ac_debounce(
             &acDebounce, s.external_known, s.external,
@@ -376,13 +513,21 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
         if (s.external_known && !acPendingDrop) {
+#if SHENG_IPADOS_CHARGE
+            setIsCharging(s.charging);
+#else
             const bool isCharging = s.status_known ? s.charging : (s.external && s.percent < 100);
             setIsCharging(isCharging);
-            if (s.status_known) flag("FullyCharged", s.fully_charged);
+#endif
+            if (SHENG_IPADOS_CHARGE || s.status_known) flag("FullyCharged", s.fully_charged);
         }
         setAtWarnLevel(s.warn);
         setAtCriticalLevel(s.critical);
+#if SHENG_IPADOS_CHARGE
+        if (s.charge_known) setCurrentCapacity((unsigned)s.percent);
+#else
         setCurrentCapacity((unsigned)s.percent);
+#endif
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
@@ -419,7 +564,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             putNum("CycleCount", s.cycles > 0 ? s.cycles : 0);
             putNum("PermanentFailureStatus", 0);
-            putNum("StateOfCharge", s.percent);
+            if (!SHENG_IPADOS_CHARGE || s.charge_known) putNum("StateOfCharge", s.percent);
             const OSSymbol *key = OSSymbol::withCString("BatteryData");
             if (key) setPSProperty(key, bdata);
             OSSafeReleaseNULL(key);
@@ -529,6 +674,9 @@ class ShengBattery : public IOPMPowerSource {
     void handle(int result) {
         if (result == BmCycleDone) {
             publish();
+#if SHENG_IPADOS_CHARGE
+            settleUcsi();
+#else
             if (!observeCable() && (bm.valid >> BmUsbOnline) & 1) {
                 int type = (bm.valid >> BmUsbAdapter) & 1 ? bm.value[BmUsbAdapter] : 0;
                 if (!type && (bm.valid >> BmUsbType) & 1) type = bm.value[BmUsbType];
@@ -536,6 +684,7 @@ class ShengBattery : public IOPMPowerSource {
                     type = bm.value[BmRealType];
                 sheng_charge_auth_observe(&auth, bm.value[BmUsbOnline], type, chargeNowMs());
             }
+#endif
         }
         pump();
         counters();
@@ -555,6 +704,15 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
+#if SHENG_IPADOS_CHARGE
+                self->ucsiTimer->cancelTimeout();
+                self->refresh->cancelTimeout();
+                self->ucsiPending = false;
+                self->retireAttachment();
+                IOSimpleLockLock(self->ringLock);
+                self->ringHead = self->ringCount = 0;
+                IOSimpleLockUnlock(self->ringLock);
+#endif
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
@@ -573,6 +731,10 @@ class ShengBattery : public IOPMPowerSource {
                 native_battery_stats[0] = self->published ? 4 : 3;
                 uint8_t enable[SHENG_BATTMGR_ENABLE_BYTES];
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
+#if SHENG_IPADOS_CHARGE
+                self->channelUpMs = chargeNowMs();
+                self->bm.awaiting_ucsi = qcom_ucsi_start != nullptr;
+#endif
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
                 if (sheng_dp_altmode_start) {
@@ -581,7 +743,7 @@ class ShengBattery : public IOPMPowerSource {
                 }
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
-                self->refresh->setTimeoutMS(kRefreshMs);
+                self->refresh->setTimeoutMS(SHENG_IPADOS_CHARGE ? 10000 : kRefreshMs);
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
@@ -627,7 +789,8 @@ class ShengBattery : public IOPMPowerSource {
             }
             IOSimpleLockUnlock(self->ringLock);
             if (!length) break;
-            if (qcom_ucsi_receive && length >= 4 && (data[0] | data[1] << 8 | data[2] << 16 | (uint32_t)data[3] << 24) == 32779u) {
+            if (qcom_ucsi_receive && length >= 4 &&
+                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32779u) {
                 self->ucsiSend(qcom_ucsi_receive(data, length, self->ucsiOut));
                 self->observeCable();
                 self->pump();
@@ -676,7 +839,11 @@ class ShengBattery : public IOPMPowerSource {
         self->syncChargeLimit();
         sheng_battmgr_refresh(&self->bm, ++self->refreshes % kSlowEvery == 0);
         self->handle(BmAnswer);
+#if SHENG_IPADOS_CHARGE
+        sender->setTimeoutMS(self->lastExternal == 1 || !self->bm.abi ? 10000 : kRefreshMs);
+#else
         sender->setTimeoutMS(kRefreshMs);
+#endif
     }
     static void authAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
@@ -699,7 +866,12 @@ public:
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t delay = 0;
+#if SHENG_IPADOS_CHARGE
+        ucsiExplicitDelay = PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay);
+        ucsiDelayMs = ucsiExplicitDelay ? (delay > 600 ? 600000u : delay * 1000u) : 1500u;
+#else
         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
+#endif
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);

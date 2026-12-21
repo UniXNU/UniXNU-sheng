@@ -64,6 +64,10 @@ static int equal(const uint8_t *a, const uint8_t *b, unsigned count) {
 static uint32_t request(ShengChargeAuth *a, uint8_t *out, uint32_t opcode, uint32_t property, unsigned bytes) {
     memset(out, 0, SHENG_CHARGE_REQUEST_BYTES);
     put32(out, Owner); put32(out + 4, 1); put32(out + 8, opcode);
+#if SHENG_IPADOS_CHARGE
+    /* Store the actual wire ID so an old-layout response cannot advance the queue. */
+    property = sheng_xm_property(a->abi, property);
+#endif
     put32(out + (bytes == 24 ? 16 : 12), property);
     a->pending = 1; a->opcode = opcode; a->property = property; a->pending_bytes = bytes;
     if (opcode == Get) a->reads++; else a->writes++;
@@ -114,6 +118,14 @@ static void gauge_done(ShengChargeAuth *a, uint64_t now) {
 }
 static void failure(ShengChargeAuth *a, int result, uint64_t now) {
     a->errors++; a->last_result = result;
+#if SHENG_IPADOS_CHARGE
+    if (a->state == ChargeDiagnostics) {
+        /* A truncated optional reading must not restart the entire sweep. */
+        a->diagnostic_valid &= ~(1u << a->diagnostic_cursor);
+        ++a->diagnostic_cursor;
+        return;
+    }
+#endif
     if (a->state >= ChargeGaugeCheck && a->state <= ChargeGaugeMark) {
         if (a->tries < 10) {
             a->retries++; a->state = ChargeGaugeChallenge; a->due_ms = now + FgRetryMs; return;
@@ -127,6 +139,11 @@ static void failure(ShengChargeAuth *a, int result, uint64_t now) {
         a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now; return;
     }
     if (a->state == ChargeReverse || (a->state == ChargeVdmState && a->vdm_command == 8)) {
+#if SHENG_IPADOS_CHARGE
+        /* A failed reverse exchange cannot be reported as a successful PD mark. */
+        a->adapter_verified = 0;
+        a->result = result;
+#endif
         a->state = ChargeCompensation; a->due_ms = now; return;
     }
     if (a->state == ChargeVdmWrite || a->state == ChargeVdmState ||
@@ -156,7 +173,13 @@ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
     const ShengChargeCrypto crypto = a->crypto;
     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
                    property = a->property, bytes = a->pending_bytes;
+#if SHENG_IPADOS_CHARGE
+    const uint8_t abi = a->abi;
+#endif
     sheng_charge_auth_init(a, &crypto);
+#if SHENG_IPADOS_CHARGE
+    a->abi = abi;
+#endif
     a->generation = generation; a->due_ms = now;
     if (pending) {
         a->pending = a->cancelled = 1;
@@ -181,6 +204,9 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
     }
 }
 uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
+#if SHENG_IPADOS_CHARGE
+    if (a->abi != ShengAbi734 && a->abi != ShengAbiOS1) return 0;
+#endif
     if (!a->online || !a->enabled || a->pending) return 0;
     if ((a->state == ChargeDone || a->state == ChargeFailed) &&
         !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
@@ -273,6 +299,11 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         get32(data+8) != a->opcode || get32(data+12) != a->property) return 0;
     if (a->cancelled) {a->pending = a->cancelled = 0; return 1;}
     const int scalar_reply = bytes == 24;
+#if SHENG_IPADOS_CHARGE
+    if (a->pending_bytes == 24 && !scalar_reply) {
+        a->pending = 0; failure(a, -61, now); return 1;
+    }
+#endif
     const int32_t result = scalar_reply ? (int32_t)get32(data+20) : 0;
     if ((!scalar_reply && bytes < 16 + (a->pending_bytes == 52 ? 32u : 16u)) ||
         (a->opcode == Get && a->pending_bytes > 24 && scalar_reply && !result)) {
@@ -336,7 +367,11 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         }
         break;
     case ChargeAdapterCheck:
+#if SHENG_IPADOS_CHARGE
+        if (a->property == sheng_xm_property(a->abi, 0x19)) {
+#else
         if (a->property == 0x19) {
+#endif
             if (!value && a->tries < 5) {
                 a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
                 break;
@@ -416,6 +451,9 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             retry_mipps_or_diag(a, a->result ? a->result : -74, now);
             break;
         }
+#if SHENG_IPADOS_CHARGE
+        a->mark_confirmed = a->adapter_verified && !a->result;
+#endif
         diagnostics(a, a->result);
         break;
     case ChargeDiagnostics:

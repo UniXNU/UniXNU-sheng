@@ -45,6 +45,12 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
     [BmSoh] = {SHENG_BATTMGR_OP_BATTERY_GET, 5, 1},
+#if SHENG_IPADOS_CHARGE
+    [BmOS1Remaining1] = {SHENG_BATTMGR_OP_BOARD_GET, 0x86, 0},
+    [BmOS1Full1] = {SHENG_BATTMGR_OP_BOARD_GET, 0x87, 0},
+    [BmOS1Remaining2] = {SHENG_BATTMGR_OP_BOARD_GET, 0x9e, 0},
+    [BmOS1Full2] = {SHENG_BATTMGR_OP_BOARD_GET, 0x9f, 0},
+#endif
 };
 #define NO_CYCLE 0xff
 
@@ -137,21 +143,102 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
+#if SHENG_IPADOS_CHARGE
+static int reading(const ShengBattmgr *b, unsigned field)
+{
+    return (int)((b->valid >> field) & 1u);
+}
+
+static uint32_t field_property(const ShengBattmgr *b)
+{
+    const uint32_t prop = kFields[b->cursor].property;
+    return kFields[b->cursor].opcode == SHENG_BATTMGR_OP_BOARD_GET ? sheng_xm_property(b->abi, prop) : prop;
+}
+
+/* The two layouts reuse each other's capacity IDs for unrelated properties.
+ * Match both cells against an independent percentage. Use full capacity to
+ * determine the unit even when remaining charge is very low. */
+static int gauge_scale(const ShengBattmgr *b, unsigned first)
+{
+    if (((b->valid >> first) & 15u) != 15u) return 0;
+    const int scale = b->value[first + 1] >= 100000 ? 1000 : 1;
+    for (unsigned i = first; i < first + 4; i += 2) {
+        const int64_t rem = b->value[i], full = b->value[i + 1];
+        if (full < 2000 * scale || full > 7000 * scale || rem <= 0 || rem > full * 105 / 100) return 0;
+        if (reading(b, BmCapacity) && b->value[BmCapacity] >= 0 && b->value[BmCapacity] <= 10000) {
+            const int delta = (int)(rem * 10000 / full) - b->value[BmCapacity];
+            if (delta < -1000 || delta > 1000) return 0;
+        }
+    }
+    return scale;
+}
+
+static void probe_layout(ShengBattmgr *b)
+{
+    unsigned abi = ShengAbiUnknown;
+    const uint64_t both = (UINT64_C(15) << BmGauge1Remaining) | (UINT64_C(15) << BmOS1Remaining1);
+    if ((b->valid & both) == both && reading(b, BmCapacity) &&
+        b->value[BmCapacity] >= 0 && b->value[BmCapacity] <= 10000) {
+        const int v734 = gauge_scale(b, BmGauge1Remaining) != 0;
+        const int os1 = gauge_scale(b, BmOS1Remaining1) != 0;
+        if (v734 != os1) abi = os1 ? ShengAbiOS1 : ShengAbi734;
+    }
+    if (abi && abi == b->candidate) b->abi = (uint8_t)abi;
+    /* Never publish the probe as a mapped sample. Retry uncertain layouts
+     * on the periodic timer instead of continuously restarting the queue. */
+    b->valid &= ~both;
+    if (b->abi || (abi && b->cycles_done == 1)) b->refresh_wanted = 2;
+    b->candidate = (uint8_t)abi;
+}
+
+static int read_field(const ShengBattmgr *b)
+{
+    const unsigned f = b->cursor;
+    if (kFields[f].slow && !b->slow_due) return 0;
+    if (f >= BmOS1Remaining1) return !b->abi;
+    if (f == BmSmartChg) return b->abi == ShengAbi734;
+    if (!b->abi && (f == BmPowerMax || f == BmPdVerified || f == BmSlaveAuthentic || f == BmInputSuspend)) return 0;
+    return 1;
+}
+#else
+static uint32_t field_property(const ShengBattmgr *b) {return kFields[b->cursor].property;}
+#endif
+
+static uint32_t keyboard_property(const ShengBattmgr *b)
+{
+#if SHENG_IPADOS_CHARGE
+    return sheng_xm_property(b->abi, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+#else
+    (void)b;
+    return SHENG_BATTMGR_KEYBOARD_PLUGIN;
+#endif
+}
+
 static void skip_to_wanted(ShengBattmgr *b)
 {
+#if SHENG_IPADOS_CHARGE
+    while (b->cursor < BmFields && !read_field(b)) b->cursor++;
+#else
     while (b->cursor < BmFields && kFields[b->cursor].slow && !b->slow_due) b->cursor++;
+#endif
 }
 
 static void advance(ShengBattmgr *b)
 {
     b->in_flight = 0;
+#if SHENG_IPADOS_CHARGE
+    if (b->mixed_cycle) {b->cursor = BmFields; return;}
+#endif
     b->cursor++;
     skip_to_wanted(b);
 }
 
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 {
-    if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
+    if (b->cursor != NO_CYCLE) {
+        if (!SHENG_IPADOS_CHARGE || b->refresh_wanted != 2) b->refresh_wanted = 1 + (slow != 0);
+        return;
+    }
     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
     b->slow_due = slow || !(b->valid & (UINT64_C(1) << BmFull));
     b->cursor = 0;
@@ -159,20 +246,116 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     skip_to_wanted(b);
 }
 
+#if SHENG_IPADOS_CHARGE
+void sheng_battmgr_cable_changed(ShengBattmgr *b)
+{
+    b->limit_due = b->limit_tries = b->no_gain = 0;
+    b->limit_port = -1;
+    b->candidate = 0;
+    b->mixed_cycle = b->in_flight;
+    if (!b->mixed_cycle) b->cursor = NO_CYCLE;
+    b->refresh_wanted = 0;
+    b->charge_known = 0;
+    b->valid = 0;
+    sheng_battmgr_refresh(b, 1);
+}
+
+/* UCSI CONSTAT: bits 18:16 power operation mode, 19 connected, 20 sourcing.
+ * The first sink report may describe the PD cable already handled at boot. */
+int sheng_battmgr_connector(ShengBattmgr *b, uint32_t status, int first, int generation_changed, int handoff)
+{
+    const int attached = (status >> 19) & 1u;
+    const int source = attached && (status & (1u << 20));
+    const int pd = attached && !source && ((status >> 16) & 7u) == 3;
+    const int changed = first || generation_changed || source != b->sourcing || (!attached) != b->detached;
+    const int retire = changed && !(first && attached && !source && handoff);
+    b->sourcing = (uint8_t)source;
+    b->detached = !attached;
+    b->awaiting_ucsi = 0;
+    if (retire) sheng_battmgr_cable_changed(b);
+    else if (changed || b->ucsi_pd != pd) sheng_battmgr_refresh(b, changed);
+    b->ucsi_pd = (uint8_t)pd;
+    return retire;
+}
+
+/* Any PD indication wins over an obsolete SDP classification. */
+int sheng_battmgr_port(const ShengBattmgr *b)
+{
+    const int real = reading(b, BmRealType) ? b->value[BmRealType] : 0;
+    const int adapter = reading(b, BmUsbAdapter) ? b->value[BmUsbAdapter] : 0;
+    const int usb = reading(b, BmUsbType) ? b->value[BmUsbType] : 0;
+    for (int pd = 8; pd >= 6; --pd)
+        if (real == pd || adapter == pd || usb == pd) return pd;
+    if (b->ucsi_pd) return 6;
+    return real > 0 && real <= 5 ? real : adapter > 0 ? adapter : usb;
+}
+
+static int sink_online(const ShengBattmgr *b)
+{
+    return b->abi && !b->mixed_cycle && !sheng_battmgr_input_absent(b) &&
+           reading(b, BmUsbOnline) && b->value[BmUsbOnline] == 1 &&
+           reading(b, BmInputSuspend) && b->value[BmInputSuspend] == 0;
+}
+
+int sheng_battmgr_charge_cycle(ShengBattmgr *b, ShengBatterySnapshot *s,
+                               ShengChargeMonitor *m, int verified, uint64_t now_ms)
+{
+    const int online = sink_online(b) && reading(b, BmPresent) && b->value[BmPresent] == 1;
+    const int temp_ok = sheng_charge_temperature_ok(m, verified, s->temperature_valid, s->temperature);
+    b->thermal_hold = !temp_ok;
+    const int cap = reading(b, BmCapacity) && b->value[BmCapacity] >= 0 && b->value[BmCapacity] <= 10000
+                  ? b->value[BmCapacity] : -1;
+    const int port = online ? sheng_battmgr_port(b) : 0;
+    if (port != m->port) sheng_charge_reset_progress(m);
+    m->port = port >= 1 && port <= 8 ? (uint8_t)port : 0;
+    const int low = b->value[BmStatus] != 1 || s->current_ma < 300;
+    const int track = m->port && temp_ok && s->status_known && reading(b, BmCurrent) &&
+                      s->charge_known && !s->charge_inhibited && !s->fully_charged && s->percent < 95;
+    sheng_charge_progress(m, now_ms, track, verified, s->gauges_valid ? s->raw_mah : -1, cap, low);
+    if (m->stalled) s->charging = 0;
+    if (!temp_ok || !online || s->charge_inhibited) return 0;
+    return port >= 6 && port <= 8 ? port : 0;
+}
+
+/* Only USB_INPUT_CURR_LIMIT on confirmed computer ports. Recheck at send
+ * time because UCSI may have changed roles after the final property reply. */
+static uint32_t computer_limit(const ShengBattmgr *b, int port)
+{
+    if (!sink_online(b) || b->awaiting_ucsi || (port != 1 && port != 3) ||
+        b->thermal_hold || b->charge_suspended_by_us || b->suspend_wanted == 1 ||
+        !reading(b, BmPresent) || b->value[BmPresent] != 1 ||
+        !reading(b, BmTemperature) || b->value[BmTemperature] <= 0 || b->value[BmTemperature] >= 4400 ||
+        !reading(b, BmPdVerified) || b->value[BmPdVerified] != 0 ||
+        !reading(b, BmUsbAdapter) || b->value[BmUsbAdapter] != port ||
+        !reading(b, BmUsbType) || b->value[BmUsbType] != port ||
+        !reading(b, BmRealType) || (b->value[BmRealType] != 0 && b->value[BmRealType] != port) ||
+        !reading(b, BmUsbLimit) || b->value[BmUsbLimit] <= 0 ||
+        !reading(b, BmUsbMax) || b->value[BmUsbMax] <= 0) return 0;
+    uint32_t limit = port == 1 ? (b->sdp_limit_ua < 900000 ? b->sdp_limit_ua : 900000u) : 1500000u;
+    if ((uint32_t)b->value[BmUsbMax] < limit) limit = (uint32_t)b->value[BmUsbMax];
+    return b->value[BmUsbLimit] < (int32_t)limit - 100000 ? limit : 0;
+}
+#endif
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 || b->suspend_in_flight >= 0) return 0;
-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+#if SHENG_IPADOS_CHARGE
+    const int keyboard_ready = b->abi && !b->mixed_cycle;
+    const int smart_ready = b->abi == ShengAbi734 && !b->mixed_cycle;
+#else
+    const int keyboard_ready = 1, smart_ready = 1;
+#endif
+    if (keyboard_ready && b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
-        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+        put32(out + 16, keyboard_property(b));
         put32(out + 20, (uint32_t)b->keyboard_wanted);
         b->keyboard_in_flight = b->keyboard_wanted;
         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->keyboard_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+    if (smart_ready && b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
         if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
         const uint32_t val = smart_chg_payload(b, b->suspend_wanted);
@@ -186,6 +369,13 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->suspend_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
+#if SHENG_IPADOS_CHARGE
+    if (b->limit_due && (b->limit_port != sheng_battmgr_port(b) ||
+                         b->limit_due != computer_limit(b, b->limit_port))) {
+        b->limit_due = 0;
+        ++b->blocked_limits;
+    }
+#endif
     if (b->limit_due) {
         header(out, SHENG_BATTMGR_OP_USB_SET);
         put32(out + 12, 0);
@@ -199,12 +389,25 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
     header(out, kFields[b->cursor].opcode);
     put32(out + 12, 0);
-    put32(out + 16, kFields[b->cursor].property);
+    put32(out + 16, field_property(b));
     put32(out + 20, 0);
     b->in_flight = 1;
     return SHENG_BATTMGR_REQUEST_BYTES;
 }
 
+#if SHENG_IPADOS_CHARGE
+static void check_limit(ShengBattmgr *b)
+{
+    b->limit_due = 0;
+    if (!reading(b, BmUsbOnline)) return;
+    if (b->value[BmUsbOnline] == 0) {b->limit_port = -1; b->limit_tries = 0; return;}
+    const int port = sheng_battmgr_port(b);
+    const uint32_t limit = computer_limit(b, port);
+    if (!limit) return;
+    if (b->limit_port != port) {b->limit_port = port; b->limit_tries = 0;}
+    if (b->limit_tries < 3) b->limit_due = limit;
+}
+#else
 /* The input current limit a port type gets from the host side: a standard port (SDP 1) the configured value, a charging downstream port
  * (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) are the firmware's own. */
 static uint32_t wanted_limit(const ShengBattmgr *b, int port)
@@ -226,7 +429,7 @@ static void check_limit(ShengBattmgr *b)
     if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
     b->limit_due = want;
 }
-
+#endif
 /* Fails safe to firmware default (XM_PROP_SMART_CHG disabled via two-stage clear) so charging cannot remain wedged. */
 static void smart_chg_fallback_clear(ShengBattmgr *b)
 {
@@ -361,9 +564,31 @@ static int finish(ShengBattmgr *b)
 {
     if (b->cursor == NO_CYCLE || b->cursor < BmFields) return 0;
     b->cursor = NO_CYCLE;
+#if SHENG_IPADOS_CHARGE
+    if (b->mixed_cycle) {
+        /* Drain the retired reply or timeout first, then take a clean sample. */
+        sheng_battmgr_cable_changed(b);
+        return 0;
+    }
+#endif
     b->cycles_done++;
+#if SHENG_IPADOS_CHARGE
+    if (!b->abi) probe_layout(b);
+    else {
+        check_limit(b);
+        if (b->abi == ShengAbi734) check_charge_limit(b);
+    }
+    if (sheng_battmgr_input_absent(b) || (reading(b, BmUsbOnline) && !b->value[BmUsbOnline]) ||
+        (reading(b, BmCurrent) && b->value[BmCurrent] < 0)) {
+        b->no_gain = 0;
+    } else if (reading(b, BmUsbOnline) && reading(b, BmCurrent) &&
+               reading(b, BmStatus) && b->value[BmStatus] == 1) {
+        if (b->no_gain < 3) ++b->no_gain;
+    } else if (b->no_gain < 3) b->no_gain = 0; /* a missing reading cannot clear a confirmed drain */
+#else
     check_limit(b);
     check_charge_limit(b);
+#endif
     if (b->refresh_wanted) {
         const int slow = b->refresh_wanted == 2;
         b->refresh_wanted = 0;
@@ -416,7 +641,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
-        if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+        if (prop == keyboard_property(b)) {
             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
             b->keyboard_result = (int32_t)le32(data + 20);
             if (!b->keyboard_result) {
@@ -481,9 +706,15 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
-    if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
+    if (opcode != kFields[b->cursor].opcode || property != field_property(b)) {b->ignored++; return BmIgnored;}
     b->responses++;
-    if (result) {
+#if SHENG_IPADOS_CHARGE
+    const int invalid = value == 0x80000000u ||
+                        ((b->cursor == BmUsbOnline || b->cursor == BmPresent) && value > 1u);
+#else
+    const int invalid = 0;
+#endif
+    if (result || invalid) {
         b->errors++;
         b->valid &= ~(UINT64_C(1) << b->cursor);
     } else {
@@ -515,36 +746,67 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
 #define V(f) (b->value[(f)])
     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
     s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
+#if SHENG_IPADOS_CHARGE
+    s->external_known = HAS(BmUsbOnline) || sheng_battmgr_input_absent(b);
+    s->status_known = reading(b, BmStatus) && status >= 1 && status <= 4;
+    s->external = HAS(BmUsbOnline) && V(BmUsbOnline) == 1 && !sheng_battmgr_input_absent(b);
+    const int scale = b->abi ? gauge_scale(b, BmGauge1Remaining) : 0;
+    const int gauges = s->gauges_valid = scale != 0;
+#else
     s->external_known = HAS(BmUsbOnline);
     s->status_known = HAS(BmStatus);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
     const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
+#endif
     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
+#if SHENG_IPADOS_CHARGE
+    const int valid_capacity = HAS(BmCapacity) && V(BmCapacity) >= 0 && V(BmCapacity) <= 10000;
+    const int percent = full ? (int)((remaining * 100 + full / 2) / full) : valid_capacity ? (V(BmCapacity) + 50) / 100 : 0;
+    s->percent = percent > 100 ? 100 : percent;
+    s->charge_known = gauges || valid_capacity;
+#else
     int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     s->charge_known = full > 0 || HAS(BmCapacity);
+#endif
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
+#if SHENG_IPADOS_CHARGE
+    s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
+    const int adapter = s->external ? sheng_battmgr_port(b) : 0;
+#else
     s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
     int adapter = 0;
     if (s->external) {
         adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
         if (adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
     }
+#endif
     /* A weak 500 mA SDP computer port with net battery drain is connected externally, not actively charging. */
     const int sdp_net_discharge = s->external && adapter == 1 && HAS(BmCurrent) && s->current_ma < -50;
     const int bypass_holding = s->external && b->charge_suspended_by_us && b->charge_limit_pct > 0 &&
                                s->percent >= (int)b->charge_limit_pct && (!HAS(BmCurrent) || s->current_ma <= 150);
+#if SHENG_IPADOS_CHARGE
+    s->charge_inhibited = bypass_holding || (HAS(BmInputSuspend) && V(BmInputSuspend) == 1);
+    s->fully_charged = s->external && s->present && s->status_known && (status == 4 || (status != 1 && s->percent == 100));
+    s->charging = s->external && reading(b, BmUsbOnline) && s->present && s->status_known && status == 1 &&
+                  HAS(BmCurrent) && !sdp_net_discharge && !s->charge_inhibited && b->no_gain < 3;
+#else
     s->charge_inhibited = bypass_holding;
     s->charging = s->external && status == 1 && !sdp_net_discharge && !bypass_holding;
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
+#endif
     s->warn = s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
-    s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+    s->critical = s->present && s->external_known && !s->external && (!SHENG_IPADOS_CHARGE || s->charge_known) && s->percent <= 2;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
+#if SHENG_IPADOS_CHARGE
+    s->raw_mah = gauges ? (int)(remaining / scale) : HAS(BmCharge) && V(BmCharge) >= 0 ? V(BmCharge) / 1000 : 0;
+#else
     s->raw_mah = gauges && remaining > 0 ? (int)(remaining > 100000 ? remaining / 1000 : remaining)
                                          : HAS(BmCharge) ? V(BmCharge) / 1000 : 0;
+#endif
     s->full_mah = HAS(BmFull) ? V(BmFull) / 1000 : 0;
     s->design_mah = HAS(BmDesign) ? V(BmDesign) / 1000 : 0;
     s->cycles = HAS(BmCycles) ? V(BmCycles) : 0;
