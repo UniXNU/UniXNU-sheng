@@ -969,10 +969,18 @@ static void touchThread(void *, wait_result_t) {
                 if (!healthy) {
                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
                     native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
-                    continue;
+                    // Clear any stale TLMM IRQ latch from firmware reload; if the rising-edge
+                    // IRQ line is already asserted, queue a frame read so the loop cannot stall.
+                    if (gTouchPin) {
+                        gTouchPin[0xc / 4] = 0;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+                    if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
+                    appliedResponse = appliedCharger = -1;
+                } else {
+                    native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+                    appliedResponse = appliedCharger = -1;
                 }
-                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
-                appliedResponse = appliedCharger = -1;
             }
             const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());
             if (lidAction == TouchLidLift) {
