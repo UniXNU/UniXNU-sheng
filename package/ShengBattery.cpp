@@ -168,7 +168,7 @@ class ShengBattery : public IOPMPowerSource {
     bool ovpBootTried = false, ovpTimerArmed = false;
     int lastUsbOnlineForOvp = -1;
     uint32_t ovpLastCableGen = 0, kbdRearmCableGen = 0;
-    bool dpSwapArmed = false;
+    bool dpSwapEnabled = false, dpSwapArmed = false;
     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
     uint64_t channelUpMs = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -231,7 +231,7 @@ class ShengBattery : public IOPMPowerSource {
     static void panAction(OSObject *owner, IOTimerEventSource *sender) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp || !self->channel || !sheng_dp_altmode_start) return;
-        if (sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
+        if (self->panAttempts > 0 && sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
             self->panAcked = true;
             return;
         }
@@ -295,7 +295,7 @@ class ShengBattery : public IOPMPowerSource {
         return enumerated;
     }
     void scheduleDpRoleSwap(uint32_t gen, uint32_t status) {
-        if (!dpSwapTimer || !qcom_ucsi_request_data_host || !panAcked) return;
+        if (!dpSwapEnabled || !dpSwapTimer || !qcom_ucsi_request_data_host || !panAcked) return;
         const bool connected = ((status >> 19) & 1u) != 0u;
         const uint32_t opmode = (status >> 16) & 7u;
         const bool altmode = ((status >> 22) & 1u) != 0u;
@@ -317,7 +317,7 @@ class ShengBattery : public IOPMPowerSource {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self) return;
         self->dpSwapArmed = false;
-        if (!self->wasUp || !self->panAcked || !qcom_ucsi_connection || !qcom_ucsi_request_data_host) return;
+        if (!self->dpSwapEnabled || !self->wasUp || !self->panAcked || !qcom_ucsi_connection || !qcom_ucsi_request_data_host) return;
         if (&sheng_dp_is_active && sheng_dp_is_active()) return;
         uint32_t gen = 0, status = 0;
         if (!qcom_ucsi_connection(&gen, &status)) return;
@@ -346,16 +346,17 @@ class ShengBattery : public IOPMPowerSource {
         const int curOnline = bm.value[BmUsbOnline] != 0 ? 1 : 0;
         const bool justUnplugged = (lastUsbOnlineForOvp == 1 && curOnline == 0);
         lastUsbOnlineForOvp = curOnline;
-        if (curOnline != 0 || bm.keyboard_acked != 1 || bm.ovp_stage != 0u || bm.ovp_in_flight >= 0) return;
+        if (curOnline != 0 || bm.ovp_stage != 0u || bm.ovp_in_flight >= 0) return;
         if (!((bm.valid >> BmUsbVoltage) & 1u)) return;
         const int32_t uv = bm.value[BmUsbVoltage];
-        if (justUnplugged && uv < 2000000) {
+        const bool kbdAttached = (bm.keyboard_acked == 1);
+        if (kbdAttached && justUnplugged && uv < 2000000) {
             sheng_battmgr_request_ovp_recover(&bm);
             IOLog("sheng battery: usb unplug with keyboard attached -> 1-shot OVPGATE unlatch\n");
             return;
         }
         const uint64_t now = chargeNowMs();
-        if (!ovpBootTried && channelUpMs && uv < 2000000) {
+        if (kbdAttached && !ovpBootTried && channelUpMs && uv < 2000000) {
             if (now < channelUpMs + kOvpBootSettleMs) {
                 if (ovpTimer && !ovpTimerArmed) {
                     ovpTimerArmed = true;
@@ -373,9 +374,9 @@ class ShengBattery : public IOPMPowerSource {
             if (uv < 2000000 && gen != ovpLastCableGen) {
                 ovpLastCableGen = gen;
                 sheng_battmgr_request_ovp_recover(&bm);
-                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot OVPGATE unlatch (gen=%u)\n",
-                      uv / 1000, gen);
-            } else if (uv >= 3500000 && gen != kbdRearmCableGen) {
+                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot OVPGATE unlatch (gen=%u kbd=%d)\n",
+                      uv / 1000, gen, kbdAttached ? 1 : 0);
+            } else if (kbdAttached && uv >= 3500000 && gen != kbdRearmCableGen) {
                 kbdRearmCableGen = gen;
                 sheng_battmgr_request_kbd_rearm(&bm);
                 IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot keyboard 0xe4 rearm (gen=%u)\n",
@@ -1090,7 +1091,7 @@ class ShengBattery : public IOPMPowerSource {
                 self->panAttempts = 0;
                 self->panTimer->setTimeoutMS(20);
             }
-            if (self->wasUp && self->dpSwapTimer) {
+            if (self->wasUp && self->dpSwapEnabled && self->dpSwapTimer) {
                 self->dpSwapSentGen = 0;
                 self->dpSwapRetries = 0;
                 self->dpSwapArmed = true;
@@ -1201,6 +1202,8 @@ public:
         sdpLimit = bm.sdp_limit_ua;
         uint32_t delay = 0;
         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
+        uint32_t dpUor = 0;
+        if (PE_parse_boot_argn("dp-uor", &dpUor, sizeof dpUor)) dpSwapEnabled = dpUor != 0;
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);

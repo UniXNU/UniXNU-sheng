@@ -1278,8 +1278,8 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
-reference = "drivers/QcomDwc3"
-result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (feat/dp-ucsi-xhci): merges xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
+reference = "https://github.com/UniXNU/QcomDwc3/commit/9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8"
+result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (merged to QcomDwc3 main): combines xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
 
 [[area.evidence]]
 kind = "source"
@@ -1505,7 +1505,7 @@ result = "On live sheng 8GB with powered USB-C monitor, UCSI reported stat=0x202
 
 [[area.evidence]]
 kind = "host"
-reference = "drivers/QcomDwc3"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/1d1ee953b9f8b22c98e9dbf1ae4a00043dcdc594"
 revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out"
 result = "Updated drivers/QcomDwc3 to 1d1ee95 (fix/ucsi-busy-recovery): added 1 s CCI_BUSY polling grace window before UCSI 6.5.2 CANCEL, bounded 3x PPM_RESET auto-recovery on command timeout, automatic revival from kUcsiFailed on incoming kUcsiOpNotify, and kUcsiFailed fallback in cableChanged(); prevents transient CCI_BUSY during SET_UOR(DFP) from wedging hotplug UCSI. Host ASan/UBSan tests PASS."
@@ -1724,6 +1724,11 @@ reference = "https://github.com/rponeawa/UniXNU-sheng/blob/0e2df15070b32c41c024a
 command = "python3 scripts/run-sheng-charge-test.py --serial SERIAL --reader sheng-linux-charge.img --out CAPTURE --snapshot"
 revision = "4aac3f6d8eda279a9a24a135f4aa47ffcc13c10a"
 result = "Linux 7.3.4: SDAM bootloader reason write/readback passed, ADSP started, qcom_battmgr properties returned and fastboot returned after 22.4 s. The connected PC was CDP, 5.181 V, 0.144 A, 0.9 A input limit; battery 73 percent at 23.4 C, both charge-pump chip_ok values 1. The host reconnected its shell once while the RAM job continued."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengBattery.cpp"
+result = "Gated automatic UCSI SET_UOR(DFP) behind boot-arg dp-uor=1 (default off) so non-DP cables do not trigger repeated CCI_BUSY/PPM_RESET cycles, allowed manual kern.unixnu_dp_ctrl=1 PAN re-enable to resend ALTMODE_PAN_EN, and removed the keyboard-attached gate from one-shot 0xda SC8581 OVPGATE unlatch when UCSI reports connected with usb=0 and mv<2000."
 
 [[area.evidence]]
 kind = "source"
