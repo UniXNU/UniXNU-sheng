@@ -630,6 +630,13 @@ revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
 result = "Fixed ShengFastRpc low-DRAM DMA via IODeviceMemory::withRange + WriteCombine (0xd0020000/0xd0030000) and shared SmmuBypass bank for {0x1003,0x1083,0x1063}, and added native macOS IOHIDEventService ALS publisher (ShengAlsHidCore.h, ShengAlsHidService.cpp, gen-hid-event-service-abi.py, hid-event-service-26C5035r.json, staged IOHIDEventTypes.h ABI header, -Oz) with ShengAls kernel-loop handoff to CoreBrightness; verified green in CI 50934904476."
 
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengAlsHidService.cpp"
+revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
+command = "fastboot boot ci-51027095063/boot-8gb.img && ssh sysctl -n kern.unixnu_als_diag && ioreg -r -c ShengAlsHidService && log show WindowServer commitBrightness"
+result = "Deferred CurrentLux publication until the first live QSH sample and verified end-to-end auto-brightness on sheng 8GB: als st=6 rx=21 err=0 smp=8 mlux=64000, als-hid in=8 tx=8 cp=7 lux=64 CurrentLux=64, WindowServer commitBrightness ambient lux=62 -> sdr=81.42 nits (DBV 1449..1452), smooth shading/brightening transitions confirmed live."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1584,6 +1591,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py"
 result = "Raised QcomQrtr MAX_PACKET to 1200u, QCOM_QRTR_MAX_LOCAL to 12u, AdspProbe kClients to 5, IPCRTR intent_size to 1200, and added qcom_qrtr_set_data_hook() for TFTP session ports 0x2040..0x2047; all ASan/UBSan suites PASS."
 
+[[area.evidence]]
+kind = "device"
+reference = "package/QcomQrtr.c"
+revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
+command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py && fastboot boot ci-51027095063/boot-8gb.img && ssh sysctl -n kern.unixnu_als_diag"
+result = "Fixed QCOM_QRTR_RESUME_TX payload to acknowledge the destination endpoint (dst_node, dst_port) instead of (src_node, src_port), skipped NEW_SERVER announcement for service=0 client ports, added broadcast NEW_SERVER and QCOM_QRTR_NEW_LOOKUP re-announcement, and expanded AdspProbe kQueue from 8 to 32 to avoid startup NEW_SERVER burst refusals. Verified live on sheng 8GB (qrtr rx=43 data=30 res=5, als st=6 rx=21 smp=8); QRTR (44 checks) and QSH ALS (192 checks) PASS under ASan/UBSan."
+
 [[area]]
 id = "power"
 status = "implemented"
@@ -2435,6 +2449,13 @@ reference = "package/BootDiagExport.c"
 revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-aks-diag-export-host.py"
 result = "Extended kern.unixnu_als_diag with als-hid counters (native_als_hid_stats[8]) and expanded qsh_als_host.c (159 checks) and sensors_fastrpc_host.c (167 checks) with ShengAlsHidCore, ShengAls-to-HID handoff, and shared SmmuBypass bank regressions; all host suites PASS."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/BootDiagExport.c"
+revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
+command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
+result = "Extended read-only kern.unixnu_als_diag with als-ev, als-pkt, fastrpc-miss, and qrtr res (RESUME_TX count) using a heap-allocated 2304 B buffer; verified live on sheng 8GB (CI 51027095063) and all host suites PASS."
 
 [[area]]
 id = "arm64e-os"
