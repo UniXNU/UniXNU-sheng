@@ -446,6 +446,99 @@ static void test_phase3_dpu_pipeline_plan(void)
     CHECK(sheng_dp_dpu_plan_mode(&bad, &plan) == 0);
 }
 
+static void test_phase3_ubwc_sspp_encoding(void)
+{
+    // 1. Fetch config HBB encoding strictly matches ShengDpu9Backend encodeMainlineFetchConfig()
+    CHECK(sheng_dp_ubwc_fetch_config(14u) == (0x87u | (1u << 18)));
+    CHECK(sheng_dp_ubwc_fetch_config(15u) == (0x87u | (2u << 18)));
+    CHECK(sheng_dp_ubwc_fetch_config(16u) == (0x87u | (3u << 18)));
+    CHECK(sheng_dp_ubwc_fetch_config(0u)  == (0x87u | (3u << 18))); // fallback hbb=16
+
+    // 2. Coverage validation for 1920x1080, 2560x1440, 3840x2160 UBWC 4.0 surfaces
+    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u, 128u, 1920u, 1080u) == 1);
+    CHECK(sheng_dp_ubwc_covers(14839808u, 94208u, 10240u, 256u, 2560u, 1440u) == 1);
+    CHECK(sheng_dp_ubwc_covers(33316864u, 139264u, 15360u, 256u, 3840u, 2160u) == 1);
+    // Reject bad alignment, insufficient size, or > 64 MiB
+    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u + 64u, 128u, 1920u, 1080u) == 0); // pixel_pitch % 256 != 0
+    CHECK(sheng_dp_ubwc_covers(8392704u, 36864u, 7680u, 120u, 1920u, 1080u) == 0);       // flag_pitch % 64 != 0
+    CHECK(sheng_dp_ubwc_covers(8392704u, 4096u + 512u, 7680u, 128u, 1920u, 1080u) == 0); // offset % 4096 != 0
+    CHECK(sheng_dp_ubwc_covers(36864u + 7680u * 1079u, 36864u, 7680u, 128u, 1920u, 1080u) == 0); // short pixel plane
+    CHECK(sheng_dp_ubwc_covers(8392704u, 32768u, 7680u, 128u, 1920u, 1080u) == 0);       // 32768/128=256 < 270 flag rows
+    CHECK(sheng_dp_ubwc_covers((64u << 20) + 4096u, 139264u, 15360u, 256u, 3840u, 2160u) == 0);
+
+    // 3. Single-LM 1920x1080 UBWC 4.0 SSPP registers match internal ShengDpu9Backend bit-for-bit
+    struct ShengDpUbwc uFhd = {1u, 36864u, 7680u, 128u, 8392704u};
+    struct ShengDpSsppFrameRegs r;
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
+                                      0x40000000u, 7680u, 0, &uFhd, 15u, 0x87u, &r) == 1);
+    CHECK(r.ubwc_active == 1u);
+    CHECK(r.src_size == ((1080u << 16) | 1920u));
+    CHECK(r.src_img_size == ((1080u << 16) | 1920u));
+    CHECK(r.src_xy == 0u && r.out_xy == 0u);
+    CHECK(r.src0_addr == 0x40000000u + 36864u);
+    CHECK(r.src1_addr == 0u);
+    CHECK(r.src2_addr == 0x40000000u);
+    CHECK(r.src3_addr == 0u);
+    CHECK(r.ystride0 == 7680u && r.ystride1 == 128u);
+    CHECK(r.src_format == 0x800237ffu);
+    CHECK(r.unpack_pattern == 0x03010002u);
+    CHECK(r.ubwc_static_ctrl == (1u << 30));
+    CHECK(r.fetch_config == (0x87u | (2u << 18)));
+    CHECK(r.op_mode == (SHENG_DPU_OP_BWC_EN | SHENG_DPU_OP_PE_OVERRIDE));
+    CHECK(r.pe_req_size == ((1080u << 16) | 1920u));
+
+    // 4. Dual-LM 3840x2160 UBWC 4.0 split (DMA4 left + DMA5 right): both carry full SRC_IMG_SIZE and same plane bases
+    struct ShengDpUbwc u4k = {1u, 139264u, 15360u, 256u, 33316864u};
+    struct ShengDpSsppFrameRegs rL, rR;
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 2160u, 3840u, 2160u,
+                                      0x50000000u, 15360u, 0, &u4k, 16u, 0x87u, &rL) == 1);
+    CHECK(sheng_dp_compute_sspp_frame(1920u, 1920u, 1920u, 2160u, 3840u, 2160u,
+                                      0x50000000u, 15360u, 0, &u4k, 16u, 0x87u, &rR) == 1);
+    CHECK(rL.src_size == ((2160u << 16) | 1920u) && rR.src_size == ((2160u << 16) | 1920u));
+    CHECK(rL.src_img_size == ((2160u << 16) | 3840u) && rR.src_img_size == ((2160u << 16) | 3840u));
+    CHECK(rL.src_xy == 0u && rL.out_xy == 0u);
+    CHECK(rR.src_xy == 1920u && rR.out_xy == 1920u);
+    CHECK(rL.src0_addr == 0x50000000u + 139264u && rR.src0_addr == 0x50000000u + 139264u);
+    CHECK(rL.src2_addr == 0x50000000u && rR.src2_addr == 0x50000000u);
+    CHECK(rL.fetch_config == (0x87u | (3u << 18)) && rR.fetch_config == (0x87u | (3u << 18)));
+
+    // 5. Reject zero IOVA or bad UBWC descriptor cleanly
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
+                                      0u, 7680u, 0, &uFhd, 16u, 0x87u, &r) == 0);
+    struct ShengDpUbwc uBad = uFhd;
+    uBad.pixel_pitch = 1024u;
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
+                                      0x40000000u, 7680u, 0, &uBad, 16u, 0x87u, &r) == 0);
+
+    // 6. Solid-black and linear transitions clear UBWC state and HBB bits
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
+                                      0x40000000u, 7680u, 1, &uFhd, 16u, 0x87u | (3u << 18), &r) == 1);
+    CHECK(r.ubwc_active == 0u && r.ubwc_static_ctrl == 0u && r.ystride1 == 0u && r.src2_addr == 0u);
+    CHECK(r.src_format == SHENG_DPU_FMT_BGRA8888 && r.unpack_pattern == SHENG_DPU_UNPACK_BGRA);
+    CHECK(r.op_mode == (SHENG_DPU_OP_PE_OVERRIDE | SHENG_DPU_OP_SOLID_FILL));
+    CHECK(r.fetch_config == 0x87u);
+
+    CHECK(sheng_dp_compute_sspp_frame(0u, 0u, 1920u, 1080u, 1920u, 1080u,
+                                      0x40000000u, 7680u, 0, NULL, 16u, 0x87u, &r) == 1);
+    CHECK(r.ubwc_active == 0u && r.src0_addr == 0x40000000u && r.ystride0 == 7680u);
+    CHECK(r.op_mode == SHENG_DPU_OP_PE_OVERRIDE && r.ubwc_static_ctrl == 0u && r.fetch_config == 0x87u);
+
+    // 7. Status formatter prints external UBWC telemetry
+    struct ShengDpStatusSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.enabled = 1u;
+    snap.dp_level = 3u;
+    snap.dpu_active = 1u;
+    snap.dpu_dual = 1u;
+    snap.dpu_ubwc_active = 1u;
+    snap.dpu_flips = 42u;
+    snap.dpu_ubwc_flips = 40u;
+    snap.dpu_ubwc_errors = 0u;
+    char buf[512];
+    CHECK(sheng_dp_format_status(buf, sizeof(buf), &snap) > 0u);
+    CHECK(strstr(buf, "dpu active=1 dual=1 ubwc=1 flips=42 uflips=40 uerr=0(0)") != NULL);
+}
+
 int main(void)
 {
     test_altmode_wire();
@@ -453,6 +546,7 @@ int main(void)
     test_dpcd_and_edid();
     test_phase2_link_math_and_training();
     test_phase3_dpu_pipeline_plan();
+    test_phase3_ubwc_sspp_encoding();
     printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
     return 0;
 }

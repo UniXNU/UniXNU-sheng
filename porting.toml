@@ -182,6 +182,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
 command = "python3 tomllib check on board.toml && python3 scripts/check-sensors-fastrpc-host.py"
 result = "Expanded owned_memory_outside_reserved from 0xd0000000:0x11000 to 0xd0000000:0x70000 (16 KiB-aligned within the 76.94 MiB conventional low-DRAM gap 0xd0000000..0xd4d00000) to provide dedicated <4 GiB DMA windows for ShengFastRpc metadata (0xd0020000, 16 KiB) and listener heap (0xd0030000, 256 KiB)."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib kernel_args length check (930 bytes < 1000)"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 B < 1000 B) for USB-C DisplayPort Alt-Mode external display with DPU 9.0 UBWC 4.0 and INTF_0 VSync IRQ; host-verified only, awaiting on-device external monitor verification."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -636,6 +643,13 @@ reference = "package/ShengAlsHidService.cpp"
 revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
 command = "fastboot boot ci-51027095063/boot-8gb.img && ssh sysctl -n kern.unixnu_als_diag && ioreg -r -c ShengAlsHidService && log show WindowServer commitBrightness"
 result = "Deferred CurrentLux publication until the first live QSH sample and verified end-to-end auto-brightness on sheng 8GB: als st=6 rx=21 err=0 smp=8 mlux=64000, als-hid in=8 tx=8 cp=7 lux=64 CurrentLux=64, WindowServer commitBrightness ambient lux=62 -> sdr=81.42 nits (DBV 1449..1452), smooth shading/brightening transitions confirmed live."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Implemented external DisplayPort DPU 9.0 UBWC 4.0 direct scanout on DMA4/DMA5 strictly aligned with internal ShengDpu9Backend: exported native_dpu_ubwc_hbb(), added pure-C UBWC coverage/SSPP encoder (SRC_IMG_SIZE, SRC0/SRC2 flag+pixel planes, YSTRIDE0/1, WZYX unpack, UBWC_STATIC_CTRL RGB 4.0, FETCH_CONFIG HBB, SW_PIX_EXT, W1C error observation/clear, clean linear reset on stop/transition) in ShengDpCore.h and ShengDp.cpp, wired UBWC companion lookup/staleness/lifetime and DPU scanout slot 4..6 registration in ShengExternalDisplay.cpp, and enabled dp=3 in macOS board.toml. All host ASan/UBSan tests PASS (sheng_dp_core_host 258 checks C11+C++17, sheng_dpu9_backend_host PASS, 160 IOLog checks PASS); awaiting on-device verification."
 
 [[area]]
 id = "input"
@@ -1420,6 +1434,13 @@ revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
 command = "python3 tomllib check on board.toml && python3 -m py_compile scripts/build-gop-legacy-display-27.py"
 result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 and added ShengAlsHidService build rules in build-gop-legacy-display-27.py; USB stacks unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for USB-C DisplayPort Alt-Mode (PMIC GLINK owner 32780, FSA4480/PS5169/QMP combo mux coordination); USB host/device stacks remain unchanged when no DP Alt-Mode sink is attached."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2119,6 +2140,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
 command = "python3 tomllib check on board.toml"
 result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 in board.toml for FastRPC low-DRAM buffers; packaging layout and CI defaults unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for external DisplayPort UBWC 4.0 scanout; iPadOS overrides and packaging layout unchanged."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2473,6 +2501,13 @@ reference = "package/BootDiagExport.c"
 revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
 result = "Extended read-only kern.unixnu_als_diag with als-ev, als-pkt, fastrpc-miss, and qrtr res (RESUME_TX count) using a heap-allocated 2304 B buffer; verified live on sheng 8GB (CI 51027095063) and all host suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/sheng_dp_core_host.c"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Expanded sheng_dp_core_host.c (258 checks C11+C++17), sheng_dpu9_backend_host.cpp, and check-sheng-dp-host.py to cover external DP UBWC 4.0 SSPP encoding (single/dual-LM), HBB fetch config, coverage bounds, scanout slots 4..6, and dp_status UBWC telemetry (ubwc/uflips/uerr); all ASan/UBSan suites PASS."
 
 [[area]]
 id = "arm64e-os"

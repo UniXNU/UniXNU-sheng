@@ -282,6 +282,48 @@ enum ShengPs5169Mode {
 #define SHENG_DPU_FLUSH_PERIPH          (1u << 30)
 #define SHENG_DPU_FLUSH_INTF            (1u << 31)
 
+// SM8550 DPU 9.0 SSPP (DMA4/DMA5) register offsets & UBWC 4.0 bitfields
+// (strictly aligned with ShengDpu9Backend.cpp and mainline dpu_hw_sspp.c).
+#define SHENG_DPU_SSPP_SRC_SIZE          0x000u
+#define SHENG_DPU_SSPP_SRC_IMG_SIZE      0x004u
+#define SHENG_DPU_SSPP_SRC_XY            0x008u
+#define SHENG_DPU_SSPP_OUT_SIZE          0x00cu
+#define SHENG_DPU_SSPP_OUT_XY            0x010u
+#define SHENG_DPU_SSPP_SRC0_ADDR         0x014u
+#define SHENG_DPU_SSPP_SRC1_ADDR         0x018u
+#define SHENG_DPU_SSPP_SRC2_ADDR         0x01cu
+#define SHENG_DPU_SSPP_SRC3_ADDR         0x020u
+#define SHENG_DPU_SSPP_SRC_YSTRIDE0      0x024u
+#define SHENG_DPU_SSPP_SRC_YSTRIDE1      0x028u
+#define SHENG_DPU_SSPP_SRC_FORMAT        0x030u
+#define SHENG_DPU_SSPP_SRC_UNPACK_PAT    0x034u
+#define SHENG_DPU_SSPP_SRC_OP_MODE       0x038u
+#define SHENG_DPU_SSPP_SRC_CONST_COLOR   0x03cu
+#define SHENG_DPU_SSPP_UBWC_STATIC_CTRL  0x044u
+#define SHENG_DPU_SSPP_FETCH_CONFIG      0x048u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_LR  0x100u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_TB  0x104u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C0_REQ 0x108u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_LR  0x110u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_TB  0x114u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C1_REQ 0x118u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_LR  0x120u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_TB  0x124u
+#define SHENG_DPU_SSPP_SW_PIX_EXT_C3_REQ 0x128u
+#define SHENG_DPU_SSPP_UBWC_ERROR_STATUS 0x138u
+
+#define SHENG_DPU_FETCH_CFG_RESET        0x00000087u
+#define SHENG_DPU_OP_BWC_EN              (1u << 0)
+#define SHENG_DPU_OP_SOLID_FILL          (1u << 22)
+#define SHENG_DPU_OP_PE_OVERRIDE         (1u << 31)
+#define SHENG_DPU_FMT_BGRA8888           0x000237ffu
+#define SHENG_DPU_FMT_UBWC_FETCH         (2u << 30)
+#define SHENG_DPU_UNPACK_BGRA            0x03020001u
+#define SHENG_DPU_UNPACK_UBWC_WZYX       0x03010002u
+#define SHENG_DPU_UBWC_STATIC_RGB40      (1u << 30)
+#define SHENG_DPU_UBWC_ERR_CLEAR         (1u << 31)
+#define SHENG_DPU_UBWC_DEFAULT_HBB       16u
+
 // ---- Structures ----
 
 enum ShengDpAltDecodeResult {
@@ -392,6 +434,36 @@ struct ShengDpDpuPlan {
     uint32_t ctl_flush_flip;
 };
 
+struct ShengDpUbwc {
+    uint8_t  active;
+    uint32_t pixel_offset;
+    uint32_t pixel_pitch;
+    uint32_t flag_pitch;
+    uint32_t total_bytes;
+};
+
+struct ShengDpSsppFrameRegs {
+    uint32_t src_size;
+    uint32_t src_img_size;
+    uint32_t src_xy;
+    uint32_t out_size;
+    uint32_t out_xy;
+    uint32_t src0_addr;
+    uint32_t src1_addr;
+    uint32_t src2_addr;
+    uint32_t src3_addr;
+    uint32_t ystride0;
+    uint32_t ystride1;
+    uint32_t src_format;
+    uint32_t unpack_pattern;
+    uint32_t op_mode;
+    uint32_t const_color;
+    uint32_t ubwc_static_ctrl;
+    uint32_t fetch_config;
+    uint32_t pe_req_size;
+    uint8_t  ubwc_active;
+};
+
 struct ShengDpStatusSnapshot {
     uint8_t  enabled;
     uint8_t  dp_level;       // boot-arg dp=<1|2|3>
@@ -445,7 +517,11 @@ struct ShengDpStatusSnapshot {
     // Phase 3: DPU 9.0 INTF_0 scanout telemetry
     uint8_t  dpu_active;
     uint8_t  dpu_dual;
+    uint8_t  dpu_ubwc_active;
     uint32_t dpu_flips;
+    uint32_t dpu_ubwc_flips;
+    uint32_t dpu_ubwc_errors;
+    uint32_t dpu_ubwc_last_err;
     uint32_t dpu_frames;
     uint32_t ext_vblanks;
     uint32_t ext_underruns;
@@ -1276,6 +1352,89 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
     return 1;
 }
 
+static inline int sheng_dp_ubwc_covers(uint32_t total_bytes, uint32_t pixel_offset,
+                                       uint32_t pixel_pitch, uint32_t flag_pitch,
+                                       uint32_t width, uint32_t height)
+{
+    if (!width || !height) return 0;
+    if (!total_bytes || total_bytes > (64u << 20)) return 0;
+    if (pixel_offset < 4096u || pixel_offset >= total_bytes || (pixel_offset & 4095u) != 0u) return 0;
+    if (!pixel_pitch || pixel_pitch > 0xffffu || (pixel_pitch & 255u) != 0u) return 0;
+    if (!flag_pitch || flag_pitch > 0xffffu || (flag_pitch & 63u) != 0u) return 0;
+    if (width > pixel_pitch / 4u) return 0;
+    if (height > (total_bytes - pixel_offset) / pixel_pitch) return 0;
+    if ((width + 15u) / 16u > flag_pitch) return 0;
+    if ((height + 3u) / 4u > pixel_offset / flag_pitch) return 0;
+    return 1;
+}
+
+static inline uint32_t sheng_dp_ubwc_fetch_config(uint32_t hbb)
+{
+    const uint32_t hbb_enc = (hbb >= 13u && hbb <= 20u) ? (hbb - 13u) : 3u;
+    return SHENG_DPU_FETCH_CFG_RESET | (hbb_enc << 18);
+}
+
+static inline int sheng_dp_compute_sspp_frame(uint32_t sx, uint32_t out_x,
+                                              uint32_t sw, uint32_t sh,
+                                              uint32_t full_w, uint32_t full_h,
+                                              uint32_t iova, uint32_t stride,
+                                              int solid_black,
+                                              const struct ShengDpUbwc *ubwc,
+                                              uint32_t hbb,
+                                              uint32_t linear_fetch_cfg,
+                                              struct ShengDpSsppFrameRegs *out)
+{
+    if (!out || !sw || !sh || !full_w || !full_h) return 0;
+    if (sx > full_w || sw > full_w - sx || sh > full_h) return 0;
+    memset(out, 0, sizeof(*out));
+
+    const uint32_t slice_sz = (sh << 16) | sw;
+    const uint32_t img_sz   = (full_h << 16) | full_w;
+    out->src_size     = slice_sz;
+    out->src_img_size = img_sz;
+    out->src_xy       = sx;
+    out->out_size     = slice_sz;
+    out->out_xy       = out_x;
+    out->pe_req_size  = slice_sz;
+    out->const_color  = 0u;
+
+    if (!solid_black && ubwc && ubwc->active) {
+        if (!iova || !sheng_dp_ubwc_covers(ubwc->total_bytes, ubwc->pixel_offset,
+                                           ubwc->pixel_pitch, ubwc->flag_pitch,
+                                           full_w, full_h)) {
+            return 0;
+        }
+        out->src0_addr        = iova + ubwc->pixel_offset;
+        out->src1_addr        = 0u;
+        out->src2_addr        = iova;
+        out->src3_addr        = 0u;
+        out->ystride0         = ubwc->pixel_pitch;
+        out->ystride1         = ubwc->flag_pitch;
+        out->src_format       = SHENG_DPU_FMT_BGRA8888 | SHENG_DPU_FMT_UBWC_FETCH;
+        out->unpack_pattern   = SHENG_DPU_UNPACK_UBWC_WZYX;
+        out->op_mode          = SHENG_DPU_OP_BWC_EN | SHENG_DPU_OP_PE_OVERRIDE;
+        out->ubwc_static_ctrl = SHENG_DPU_UBWC_STATIC_RGB40;
+        out->fetch_config     = sheng_dp_ubwc_fetch_config(hbb);
+        out->ubwc_active      = 1u;
+        return 1;
+    }
+
+    const uint32_t base_fetch = linear_fetch_cfg ? (linear_fetch_cfg & ~(7u << 18)) : SHENG_DPU_FETCH_CFG_RESET;
+    out->src0_addr        = iova;
+    out->src1_addr        = 0u;
+    out->src2_addr        = 0u;
+    out->src3_addr        = 0u;
+    out->ystride0         = stride;
+    out->ystride1         = 0u;
+    out->src_format       = SHENG_DPU_FMT_BGRA8888;
+    out->unpack_pattern   = SHENG_DPU_UNPACK_BGRA;
+    out->op_mode          = solid_black ? (SHENG_DPU_OP_PE_OVERRIDE | SHENG_DPU_OP_SOLID_FILL) : SHENG_DPU_OP_PE_OVERRIDE;
+    out->ubwc_static_ctrl = 0u;
+    out->fetch_config     = base_fetch;
+    out->ubwc_active      = 0u;
+    return 1;
+}
+
 static inline size_t sheng_dp_format_status(char *out, size_t cap,
                                             const struct ShengDpStatusSnapshot *s)
 {
@@ -1319,9 +1478,10 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
 
     if (pos + 1u < cap && (s->dpu_active || s->dpu_flips || s->ext_vblanks || s->ext_underruns)) {
         n = snprintf(out + pos, cap - pos,
-                     "dpu active=%u dual=%u flips=%u frames=%u vblanks=%u ur=%u\n",
-                     s->dpu_active, s->dpu_dual, s->dpu_flips, s->dpu_frames,
-                     s->ext_vblanks, s->ext_underruns);
+                     "dpu active=%u dual=%u ubwc=%u flips=%u uflips=%u uerr=%u(%#x) frames=%u vblanks=%u ur=%u\n",
+                     s->dpu_active, s->dpu_dual, s->dpu_ubwc_active,
+                     s->dpu_flips, s->dpu_ubwc_flips, s->dpu_ubwc_errors, s->dpu_ubwc_last_err,
+                     s->dpu_frames, s->ext_vblanks, s->ext_underruns);
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 

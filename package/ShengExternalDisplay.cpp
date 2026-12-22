@@ -62,10 +62,17 @@ OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32
                                    bool, const OSDictionary *, const OSDictionary *,
                                    const OSDictionary *, const OSSet *);
 
-// Board DPU SMMU (ShengUfs), GPU fences (NativeAdreno), and INTF_0 VSync IRQ (ShengDisplayStandby)
+// Board DPU SMMU (ShengUfs), GPU fences (NativeAdreno), UBWC registry (ShengDpu9Backend), and INTF_0 VSync IRQ (ShengDisplayStandby)
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
+bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__((weak_import));
+bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
+                                      uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
+                                      uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) __attribute__((weak_import));
+bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc,
+                                       bool cur_active) __attribute__((weak_import));
 
 typedef void (*ShengExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void sheng_ext_vblank_register(ShengExtVblankCb cb, void *ctx) __attribute__((weak_import));
@@ -199,8 +206,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     struct DirectSlot {
         OSObject *surface;
         IOMemoryDescriptor *memory;
+        IOMemoryDescriptor *compMemory;
         uint32_t iova;
         uint64_t used;
+        uint64_t anchorPhysical;
+        ShengDpUbwc ubwc;
     };
     struct SwapInfo {
         uint32_t swapID;
@@ -412,7 +422,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             DirectSlot &s = directSlots[k];
             if (s.surface) {
+                if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(kExtSmmuSlotBase + k, 0u);
                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
+                if (s.compMemory) {
+                    s.compMemory->complete();
+                    s.compMemory->release();
+                }
                 if (s.memory) {
                     s.memory->complete();
                     s.memory->release();
@@ -430,25 +445,46 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             return -1;
         }
         ++directClock;
-        for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
-                directSlots[k].used = directClock;
-                return static_cast<int>(k);
-            }
-        }
         int pick = -1;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
-            if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
-            if (pick < 0 || !directSlots[k].surface ||
-                (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
+            if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
+                const bool stale = (&native_dpu_ubwc_companion_matches &&
+                                    !native_dpu_ubwc_companion_matches(directSlots[k].anchorPhysical,
+                                                                       directSlots[k].compMemory,
+                                                                       directSlots[k].ubwc.active != 0u));
+                if (!stale) {
+                    directSlots[k].used = directClock;
+                    return static_cast<int>(k);
+                }
+                if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) {
+                    // Wait until the live/pending slot retires before remapping to/from its UBWC4 companion.
+                    directSlots[k].used = directClock;
+                    return static_cast<int>(k);
+                }
                 pick = static_cast<int>(k);
+                break;
+            }
+        }
+        if (pick < 0) {
+            for (unsigned k = 0; k < kExtDirectSlots; ++k) {
+                if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
+                if (pick < 0 || !directSlots[k].surface ||
+                    (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
+                    pick = static_cast<int>(k);
+                }
             }
         }
         if (pick < 0) return -1;
 
+        const unsigned smmuSlot = kExtSmmuSlotBase + static_cast<unsigned>(pick);
         DirectSlot &slot = directSlots[pick];
         if (slot.surface) {
-            if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0)) return -1;
+            if (!native_ufs_dpu_map(smmuSlot, nullptr, 0)) return -1;
+            if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, 0u);
+            if (slot.compMemory) {
+                slot.compMemory->complete();
+                OSSafeReleaseNULL(slot.compMemory);
+            }
             slot.memory->complete();
             OSSafeReleaseNULL(slot.memory);
             OSSafeReleaseNULL(slot.surface);
@@ -459,33 +495,65 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
         if (memory->prepare() != kIOReturnSuccess) return -1;
 
+        IOByteCount seg0Len = 0;
+        const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
+        IOMemoryDescriptor *compMem = nullptr;
+        ShengDpUbwc ubwc = {};
+        if (anchorPa && !(anchorPa & 0xfffu) &&
+            &native_dpu_ubwc_ready && native_dpu_ubwc_ready() &&
+            &native_dpu_retain_ubwc_companion) {
+            uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
+            if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
+                IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
+                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
+                    checkMem->getLength() >= uTotal &&
+                    checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
+                    ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
+                } else if (compMem) {
+                    compMem->complete();
+                    compMem->release();
+                    compMem = nullptr;
+                }
+            }
+        }
+
+        IOMemoryDescriptor *mapMem = compMem ? compMem : memory;
+        const IOByteCount mapLen = mapMem->getLength();
         unsigned count = 0;
-        bool ok = true;
-        for (IOByteCount off = 0; off < memLen && ok; ) {
+        bool ok = (mapLen > 0 && mapLen <= static_cast<IOByteCount>(kExtMaxPages) * 4096u);
+        for (IOByteCount off = 0; off < mapLen && ok; ) {
             IOByteCount segLen = 0;
-            const addr64_t pa = memory->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+            const addr64_t pa = mapMem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
             if (!pa || (pa & 0xfffu) || !segLen || pa >= (1ULL << 36) ||
-                (segLen < memLen - off && (segLen & 0xfffu))) {
+                (segLen < mapLen - off && (segLen & 0xfffu))) {
                 ok = false;
                 break;
             }
-            for (IOByteCount at = 0; at < segLen && off + at < memLen; at += 4096u) {
+            for (IOByteCount at = 0; at < segLen && off + at < mapLen; at += 4096u) {
                 if (count >= kExtMaxPages) { ok = false; break; }
                 pageList[count++] = pa + at;
             }
             off += segLen;
         }
-        const uint32_t iova = ok ? native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), pageList, count) : 0u;
+        const uint32_t iova = ok ? native_ufs_dpu_map(smmuSlot, pageList, count) : 0u;
         if (!iova) {
+            if (compMem) {
+                compMem->complete();
+                compMem->release();
+            }
             memory->complete();
             return -1;
         }
         surface->retain();
         memory->retain();
-        slot.surface = surface;
-        slot.memory  = memory;
-        slot.iova    = iova;
-        slot.used    = directClock;
+        slot.surface        = surface;
+        slot.memory         = memory;
+        slot.compMemory     = compMem;
+        slot.iova           = iova;
+        slot.used           = directClock;
+        slot.anchorPhysical = anchorPa;
+        slot.ubwc           = ubwc;
+        if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, anchorPa);
         return pick;
     }
 
@@ -883,16 +951,25 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (extIsBgra(fmt, planes)) {
             const int slotIdx = mapDirectSlot(surface, memory);
             if (slotIdx >= 0) {
-                transferred = true;
-                pendingSlot = slotIdx;
-                latchRequest = request;
-                latchStart = mach_absolute_time();
-                latchFrameCount = sheng_dp_dpu_frame_count();
-                sheng_dp_dpu_flip(directSlots[slotIdx].iova, static_cast<uint32_t>(srcStride),
-                                  activeWidth, activeHeight, false);
-                __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
-                if (latchTimer) latchTimer->setTimeoutUS(2000);
-                return;
+                const DirectSlot &ds = directSlots[slotIdx];
+                const ShengDpUbwc *u = ds.ubwc.active ? &ds.ubwc : nullptr;
+                const uint32_t effStride = u ? u->pixel_pitch : static_cast<uint32_t>(srcStride);
+                const uint32_t fcBefore = sheng_dp_dpu_frame_count();
+                if (sheng_dp_dpu_flip_ubwc(ds.iova, effStride, activeWidth, activeHeight, false, u)) {
+                    transferred = true;
+                    pendingSlot = slotIdx;
+                    latchRequest = request;
+                    latchStart = mach_absolute_time();
+                    latchFrameCount = fcBefore;
+                    __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
+                    if (latchTimer) latchTimer->setTimeoutUS(2000);
+                    return;
+                }
+                if (u != nullptr) {
+                    // Never fall back to linear CPU scratch copy for a compressed UBWC surface.
+                    finishTransfer(request);
+                    return;
+                }
             }
         }
 
