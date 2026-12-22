@@ -28,6 +28,7 @@ extern "C" {
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
 #include "TouchLid.h"
+#include "TouchWake.h"
 #include "TouchDoze.h"
 #include "TouchTrace.h"
 #include "TouchDiagExport.h"
@@ -961,30 +962,33 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
                 IOSleep(30);
                 struct nvt_fw_info winfo = {};
-                uint8_t pk[NVT_THP_PEEK_LEN];
-                const bool healthy = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver &&
-                    !nvt_peek_frame_header(&s->chip, pk) && nvt_peek_valid(pk) &&
-                    nvt_peek_counter(pk) != lastCounter;
+                const bool firmware = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver;
+                touch_wake_peek peeks[TOUCH_WAKE_PEEKS] = {};
+                for (unsigned i = 0; firmware && i < TOUCH_WAKE_PEEKS; ++i) {
+                    uint8_t pk[NVT_THP_PEEK_LEN];
+                    if (i) IOSleep(TOUCH_WAKE_PEEK_MS);
+                    peeks[i].valid = !nvt_peek_frame_header(&s->chip, pk) && nvt_peek_valid(pk);
+                    if (peeks[i].valid) peeks[i].counter = nvt_peek_counter(pk);
+                }
                 native_touch_wake_diag[5] = winfo.fw_ver;
-                if (!healthy) {
+                if (!touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
                     native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
-                    // Clear any stale TLMM IRQ latch from firmware reload; if the rising-edge
-                    // IRQ line is already asserted, queue a frame read so the loop cannot stall.
+                    // A reload can leave a stale TLMM latch behind.
                     if (gTouchPin) {
                         gTouchPin[0xc / 4] = 0;
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
-                    if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
-                    appliedResponse = appliedCharger = -1;
                 } else {
                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
-                    appliedResponse = appliedCharger = -1;
                 }
             }
             const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());
             if (lidAction == TouchLidLift) {
                 publish(0, kNoContacts);
+                // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
+                if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
+                appliedResponse = appliedCharger = -1;
                 hadContacts = false;
                 native_touch_contacts = 0;
             } else if (lidAction == TouchLidRebuild) {
