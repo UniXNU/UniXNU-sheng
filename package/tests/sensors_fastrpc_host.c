@@ -11,6 +11,7 @@
 #include "QcomFastrpcListener.h"
 #include "ShengSensorsVfs.h"
 #include "ShengSensorsRegistryData.h"
+#include "SmmuBypass.h"
 
 static unsigned gChecks;
 #define CHECK(v) do { \
@@ -323,11 +324,58 @@ static void test_stock_registry_data(void)
     sheng_sns_vfs_shutdown(&gVfs);
 }
 
+typedef struct {
+    uint32_t reg[0xd0000 / 4];
+} MockSmmu;
+
+static uint32_t mock_smmu_rd(void *ctx, unsigned off)
+{
+    MockSmmu *m = (MockSmmu *)ctx;
+    return (off < sizeof(m->reg)) ? m->reg[off / 4] : 0u;
+}
+
+static void mock_smmu_wr(void *ctx, unsigned off, uint32_t val)
+{
+    MockSmmu *m = (MockSmmu *)ctx;
+    if (off < sizeof(m->reg)) m->reg[off / 4] = val;
+}
+
+static void test_fastrpc_smmu_bypass_sharing(void)
+{
+    MockSmmu *smmu = (MockSmmu *)calloc(1, sizeof(*smmu));
+    CHECK(smmu != NULL);
+    /* SM8550 Apps SMMU geometry: 128 SMRs, S1TS=1, 64 context banks, 32-page GR0+GR1, 40-bit IAS/OAS/UBS, AArch64 S1. */
+    smmu->reg[0x20 / 4] = (1u << 30) | 128u;
+    smmu->reg[0x24 / 4] = (4u << 28) | 64u;
+    smmu->reg[0x28 / 4] = (1u << 12) | (2u << 8) | (2u << 4) | 2u;
+    struct smmu_io io = { smmu, mock_smmu_rd, mock_smmu_wr };
+
+    /* AudioProbe streams map first onto shared bypass bank 63 at 0xd0000000..0xd0010000. */
+    const uint16_t audio_sids[3] = { 0x1001u, 0x1081u, 0x1061u };
+    for (unsigned i = 0; i < 3u; ++i) {
+        struct smmu_plan p = smmu_plan_bypass(&io, audio_sids[i], 0xd0000000ull, 0x10000ull);
+        CHECK(!p.error && p.bank == 63u);
+        CHECK(!smmu_configure_bypass(&io, &p, audio_sids[i]));
+    }
+    /* ShengFastRpc streams {0x1003, 0x1083, 0x1063} share the same bypass bank over 0xd0020000..0xd0070000. */
+    const uint16_t frpc_sids[3] = { 0x1003u, 0x1083u, 0x1063u };
+    for (unsigned i = 0; i < 3u; ++i) {
+        struct smmu_plan p = smmu_plan_bypass(&io, frpc_sids[i], 0xd0020000ull, 0x50000ull);
+        CHECK(!p.error && p.bank == 63u && p.bank_ready == 1 && p.reuse == 0);
+        CHECK(!smmu_configure_bypass(&io, &p, frpc_sids[i]));
+    }
+    /* Re-planning an already-mapped FastRPC stream reuses its SMR slot cleanly. */
+    struct smmu_plan again = smmu_plan_bypass(&io, 0x1003u, 0xd0020000ull, 0x50000ull);
+    CHECK(!again.error && again.bank == 63u && again.reuse == 1);
+    free(smmu);
+}
+
 int main(void)
 {
     test_vfs_and_tftp();
     test_fastrpc_and_listener();
     test_stock_registry_data();
+    test_fastrpc_smmu_bypass_sharing();
     printf("PASS sensors_fastrpc: %u checks\n", gChecks);
     return 0;
 }

@@ -21,6 +21,10 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
+#endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -292,6 +296,25 @@ void native_hid_input_probe(void) {
                 }
             }
         }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned alsMode = 0;
+        if (resource && native_hid_class_sizes[2] == 200 &&
+            &sheng_als_hid_static_init && &sheng_als_hid_allocate &&
+            PE_parse_boot_argn("als", &alsMode, sizeof(alsMode)) && alsMode != 0) {
+            void *alsHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (alsHandle) {
+                sheng_als_hid_static_init();
+                if (OSMetaClass::postModLoad(alsHandle) == 0) {
+                    IOService *als = sheng_als_hid_allocate();
+                    const bool alsAttached = als && als->metaCast("IOHIDEventService") && als->init() && als->attach(resource);
+                    if (!alsAttached || !als->start(resource)) {
+                        if (alsAttached) als->detach(resource);
+                        OSSafeReleaseNULL(als);
+                    }
+                }
+            }
+        }
+#endif
         OSSafeReleaseNULL(resource);OSSafeReleaseNULL(match);
     }
     native_hid_stage=3;native_hid_checkpoint();

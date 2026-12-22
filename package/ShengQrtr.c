@@ -11,7 +11,7 @@
 /* [0] stage (1 channel registered, 2 link up, 3 the DSP's hello, negative: registration failed), [1] packets in, [2] data packets in,
  * [3] bad packets, [4] packets out, [5] sends refused, [6] locator requests, [7] locator answers, [8] the DSP's node, [9] services the
  * DSP announced, [10] link ups, [11] link downs, [12] data for ports we do not have, [13] the last locator request's service name
- * length | its first byte << 8 */
+ * length | its first byte << 8, [14] RESUME_TX flow-control acks sent */
 volatile int32_t native_qrtr_stats[16];
 /* the services the DSP announced, as service:instance in hex */
 char native_qrtr_text[96];
@@ -19,6 +19,8 @@ char native_qrtr_text[96];
 enum {kLocalNode = 1, kLocatorPort = 1};
 
 static const char *const kAudio[] = {"avs/audio", NULL};
+static const char *const kRoot[] = {"kernel/elf_loader", "diag/diag", NULL};
+static const char *const kCharger[] = {"charger/charger", NULL};
 static const char *const kGps[] = {"gps/gps_service", NULL};
 static const char *const kSensors[] = {"sns/sensors", "qsh/sensors", "sensors/registry", NULL};
 static const QcomPdDomain kDomains[] = {
@@ -26,8 +28,8 @@ static const QcomPdDomain kDomains[] = {
     {"msm/adsp/sensor_pd", 74, NULL},    {"msm/cdsp/root_pd", 76, NULL}, {"msm/modem/root_pd", 180, kGps},
 };
 static const QcomPdDomain kDomainsAls[] = {
-    {"msm/adsp/audio_pd", 74, kAudio},      {"msm/adsp/root_pd", 74, NULL}, {"msm/adsp/charger_pd", 74, NULL},
-    {"msm/adsp/sensor_pd", 74, kSensors},   {"msm/cdsp/root_pd", 76, NULL}, {"msm/modem/root_pd", 180, kGps},
+    {"msm/adsp/audio_pd", 74, kAudio},      {"msm/adsp/root_pd", 74, kRoot}, {"msm/adsp/charger_pd", 74, kCharger},
+    {"msm/adsp/sensor_pd", 74, kSensors},   {"msm/cdsp/root_pd", 76, NULL},  {"msm/modem/root_pd", 180, kGps},
 };
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
@@ -63,6 +65,7 @@ static void counters(void)
     native_qrtr_stats[8] = gQrtr.hello_received ? (int32_t)gQrtr.remote_node : -1;
     native_qrtr_stats[9] = (int32_t)gQrtr.remote_count;
     native_qrtr_stats[12] = (int32_t)gQrtr.rx_unrouted;
+    native_qrtr_stats[14] = (int32_t)gQrtr.resumes_sent;
     if (gQrtr.hello_received && native_qrtr_stats[0] == 2) native_qrtr_stats[0] = 3;
     unsigned at = 0;
     const unsigned cap = sizeof native_qrtr_text;
