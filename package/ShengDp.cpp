@@ -132,6 +132,7 @@ static volatile uint32_t gPanRxCount = 0u;
 static volatile uint32_t gPanAckSent = 0u;
 static volatile uint32_t gPanLastOp = 0u;
 static volatile uint32_t gPanLastLen = 0u;
+static volatile uint32_t gPanLastRes = 0u;
 static volatile uint32_t gEarlyAltValid = 0u;
 static ShengDpAltmodeEvent gEarlyAlt = {};
 
@@ -1765,6 +1766,9 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
     if (data && length >= 12u) {
         __atomic_store_n(&gPanLastOp, sheng_dp_le32(data + 8u), __ATOMIC_RELEASE);
     }
+    if (data && length >= 16u) {
+        __atomic_store_n(&gPanLastRes, sheng_dp_le32(data + 12u), __ATOMIC_RELEASE);
+    }
     ShengDpAltmodeEvent ev;
     const int kind = sheng_dp_altmode_decode(data, length, &ev);
     if (kind == SHENG_DP_ALT_ACK) {
@@ -1819,6 +1823,7 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
     snap.pan_ack_sent = __atomic_load_n(&gPanAckSent, __ATOMIC_ACQUIRE);
     snap.pan_last_op = __atomic_load_n(&gPanLastOp, __ATOMIC_ACQUIRE);
     snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
+    snap.pan_last_res = __atomic_load_n(&gPanLastRes, __ATOMIC_ACQUIRE);
     size_t pos = sheng_dp_format_status(out, capacity, &snap);
     if (&sheng_ext_display_stats && pos + 1u < capacity) {
         uint32_t e[12] = {};

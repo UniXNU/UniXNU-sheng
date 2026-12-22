@@ -485,6 +485,7 @@ struct ShengDpStatusSnapshot {
     uint32_t pan_ack_sent;
     uint32_t pan_last_op;
     uint32_t pan_last_len;
+    uint32_t pan_last_res;
     uint8_t  fsa_ok;
     uint8_t  fsa_id;
     uint8_t  ps5169_ok;
@@ -1454,12 +1455,12 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
     if (!out || cap == 0u || !s) return 0u;
     size_t pos = 0u;
     int n = snprintf(out + pos, cap - pos,
-                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x pan=%u/%u(r%u rx=%u ack=%u op=%#x:%u)\n",
+                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x pan=%u/%u(r%u rx=%u ack=%u op=%#x:%u rc=%#x)\n",
                      s->enabled, s->dp_level, s->stage, s->alt_valid, s->alt_count, s->dp_active,
                      s->dp_active ? (s->four_lane ? 4u : 2u) : 0u,
                      s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid,
                      s->pan_en_sent, s->pan_en_acked, s->pan_en_retries,
-                     s->pan_rx_count, s->pan_ack_sent, s->pan_last_op, s->pan_last_len);
+                     s->pan_rx_count, s->pan_ack_sent, s->pan_last_op, s->pan_last_len, s->pan_last_res);
     if (n < 0) { out[0] = '\0'; return 0u; }
     pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
 

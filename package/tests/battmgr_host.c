@@ -892,6 +892,46 @@ int main(void)
         CHECK(b.ovp_result == 5 && b.errors == err0 + 2 && b.ovp_stage == 0u);
         ovp_set_result = 0;
         run_cycle(&b);
+
+        /* One-shot keyboard 0xe4 USBIN re-arm pulse (0 -> 120 ms -> 1 -> refresh), plus mid-wait cover detach. */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_request_kbd_rearm(&b);
+        CHECK(b.ovp_stage == 0u); /* ignored while keyboard_acked != 1 */
+        sheng_battmgr_keyboard(&b, 1);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN && le32(request + 20) == 1u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1);
+        run_cycle(&b);
+        sheng_battmgr_request_kbd_rearm(&b);
+        CHECK(b.ovp_stage == 4u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
+              le32(request + 20) == 0u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
+        sheng_battmgr_ovp_step2_ready(&b);
+        CHECK(b.ovp_stage == 6u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
+              le32(request + 20) == 1u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.ovp_stage == 0u && b.keyboard_acked == 1);
+        CHECK(run_cycle(&b) == BmFields - 8);
+
+        /* Cover detached during 120 ms wait skips restoring 0xe4=1 and stays detached cleanly. */
+        sheng_battmgr_request_kbd_rearm(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
+        answer(request, reply);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
+        sheng_battmgr_keyboard(&b, 0);
+        sheng_battmgr_ovp_step2_ready(&b);
+        /* Next request must not re-send 0xe4=1; finishes stage 6 cleanly and moves to read cycle. */
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) != SHENG_BATTMGR_OP_BOARD_SET);
+        CHECK(b.ovp_stage == 0u && b.keyboard_acked == 0);
+        sheng_battmgr_timeout(&b);
+        run_cycle(&b);
     }
 
     printf("PASS battery manager: %u checks\n", checks);

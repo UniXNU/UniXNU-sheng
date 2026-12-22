@@ -545,6 +545,7 @@ static void test_phase3_ubwc_sspp_encoding(void)
     snap.pan_ack_sent = 2u;
     snap.pan_last_op = 0x16u;
     snap.pan_last_len = 32u;
+    snap.pan_last_res = 0u;
     snap.dpu_active = 1u;
     snap.dpu_dual = 1u;
     snap.dpu_ubwc_active = 1u;
@@ -553,7 +554,7 @@ static void test_phase3_ubwc_sspp_encoding(void)
     snap.dpu_ubwc_errors = 0u;
     char buf[512];
     CHECK(sheng_dp_format_status(buf, sizeof(buf), &snap) > 0u);
-    CHECK(strstr(buf, "pan=1/1(r2 rx=3 ack=2 op=0x16:32)") != NULL);
+    CHECK(strstr(buf, "pan=1/1(r2 rx=3 ack=2 op=0x16:32 rc=0)") != NULL);
     CHECK(strstr(buf, "dpu active=1 dual=1 ubwc=1 flips=42 uflips=40 uerr=0(0)") != NULL);
 }
 

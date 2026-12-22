@@ -80,10 +80,10 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
-    /* One-shot SC8581 OVPGATE unlatch pulse (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0).
-     * ovp_stage: 0 idle, 1 send 1, 2 wait 120 ms, 3 send 0. */
+    /* One-shot SC8581 OVPGATE unlatch (0xda: 1 -> 120 ms -> 0) and keyboard 0xe4 USBIN re-arm (0 -> 120 ms -> 1).
+     * ovp_stage: 0 idle, 1 send 0xda=1, 2 wait, 3 send 0xda=0, 4 send 0xe4=0, 5 wait, 6 send 0xe4=1. */
     uint8_t ovp_stage;
-    int8_t ovp_in_flight; /* -1 none, 0 or 1 value in flight */
+    int8_t ovp_in_flight; /* -1 none, 0/1 for 0xda=0/1, 2/3 for 0xe4=0/1 */
     uint32_t ovp_sets;
     int32_t ovp_result;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
@@ -149,9 +149,11 @@ void sheng_battmgr_init(ShengBattmgr *b);
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Trigger one-shot SC8581 OVPGATE unlatch pulse (0xda: 1 -> 120 ms -> 0). */
 void sheng_battmgr_request_ovp_recover(ShengBattmgr *b);
-/* Advance from 120 ms wait (stage 2) to sending 0xda=0 (stage 3). */
+/* Trigger one-shot keyboard cover 0xe4 re-arm pulse (0 -> 120 ms -> 1) when VBUS is present yet UsbOnline stays 0. */
+void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b);
+/* Advance from 120 ms wait (stage 2 or 5) to sending step 2 (stage 3 or 6). */
 void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b);
-/* Non-zero while waiting 120 ms between 0xda=1 and 0xda=0. */
+/* Non-zero while waiting 120 ms between step 1 and step 2 of OVPGATE unlatch or keyboard 0xe4 re-arm. */
 int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);

@@ -99,15 +99,22 @@ void sheng_battmgr_request_ovp_recover(ShengBattmgr *b)
     b->ovp_stage = 1u;
 }
 
+void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b)
+{
+    if (!b || b->ovp_stage != 0u || b->ovp_in_flight >= 0 || b->keyboard_acked != 1) return;
+    b->ovp_stage = 4u;
+}
+
 void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b)
 {
-    if (!b || b->ovp_stage != 2u) return;
-    b->ovp_stage = 3u;
+    if (!b) return;
+    if (b->ovp_stage == 2u) b->ovp_stage = 3u;
+    else if (b->ovp_stage == 5u) b->ovp_stage = 6u;
 }
 
 int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b)
 {
-    return b && b->ovp_stage == 2u;
+    return b && (b->ovp_stage == 2u || b->ovp_stage == 5u);
 }
 
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
@@ -233,7 +240,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (sheng_battmgr_busy(b)) return 0;
-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+    if (b->ovp_stage < 4u && b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
         header(out, SHENG_BATTMGR_OP_BOARD_SET);
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
@@ -251,6 +258,27 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 20, val);
         b->ovp_in_flight = (int8_t)val;
         return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->ovp_stage == 4u) {
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+        put32(out + 20, 0u);
+        b->ovp_in_flight = 2;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->ovp_stage == 6u) {
+        if (b->keyboard_wanted == 1) {
+            header(out, SHENG_BATTMGR_OP_BOARD_SET);
+            put32(out + 12, 0);
+            put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+            put32(out + 20, 1u);
+            b->ovp_in_flight = 3;
+            return SHENG_BATTMGR_REQUEST_BYTES;
+        }
+        b->ovp_stage = 0u;
+        b->keyboard_acked = 0;
+        sheng_battmgr_refresh(b, 0);
     }
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
@@ -480,8 +508,14 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         b->ovp_in_flight = -1;
         b->ovp_result = -60;
         b->timeouts++;
-        b->ovp_stage = (sent == 1) ? 2u : 0u;
-        if (sent == 0) sheng_battmgr_refresh(b, 0);
+        if (sent == 1) {
+            b->ovp_stage = 2u;
+        } else if (sent == 2) {
+            b->ovp_stage = 5u;
+        } else {
+            b->ovp_stage = 0u;
+            sheng_battmgr_refresh(b, 0);
+        }
         return;
     }
     if (b->suspend_in_flight >= 0) {
@@ -528,6 +562,21 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
         if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+            if (b->ovp_in_flight == 2 || b->ovp_in_flight == 3) {
+                const int8_t sent = b->ovp_in_flight;
+                b->ovp_in_flight = -1;
+                b->ovp_result = (int32_t)le32(data + 20);
+                if (!b->ovp_result) b->ovp_sets++;
+                else b->errors++;
+                if (sent == 2) {
+                    b->ovp_stage = 5u;
+                } else {
+                    b->ovp_stage = 0u;
+                    if (!b->ovp_result) b->keyboard_acked = 1;
+                    sheng_battmgr_refresh(b, 0);
+                }
+                return BmAnswer;
+            }
             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
             b->keyboard_result = (int32_t)le32(data + 20);
             if (!b->keyboard_result) {
