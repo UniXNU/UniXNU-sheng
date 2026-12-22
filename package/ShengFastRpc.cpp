@@ -31,6 +31,7 @@ extern "C" {
  * [7] vfs_writes, [8] dma_pa_lo, [9] heap_pa_lo, [10] ch_up, [11] def_handle, [12] tx_count,
  * [13] last_sc, [14] last_handle, [15] ro_file_count */
 volatile int32_t native_fastrpc_stats[16];
+char native_fastrpc_misses[192];
 }
 
 namespace {
@@ -390,6 +391,56 @@ int flisStatCb(void *ctx, const char *path, int *outIsDir, uint64_t *outSize)
     return rc;
 }
 
+uint32_t gMissPos = 0;
+
+void appendMissStr(const char *s, size_t maxLen)
+{
+    if (!s) return;
+    size_t n = 0;
+    while (s[n] && n < maxLen) {
+        if (gMissPos + 1u >= sizeof(native_fastrpc_misses)) return;
+        native_fastrpc_misses[gMissPos++] = s[n++];
+    }
+    native_fastrpc_misses[gMissPos] = '\0';
+}
+
+void flisLogCb(void *ctx, const char *op, const char *s, uint32_t a, uint32_t b)
+{
+    (void)ctx;
+    if (!op) return;
+    const bool isMiss =
+        (strcmp(op, "STD_OPEN_MISS") == 0) ||
+        (strcmp(op, "STD_STAT_MISS") == 0) ||
+        (strcmp(op, "STD_OPENDIR_MISS") == 0);
+    const bool isUnsup =
+        (strcmp(op, "STD_UNSUP") == 0) ||
+        (strcmp(op, "STD_EXT_UNSUP") == 0) ||
+        (strcmp(op, "RPC_UNSUP") == 0);
+    if (!isMiss && !isUnsup) return;
+    if (gMissPos > 0u && gMissPos + 2u < sizeof(native_fastrpc_misses)) {
+        native_fastrpc_misses[gMissPos++] = ' ';
+        native_fastrpc_misses[gMissPos] = '\0';
+    }
+    const char *tag = isMiss ? (op[4] == 'O' && op[8] == 'D' ? "D:" : (op[4] == 'S' ? "S:" : "F:")) : "U:";
+    appendMissStr(tag, 2u);
+    if (isMiss && s) {
+        const char *base = s;
+        for (const char *p = s; *p; ++p) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        appendMissStr(base, 44u);
+    } else {
+        char num[20];
+        static const char hex[] = "0123456789abcdef";
+        int k = 0;
+        for (int i = 28; i >= 0; i -= 4) num[k++] = hex[(a >> i) & 0xfu];
+        num[k++] = '/';
+        for (int i = 28; i >= 0; i -= 4) num[k++] = hex[(b >> i) & 0xfu];
+        num[k] = '\0';
+        appendMissStr(num, 17u);
+    }
+}
+
 int flisListDirCb(void *ctx, const char *path, uint8_t **outNames, uint32_t *outLen)
 {
     (void)ctx;
@@ -500,7 +551,9 @@ void handleRx(const uint8_t *rx, uint32_t len)
         native_fastrpc_stats[11] = static_cast<int32_t>(w0);
         queueStage(8u);
     } else if (st == 8u && rv == 0) {
-        qcom_flis_init(&gFrpc.flis, flisReadCb, flisFreeCb, flisStatCb, flisListDirCb, nullptr, nullptr);
+        gMissPos = 0;
+        native_fastrpc_misses[0] = '\0';
+        qcom_flis_init(&gFrpc.flis, flisReadCb, flisFreeCb, flisStatCb, flisListDirCb, flisLogCb, nullptr);
         qcom_flis_set_write_cb(&gFrpc.flis, flisWriteCb);
         queueStage(9u);
     } else {

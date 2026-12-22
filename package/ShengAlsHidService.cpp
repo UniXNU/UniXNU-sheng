@@ -134,7 +134,6 @@ public:
         setProperty("Orientation", 1ULL, 32);
         setProperty("Placement", 1ULL, 32);
         setProperty("ALSSensorType", 0ULL, 32);
-        setProperty("CurrentLux", 0ULL, 32);
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);

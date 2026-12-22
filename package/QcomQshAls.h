@@ -214,6 +214,30 @@ static inline int qsh_qmi_extract_ind_pb(const uint8_t *qmi, size_t qmi_len,
     return found_pb ? 0 : -6;
 }
 
+/* Extract QMI result TLV (0x02: uint16 result, uint16 error) from SNS_CLIENT_RESP.
+ * Returns 0 and writes (result << 16) | error into *out_res_err when TLV 0x02 is found. */
+static inline int qsh_qmi_extract_resp_err(const uint8_t *qmi, size_t qmi_len, uint32_t *out_res_err)
+{
+    if (!qmi || qmi_len < 7u || qmi[0] != QSH_QMI_TYPE_RESP) return -1;
+    const uint16_t msg_len = qsh_rd16(qmi + 5);
+    if (7u + (size_t)msg_len > qmi_len) return -2;
+    size_t pos = 7u, end = 7u + (size_t)msg_len;
+    while (pos + 3u <= end) {
+        const uint8_t tag = qmi[pos];
+        const uint16_t len = qsh_rd16(qmi + pos + 1);
+        pos += 3u;
+        if (pos + len > end) return -3;
+        if (tag == 0x02u && len == 4u) {
+            const uint16_t res = qsh_rd16(qmi + pos);
+            const uint16_t err = qsh_rd16(qmi + pos + 2);
+            if (out_res_err) *out_res_err = ((uint32_t)res << 16) | (uint32_t)err;
+            return 0;
+        }
+        pos += len;
+    }
+    return -4;
+}
+
 typedef struct {
     QshSuid src_suid;
     int has_suid_resp;
@@ -223,6 +247,11 @@ typedef struct {
     uint32_t data_count;
     uint32_t data_bits[4]; /* raw IEEE-754 float bits */
     uint32_t accuracy;
+    uint32_t suid_count;
+    uint32_t ev_count;
+    uint32_t ev_msg_ids[8];
+    uint32_t last_msg_id;
+    uint32_t error_code;
 } QshEventParsed;
 
 static inline int qsh_pb_parse_suid_msg(qshpb_reader *r, QshSuid *out)
@@ -272,6 +301,9 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 }
             }
             if (rc != QSHPB_END) return -1;
+            out->last_msg_id = msg_id;
+            if (out->ev_count < 8u) out->ev_msg_ids[out->ev_count] = msg_id;
+            out->ev_count++;
             if (msg_id == QSH_MSGID_SUID_EVENT && pay && plen > 0u) {
                 qshpb_reader sr;
                 qshpb_reader_init(&sr, pay, plen);
@@ -284,13 +316,34 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         size_t cpy = dlen < sizeof(out->suid_data_type) - 1u ? dlen : sizeof(out->suid_data_type) - 1u;
                         for (size_t k = 0; k < cpy; k++) out->suid_data_type[k] = (char)dt[k];
                         out->suid_data_type[cpy] = 0;
-                    } else if (sf == 2u && sw == QSHPB_WT_LEN && !out->has_suid_resp) {
+                    } else if (sf == 2u && sw == QSHPB_WT_LEN) {
                         qshpb_reader ssub;
+                        QshSuid cand = {0, 0};
                         if (qshpb_get_submsg(&sr, sw, &ssub) != QSHPB_OK) return -1;
-                        if (qsh_pb_parse_suid_msg(&ssub, &out->found_suid) != 0) return -1;
-                        out->has_suid_resp = 1;
+                        if (qsh_pb_parse_suid_msg(&ssub, &cand) != 0) return -1;
+                        out->suid_count++;
+                        if (!out->has_suid_resp ||
+                            ((out->found_suid.low == 0u && out->found_suid.high == 0u) &&
+                             (cand.low != 0u || cand.high != 0u))) {
+                            out->found_suid = cand;
+                            out->has_suid_resp = 1;
+                        }
                     } else {
                         if (qshpb_skip(&sr, sw) != QSHPB_OK) return -1;
+                    }
+                }
+                if (rc != QSHPB_END) return -1;
+            } else if ((msg_id == 129u || msg_id == 770u) && pay && plen > 0u) {
+                qshpb_reader er;
+                qshpb_reader_init(&er, pay, plen);
+                uint32_t erf = 0, erw = 0;
+                while ((rc = qshpb_next_field(&er, &erf, &erw)) == QSHPB_OK) {
+                    if (erf == 1u && erw == QSHPB_WT_VARINT) {
+                        uint64_t code = 0;
+                        if (qshpb_get_uint64(&er, erw, &code) != QSHPB_OK) return -1;
+                        out->error_code = (uint32_t)code;
+                    } else {
+                        if (qshpb_skip(&er, erw) != QSHPB_OK) return -1;
                     }
                 }
                 if (rc != QSHPB_END) return -1;

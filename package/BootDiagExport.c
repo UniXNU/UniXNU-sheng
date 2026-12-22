@@ -414,14 +414,16 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 // Read-only live QSH ALS, QRTR, TFTP and FastRPC sensorspd counters; reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_als_diag`.
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+extern char native_fastrpc_misses[192] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1024];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -432,6 +434,15 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_als,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_als_ev_stats) {
+    static const char f_alsev[] BDE_DC =
+      "als-ev: rsp=%u rerr=%x suid=%x:%x src=%x mm=%u ev=%u ec=%u ids=%u,%u,%u,%u,%u,%u,%u,%u\n";
+    const volatile uint32_t *e = native_als_ev_stats;
+    int n = snprintf(text + at, sizeof text - at, f_alsev,
+                     e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+                     e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_qrtr_stats) {
@@ -463,6 +474,11 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_frpc,
                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_fastrpc_misses && native_fastrpc_misses[0]) {
+    static const char f_fmiss[] BDE_DC = "fastrpc-miss: %.191s\n";
+    int n = snprintf(text + at, sizeof text - at, f_fmiss, native_fastrpc_misses);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_als_hid_stats) {
