@@ -119,10 +119,18 @@ static void test_altmode_wire(void)
     CHECK(sheng_dp_altmode_decode(msg, sizeof(msg), &ev) == SHENG_DP_ALT_NOTIFY);
     CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
 
-    // Truncated USBC_NOTIFY_IND rejected
-    CHECK(sheng_dp_altmode_decode(msg, 20u, &ev) == SHENG_DP_ALT_IGNORED);
+    // Short USBC_NOTIFY_IND (>= 12 B) must still decode as NOTIFY so ALTMODE_PAN_ACK is sent; < 12 B is ignored.
+    CHECK(sheng_dp_altmode_decode(msg, 11u, &ev) == SHENG_DP_ALT_IGNORED);
+    CHECK(sheng_dp_altmode_decode(msg, 12u, &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.port_idx == 0u && ev.orientation == SHENG_DP_ORI_NONE && ev.svid == 0u && ev.hpd_state == 0u);
+    CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
+    msg[12] = 0u; msg[13] = 1u; msg[14] = SHENG_DP_MUX_USB3_ONLY;
+    CHECK(sheng_dp_altmode_decode(msg, 15u, &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.orientation == SHENG_DP_ORI_REVERSE && ev.mux_ctrl == SHENG_DP_MUX_USB3_ONLY && ev.hpd_state == 0u);
+    CHECK(sheng_dp_altmode_decode(msg, 20u, &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.svid == 0xff01u && ev.hpd_state == 0u && sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 0);
 
-    // Legacy SC8180X notify fallback
+    // Legacy SC8180X notify fallback (full and short >= 12 B)
     uint8_t leg[24];
     memset(leg, 0, sizeof(leg));
     sheng_dp_put32(leg + 0, 32780u);
@@ -132,6 +140,8 @@ static void test_altmode_wire(void)
     CHECK(sheng_dp_altmode_decode(leg, sizeof(leg), &ev) == SHENG_DP_ALT_NOTIFY);
     CHECK(ev.is_legacy == 1u && ev.svid == 0xff01u && ev.orientation == 1u && ev.hpd_state == 1u);
     CHECK(sheng_dp_altmode_is_dp_active(&ev, &four_lane, &rev) == 1 && four_lane == 1 && rev == 1);
+    CHECK(sheng_dp_altmode_decode(leg, 13u, &ev) == SHENG_DP_ALT_NOTIFY);
+    CHECK(ev.is_legacy == 1u && ev.orientation == SHENG_DP_ORI_NONE && ev.hpd_state == 0u);
 }
 
 static void test_mux_planners(void)
@@ -523,11 +533,18 @@ static void test_phase3_ubwc_sspp_encoding(void)
     CHECK(r.ubwc_active == 0u && r.src0_addr == 0x40000000u && r.ystride0 == 7680u);
     CHECK(r.op_mode == SHENG_DPU_OP_PE_OVERRIDE && r.ubwc_static_ctrl == 0u && r.fetch_config == 0x87u);
 
-    // 7. Status formatter prints external UBWC telemetry
+    // 7. Status formatter prints external UBWC and PAN handshake telemetry
     struct ShengDpStatusSnapshot snap;
     memset(&snap, 0, sizeof(snap));
     snap.enabled = 1u;
     snap.dp_level = 3u;
+    snap.pan_en_sent = 1u;
+    snap.pan_en_acked = 1u;
+    snap.pan_en_retries = 2u;
+    snap.pan_rx_count = 3u;
+    snap.pan_ack_sent = 2u;
+    snap.pan_last_op = 0x16u;
+    snap.pan_last_len = 32u;
     snap.dpu_active = 1u;
     snap.dpu_dual = 1u;
     snap.dpu_ubwc_active = 1u;
@@ -536,6 +553,7 @@ static void test_phase3_ubwc_sspp_encoding(void)
     snap.dpu_ubwc_errors = 0u;
     char buf[512];
     CHECK(sheng_dp_format_status(buf, sizeof(buf), &snap) > 0u);
+    CHECK(strstr(buf, "pan=1/1(r2 rx=3 ack=2 op=0x16:32)") != NULL);
     CHECK(strstr(buf, "dpu active=1 dual=1 ubwc=1 flips=42 uflips=40 uerr=0(0)") != NULL);
 }
 

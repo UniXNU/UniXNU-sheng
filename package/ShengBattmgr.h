@@ -36,7 +36,9 @@ extern "C" {
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
 #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
+#define SHENG_BATTMGR_DAM_OVPGATE 0xdau
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+#define SHENG_BATTMGR_OVP_PULSE_MS 120u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
@@ -78,6 +80,12 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
+    /* One-shot SC8581 OVPGATE unlatch pulse (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0).
+     * ovp_stage: 0 idle, 1 send 1, 2 wait 120 ms, 3 send 0. */
+    uint8_t ovp_stage;
+    int8_t ovp_in_flight; /* -1 none, 0 or 1 value in flight */
+    uint32_t ovp_sets;
+    int32_t ovp_result;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
     uint8_t charge_limit_pct;
     uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
@@ -139,6 +147,12 @@ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 
 void sheng_battmgr_init(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
+/* Trigger one-shot SC8581 OVPGATE unlatch pulse (0xda: 1 -> 120 ms -> 0). */
+void sheng_battmgr_request_ovp_recover(ShengBattmgr *b);
+/* Advance from 120 ms wait (stage 2) to sending 0xda=0 (stage 3). */
+void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b);
+/* Non-zero while waiting 120 ms between 0xda=1 and 0xda=0. */
+int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */

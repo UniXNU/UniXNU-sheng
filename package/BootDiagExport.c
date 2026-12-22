@@ -346,9 +346,10 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1280];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -400,6 +401,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *t = native_charge_thermal_stats;
     int n = snprintf(text + at, sizeof text - at, f_ct,
                      t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_usb_stats) {
+    static const char f_usb[] BDE_DC =
+      "usb-ucsi: st=%d ver=%x stat=%x cci=%x chg=%x role=%x n=%u retimer=%x pcs=%x rev=%u vbus=%x xhci=%x dev=%u\n";
+    const volatile uint32_t *u = native_usb_stats;
+    int n = snprintf(text + at, sizeof text - at, f_usb,
+                     (int)(u[40] & 0xffffu), u[40] >> 16, u[41], u[42], u[43],
+                     u[44], u[45], u[32], u[33], u[34], u[35], u[46], u[52]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
 #pragma clang diagnostic pop

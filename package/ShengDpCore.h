@@ -477,6 +477,14 @@ struct ShengDpStatusSnapshot {
     uint8_t  mux_ctrl;
     uint16_t svid;
     uint32_t alt_count;
+    // PMIC GLINK AltMode PAN handshake telemetry
+    uint8_t  pan_en_sent;
+    uint8_t  pan_en_acked;
+    uint8_t  pan_en_retries;
+    uint32_t pan_rx_count;
+    uint32_t pan_ack_sent;
+    uint32_t pan_last_op;
+    uint32_t pan_last_len;
     uint8_t  fsa_ok;
     uint8_t  fsa_id;
     uint8_t  ps5169_ok;
@@ -585,16 +593,17 @@ static inline int sheng_dp_altmode_decode(const uint8_t *data, uint32_t len,
     }
 
     memset(out, 0, sizeof(*out));
+    out->orientation = SHENG_DP_ORI_NONE;
     if (op == SHENG_DP_ALTMODE_OP_NOTIFY_IND) {
-        // SM8550/SM8650 usbc_notify is 32 bytes; accept >= 21 bytes so header + port/ori/mux/vid/svid/dpByte are valid.
-        if (len < 21u) return SHENG_DP_ALT_IGNORED;
-        out->port_idx = data[12];
-        out->orientation = (data[13] <= 1u) ? data[13] : SHENG_DP_ORI_NONE;
-        out->mux_ctrl = data[14];
-        out->vid = sheng_dp_le16(data + 16u);
-        const uint16_t body_svid = sheng_dp_le16(data + 18u);
+        // Accept any USBC_NOTIFY_IND >= 12 B so short non-DP / disconnect notices are decoded
+        // and still receive ALTMODE_PAN_ACK (skipping PAN_ACK stalls the ADSP PAN queue).
+        if (len >= 13u) out->port_idx = data[12];
+        if (len >= 14u) out->orientation = (data[13] <= 1u) ? data[13] : SHENG_DP_ORI_NONE;
+        if (len >= 15u) out->mux_ctrl = data[14];
+        if (len >= 18u) out->vid = sheng_dp_le16(data + 16u);
+        const uint16_t body_svid = (len >= 20u) ? sheng_dp_le16(data + 18u) : 0u;
         out->svid = hdr_svid ? hdr_svid : body_svid;
-        if (out->svid == SHENG_DP_SVID) {
+        if (out->svid == SHENG_DP_SVID && len >= 21u) {
             const uint8_t dp_byte = data[20];
             out->pin_assign = dp_byte & 0x3fu;
             out->hpd_state = (dp_byte >> 6) & 1u;
@@ -604,17 +613,21 @@ static inline int sheng_dp_altmode_decode(const uint8_t *data, uint32_t len,
     }
 
     if (op == SHENG_DP_ALTMODE_OP_SC8180X_IND) {
-        if (len < 16u) return SHENG_DP_ALT_IGNORED;
-        const uint32_t n = sheng_dp_le32(data + 12u);
-        out->port_idx = (uint8_t)(n & 0xffu);
-        const uint8_t ori = (uint8_t)((n >> 8) & 0xffu);
-        out->orientation = (ori <= 1u) ? ori : SHENG_DP_ORI_NONE;
-        out->mux_ctrl = (uint8_t)((n >> 16) & 0xffu);
-        out->pin_assign = (uint8_t)((n >> 24) & 0x3fu);
-        out->hpd_state = (uint8_t)((n >> 30) & 1u);
-        out->hpd_irq = (uint8_t)((n >> 31) & 1u);
-        out->svid = hdr_svid ? hdr_svid : ((out->mux_ctrl == SHENG_DP_MUX_DP4LN ||
-                                            out->mux_ctrl == SHENG_DP_MUX_USB3_DP) ? SHENG_DP_SVID : 0u);
+        if (len >= 16u) {
+            const uint32_t n = sheng_dp_le32(data + 12u);
+            out->port_idx = (uint8_t)(n & 0xffu);
+            const uint8_t ori = (uint8_t)((n >> 8) & 0xffu);
+            out->orientation = (ori <= 1u) ? ori : SHENG_DP_ORI_NONE;
+            out->mux_ctrl = (uint8_t)((n >> 16) & 0xffu);
+            out->pin_assign = (uint8_t)((n >> 24) & 0x3fu);
+            out->hpd_state = (uint8_t)((n >> 30) & 1u);
+            out->hpd_irq = (uint8_t)((n >> 31) & 1u);
+            out->svid = hdr_svid ? hdr_svid : ((out->mux_ctrl == SHENG_DP_MUX_DP4LN ||
+                                                out->mux_ctrl == SHENG_DP_MUX_USB3_DP) ? SHENG_DP_SVID : 0u);
+        } else {
+            if (len >= 13u) out->port_idx = data[12];
+            out->svid = hdr_svid;
+        }
         out->is_legacy = 1u;
         return SHENG_DP_ALT_NOTIFY;
     }
@@ -1441,10 +1454,12 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
     if (!out || cap == 0u || !s) return 0u;
     size_t pos = 0u;
     int n = snprintf(out + pos, cap - pos,
-                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x\n",
+                     "dp en=%u(lvl=%u) stage=%u alt=%u(%u) active=%u lanes=%u rev=%u hpd=%u pin=%u mux=%u svid=%#x pan=%u/%u(r%u rx=%u ack=%u op=%#x:%u)\n",
                      s->enabled, s->dp_level, s->stage, s->alt_valid, s->alt_count, s->dp_active,
                      s->dp_active ? (s->four_lane ? 4u : 2u) : 0u,
-                     s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid);
+                     s->reverse, s->hpd_state, s->pin_assign, s->mux_ctrl, s->svid,
+                     s->pan_en_sent, s->pan_en_acked, s->pan_en_retries,
+                     s->pan_rx_count, s->pan_ack_sent, s->pan_last_op, s->pan_last_len);
     if (n < 0) { out[0] = '\0'; return 0u; }
     pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
 

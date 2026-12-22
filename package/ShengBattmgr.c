@@ -78,6 +78,8 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->sdp_limit_ua = 900000;  /* a configured USB 3 port's 900 mA; the firmware's current limiting backs off if the port sags */
     b->limit_port = -1;
     b->keyboard_wanted = b->keyboard_acked = b->keyboard_in_flight = -1;
+    b->ovp_stage = 0;
+    b->ovp_in_flight = -1;
     b->suspend_wanted = b->suspend_acked = b->suspend_in_flight = -1;
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
 }
@@ -89,6 +91,23 @@ void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
     b->keyboard_wanted = (int8_t)attached;
     b->keyboard_tries = 0;
     sheng_battmgr_refresh(b, 0);
+}
+
+void sheng_battmgr_request_ovp_recover(ShengBattmgr *b)
+{
+    if (!b || b->ovp_stage != 0u || b->ovp_in_flight >= 0) return;
+    b->ovp_stage = 1u;
+}
+
+void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b)
+{
+    if (!b || b->ovp_stage != 2u) return;
+    b->ovp_stage = 3u;
+}
+
+int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b)
+{
+    return b && b->ovp_stage == 2u;
 }
 
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
@@ -173,7 +192,7 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
 int sheng_battmgr_busy(const ShengBattmgr *b)
 {
     if (!b) return 0;
-    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
+    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 || b->ovp_in_flight >= 0 ||
            b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u;
 }
 
@@ -222,6 +241,15 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->keyboard_in_flight = b->keyboard_wanted;
         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
         b->keyboard_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->ovp_stage == 1u || b->ovp_stage == 3u) {
+        const uint32_t val = (b->ovp_stage == 1u) ? 1u : 0u;
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_DAM_OVPGATE);
+        put32(out + 20, val);
+        b->ovp_in_flight = (int8_t)val;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
@@ -447,6 +475,15 @@ static int finish(ShengBattmgr *b)
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
+    if (b->ovp_in_flight >= 0) {
+        const int8_t sent = b->ovp_in_flight;
+        b->ovp_in_flight = -1;
+        b->ovp_result = -60;
+        b->timeouts++;
+        b->ovp_stage = (sent == 1) ? 2u : 0u;
+        if (sent == 0) sheng_battmgr_refresh(b, 0);
+        return;
+    }
     if (b->suspend_in_flight >= 0) {
         const int8_t sent = b->suspend_in_flight;
         const uint32_t sent_val = b->suspend_in_flight_val;
@@ -499,6 +536,21 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
                 sheng_battmgr_refresh(b, 0);
             } else b->errors++;
             b->keyboard_in_flight = -1;
+            return BmAnswer;
+        }
+        if (prop == SHENG_BATTMGR_DAM_OVPGATE) {
+            if (b->ovp_in_flight < 0) {b->ignored++; return BmIgnored;}
+            const int8_t sent = b->ovp_in_flight;
+            b->ovp_in_flight = -1;
+            b->ovp_result = (int32_t)le32(data + 20);
+            if (!b->ovp_result) b->ovp_sets++;
+            else b->errors++;
+            if (sent == 1) {
+                b->ovp_stage = 2u;
+            } else {
+                b->ovp_stage = 0u;
+                sheng_battmgr_refresh(b, 0);
+            }
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_SMART_CHG) {

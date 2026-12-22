@@ -36,6 +36,7 @@ bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
 bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));
+void sheng_battery_pan_reenable(void) __attribute__((weak_import));
 }
 
 namespace {
@@ -121,9 +122,18 @@ struct ShengDpState {
     ShengDpStatusSnapshot snap;
 };
 
-// Keep static __DATA minimal (12 bytes); ShengDpState is allocated with IOMallocData when dp>=1.
+// Keep static __DATA minimal; ShengDpState is allocated with IOMallocData when dp>=1.
 static ShengDpState *volatile gDp = nullptr;
 static volatile uint32_t gDpLevel = 0u;
+static volatile uint32_t gPanEnSent = 0u;
+static volatile uint32_t gPanEnAcked = 0u;
+static volatile uint32_t gPanEnRetries = 0u;
+static volatile uint32_t gPanRxCount = 0u;
+static volatile uint32_t gPanAckSent = 0u;
+static volatile uint32_t gPanLastOp = 0u;
+static volatile uint32_t gPanLastLen = 0u;
+static volatile uint32_t gEarlyAltValid = 0u;
+static ShengDpAltmodeEvent gEarlyAlt = {};
 
 inline uint32_t rd32(uintptr_t base, uint32_t off) {
     return *reinterpret_cast<volatile uint32_t *>(base + off);
@@ -1705,6 +1715,22 @@ void sheng_dp_probe(void) {
     st->snap.lane_map = st->laneMap;
     __atomic_store_n(&gDpLevel, lvl, __ATOMIC_RELEASE);
     __atomic_store_n(&gDp, st, __ATOMIC_RELEASE);
+    if (__atomic_exchange_n(&gEarlyAltValid, 0u, __ATOMIC_ACQ_REL)) {
+        IOLockLock(st->lock);
+        if (!st->snap.alt_valid) {
+            st->alt = gEarlyAlt;
+            st->snap.alt_valid = 1u;
+            st->snap.alt_count = 1u;
+            st->snap.svid = st->alt.svid;
+            st->snap.mux_ctrl = st->alt.mux_ctrl;
+            st->snap.pin_assign = st->alt.pin_assign;
+            st->snap.hpd_state = st->alt.hpd_state;
+            st->snap.reverse = (st->alt.orientation == SHENG_DP_ORI_REVERSE) ? 1u : 0u;
+            st->snap.stage = 2u;
+            st->dirty = true;
+        }
+        IOLockUnlock(st->lock);
+    }
 
     thread_t th = nullptr;
     if (kernel_thread_start(dpWorker, st, &th) == KERN_SUCCESS && th) {
@@ -1717,11 +1743,37 @@ uint32_t sheng_dp_altmode_start(uint8_t *out) {
     return sheng_dp_altmode_encode_pan_en(out);
 }
 
+bool sheng_dp_altmode_is_acked(void) {
+    return __atomic_load_n(&gPanEnAcked, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void sheng_dp_altmode_note_sent(uint32_t retries) {
+    __atomic_store_n(&gPanEnSent, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPanEnRetries, retries, __ATOMIC_RELEASE);
+}
+
+void sheng_dp_altmode_reset_link(void) {
+    __atomic_store_n(&gPanEnSent, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPanEnAcked, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPanEnRetries, 0u, __ATOMIC_RELEASE);
+}
+
 uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
     if (!__atomic_load_n(&gDpLevel, __ATOMIC_ACQUIRE) && !dpBootArgLevel()) return 0u;
+    __atomic_fetch_add(&gPanRxCount, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPanLastLen, length, __ATOMIC_RELEASE);
+    if (data && length >= 12u) {
+        __atomic_store_n(&gPanLastOp, sheng_dp_le32(data + 8u), __ATOMIC_RELEASE);
+    }
     ShengDpAltmodeEvent ev;
-    if (sheng_dp_altmode_decode(data, length, &ev) != SHENG_DP_ALT_NOTIFY) return 0u;
+    const int kind = sheng_dp_altmode_decode(data, length, &ev);
+    if (kind == SHENG_DP_ALT_ACK) {
+        __atomic_store_n(&gPanEnAcked, 1u, __ATOMIC_RELEASE);
+        return 0u;
+    }
+    if (kind != SHENG_DP_ALT_NOTIFY) return 0u;
 
+    __atomic_store_n(&gPanEnAcked, 1u, __ATOMIC_RELEASE);
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (st && st->lock) {
         IOLockLock(st->lock);
@@ -1736,8 +1788,13 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
         if (st->snap.stage < 2u) st->snap.stage = 2u;
         st->dirty = true;
         IOLockUnlock(st->lock);
+    } else {
+        gEarlyAlt = ev;
+        __atomic_store_n(&gEarlyAltValid, 1u, __ATOMIC_RELEASE);
     }
-    return out ? sheng_dp_altmode_encode_pan_ack(out, ev.port_idx) : 0u;
+    if (!out) return 0u;
+    __atomic_fetch_add(&gPanAckSent, 1u, __ATOMIC_RELAXED);
+    return sheng_dp_altmode_encode_pan_ack(out, ev.port_idx);
 }
 
 size_t sheng_dp_format_report(char *out, size_t capacity) {
@@ -1755,6 +1812,13 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
         if (&sheng_ext_vblank_count) snap.ext_vblanks = sheng_ext_vblank_count();
         if (&sheng_ext_underrun_count) snap.ext_underruns = sheng_ext_underrun_count();
     }
+    snap.pan_en_sent = __atomic_load_n(&gPanEnSent, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    snap.pan_en_acked = __atomic_load_n(&gPanEnAcked, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    snap.pan_en_retries = static_cast<uint8_t>(__atomic_load_n(&gPanEnRetries, __ATOMIC_ACQUIRE) & 0xffu);
+    snap.pan_rx_count = __atomic_load_n(&gPanRxCount, __ATOMIC_ACQUIRE);
+    snap.pan_ack_sent = __atomic_load_n(&gPanAckSent, __ATOMIC_ACQUIRE);
+    snap.pan_last_op = __atomic_load_n(&gPanLastOp, __ATOMIC_ACQUIRE);
+    snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
     size_t pos = sheng_dp_format_status(out, capacity, &snap);
     if (&sheng_ext_display_stats && pos + 1u < capacity) {
         uint32_t e[12] = {};
@@ -1776,7 +1840,11 @@ int sheng_dp_control(int set, int value) {
     if (value < 0 || value > 7) return -2;
     IOLockLock(st->lock);
     st->lastCtrl = value;
-    if (value == 1) st->reprobeReq = true;
+    bool needPanReenable = false;
+    if (value == 1) {
+        st->reprobeReq = true;
+        needPanReenable = !st->snap.alt_valid || !sheng_dp_altmode_is_acked();
+    }
     else if (value == 2) st->diagProbeReq = true;
     else if (value == 3) st->teardownReq = true;
     else if (value == 4) st->tpgOnReq = true;
@@ -1784,6 +1852,7 @@ int sheng_dp_control(int set, int value) {
     else if (value == 6) st->toggleLaneMapReq = true;
     else if (value == 7) st->cycleModeReq = true;
     IOLockUnlock(st->lock);
+    if (needPanReenable && &sheng_battery_pan_reenable) sheng_battery_pan_reenable();
     return 0;
 }
 

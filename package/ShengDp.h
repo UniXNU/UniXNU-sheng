@@ -22,6 +22,9 @@ typedef void (*ShengDpHotplugCb)(bool connected, void *ctx);
 void sheng_dp_probe(void);
 uint32_t sheng_dp_altmode_start(uint8_t *out);
 uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t *out);
+bool sheng_dp_altmode_is_acked(void);
+void sheng_dp_altmode_note_sent(uint32_t retries);
+void sheng_dp_altmode_reset_link(void);
 size_t sheng_dp_format_report(char *out, size_t capacity);
 int sheng_dp_control(int set, int value);
 

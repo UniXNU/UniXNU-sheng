@@ -651,6 +651,13 @@ revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
 result = "Implemented external DisplayPort DPU 9.0 UBWC 4.0 direct scanout on DMA4/DMA5 strictly aligned with internal ShengDpu9Backend: exported native_dpu_ubwc_hbb(), added pure-C UBWC coverage/SSPP encoder (SRC_IMG_SIZE, SRC0/SRC2 flag+pixel planes, YSTRIDE0/1, WZYX unpack, UBWC_STATIC_CTRL RGB 4.0, FETCH_CONFIG HBB, SW_PIX_EXT, W1C error observation/clear, clean linear reset on stop/transition) in ShengDpCore.h and ShengDp.cpp, wired UBWC companion lookup/staleness/lifetime and DPU scanout slot 4..6 registration in ShengExternalDisplay.cpp, and enabled dp=3 in macOS board.toml. All host ASan/UBSan tests PASS (sheng_dp_core_host 258 checks C11+C++17, sheng_dpu9_backend_host PASS, 160 IOLog checks PASS); awaiting on-device verification."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDp.cpp"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
+result = "Fixed USB-C AltMode PAN handshake ordering and decode resilience: schedule ALTMODE_PAN_EN at 200 ms after PMIC_RTR_ADSP_APPS opens (before UCSI PPM_RESET at 1500 ms) with bounded 1 s retry until ACK, decode short >=12 B USBC_NOTIFY_IND and legacy SC8180X notices so ALTMODE_PAN_ACK is never skipped, cache early AltMode events arriving before sheng_dp_probe(), re-trigger PAN enable on kern.unixnu_dp_ctrl=1 when unacked, and export pan= handshake counters in kern.unixnu_dp_status. Host ASan/UBSan tests PASS (268 C11+C++17 DP checks, 17248 battery checks, 162 IOLog checks); awaiting on-device single-cable USB-C monitor verification."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1441,6 +1448,13 @@ revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
 command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
 result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for USB-C DisplayPort Alt-Mode (PMIC GLINK owner 32780, FSA4480/PS5169/QMP combo mux coordination); USB host/device stacks remain unchanged when no DP Alt-Mode sink is attached."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Deferred UCSI PPM_RESET default delay to 1500 ms (overridable via ucsi-delay) and ordered PMIC GLINK AltMode PAN enable at 200 ms with 1 s ACK retry and wake/control re-enable so ADSP Type-C PD/AltMode bring-up settles before UCSI reset; host contract and ASan/UBSan suites PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1831,6 +1845,13 @@ reference = "package/ShengChargeThermal.h"
 revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Implemented PMK8550 ADC5_GEN3 board thermistor reader (ShengAdc5Gen3.h: quiet/cpu/wifi/charger0/usb 100k NTCs with adcmap7_100k), official Xiaomi sheng VIRTUAL-SENSOR, 12-step [MONITOR-BAT], incremental PID [SIC-BAT] across NORMAL/CHG-ONLY/TGAME profiles, pack JEITA & USB-C NTC safety backstops, ADSP OP_BATTERY_SET (0x31) prop 10/12 writes, 2 s AC-only sleep-aware thermal loop, dynamic charging refresh cadence, and skin/battery thermal bypass v2; all host ASan/UBSan suites PASS (227 charge-thermal + 16762 battery + 8441/44 power-policy + 160 literal IOLog checks)."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattmgr.c"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py"
+result = "Added one-shot two-step SC8581 OVPGATE unlatch state machine (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0 -> refresh) in ShengBattmgr and ShengBattery triggered when the keyboard cover is attached while UsbOnline==0 and UsbVoltage<2000 mV (once after channel settle and once per new UCSI cable generation), preventing VBUS/WPCGATE lockout with powered USB-C monitors; 17248 battmgr checks (+25 ShengBattery contract checks) PASS."
 
 [[area]]
 id = "packaging"
@@ -2508,6 +2529,13 @@ reference = "package/tests/sheng_dp_core_host.c"
 revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
 command = "python3 scripts/check-sheng-dp-host.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
 result = "Expanded sheng_dp_core_host.c (258 checks C11+C++17), sheng_dpu9_backend_host.cpp, and check-sheng-dp-host.py to cover external DP UBWC 4.0 SSPP encoding (single/dual-LM), HBB fetch config, coverage bounds, scanout slots 4..6, and dp_status UBWC telemetry (ubwc/uflips/uerr); all ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
+result = "Extended read-only kern.unixnu_charger_diag with live usb-ucsi telemetry from weak_import native_usb_stats[54] and expanded host tests (sheng_dp_core_host.c 268 checks for short AltMode notices and pan= telemetry; battmgr_host.c 17248 checks for 0xda OVPGATE unlatch normal/timeout/error paths); all ASan/UBSan suites PASS."
 
 [[area]]
 id = "arm64e-os"
