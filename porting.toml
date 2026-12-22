@@ -432,6 +432,11 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
+
+[[area.evidence]]
 kind = "host"
 reference = "package/ShengDpu9Backend.cpp"
 revision = "bfb976e4c0e426ad9abfdee1ea0561068fcda5d2"
@@ -764,6 +769,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The keyboard objects and bindings are built as before."
 
 [[area.evidence]]
 kind = "source"
@@ -1234,7 +1244,7 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 [[area.evidence]]
 kind = "source"
 reference = "scripts/usb-xhci-26C5035r.json"
-result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were set by hand from the disassembly; add them again after regenerating the file. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
+result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
 
 [[area.evidence]]
 kind = "host"
