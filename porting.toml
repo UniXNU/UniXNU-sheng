@@ -1387,6 +1387,11 @@ limits = ["Current-image device checks pending: cancellation/timeout completion,
 next_action = ["Complete the pending device checks and tune packet processing, scheduling and power from the measured results."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/check-wifi-association.py"
+result = "WifiNet selects the 540-byte association result on iPadOS 27 and the 548-byte result on macOS 27. The fixture exercises cached scan completion, timer reuse, radio refusal, credential lengths and checksum defaults. Repeated Settings scans, joins and traffic on 24A446 still need a device check with this change."
+
+[[area.evidence]]
 kind = "host"
 reference = "scripts/build-wifi-userspace.py"
 command = "python3 scripts/build-wifi-userspace.py OUT ios27"
@@ -2063,6 +2068,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-wifi-firmware.py"
+result = "The WCN7850 fixture checks hashes in the firmware cache and simulates a missing optional join file through a read-only VFS mock. Unknown names and traversal attempts must fail before opening a file."
 
 [[area.evidence]]
 kind = "source"
