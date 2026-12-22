@@ -1517,6 +1517,13 @@ revision = "c960029cff3c540494f0314815a907e40169d320"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out && python3 scripts/check-sheng-dp-host.py"
 result = "Pinned drivers/QcomDwc3 to 7d2219763f18c9df89f1ba0cb60294d9446e136a: aligned UCSI init/connector-change sequencing with Linux ucsi.c (GET_ALTERNATE_MODES during init, non-fatal GET_CAM_SUPPORTED before ACK_CI, post-ACK GET_CONNECTOR_STATUS re-read, 3 s CCI_BUSY grace window), added PS5169 SAFE mode on unplug in enterRole(kRoleNone) with orientation-preserving re-enable in followOrientation(), and added one-shot ALTMODE_PAN_EN hotplug refresh in ShengBattery.cpp. All host ASan/UBSan suites PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/5682b962bc80047c974e0c369d6a745f932cf5af"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out && python3 scripts/check-sheng-dp-host.py"
+result = "Pinned drivers/QcomDwc3 to 5682b962bc80047c974e0c369d6a745f932cf5af for strict 1:1 parity with official sheng-u-oss Linux drivers: gated UCSI GET_ALTERNATE_MODES (0x0c) behind UCSI_CAP_ALT_MODE_DETAILS (skipped when features=0), added UCSI_GET_ERROR_STATUS (0x13) on CCI_ERROR and post-ACK status change loop per ucsi.c, matched ps5169.c GPIO 7 suspend/50ms resume power cycle and Device-mode 0x04=0x44 config, aligned ALTMODE_PAN_EN delay to 20 ms per altmode-glink.c, and removed non-stock DP SET_UOR and hotplug PAN resend workarounds from ShengBattery.cpp. All host ASan/UBSan suites PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1933,6 +1940,13 @@ reference = "package/ShengBattmgr.c"
 revision = "c960029cff3c540494f0314815a907e40169d320"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Aligned SC8581 0xda OVPGATE unlatch and keyboard 0xe4 AUTO-MOS re-arm timing in ShengBattmgr/ShengBattery: added 1500 ms post-0xda settle window with fresh ADSP poll before evaluating 0xe4 re-arm, extended 0xe4=0 AUTO-MOS hold up to 2500 ms with 500 ms BmUsbOnline polling, and restored 0xe4=1 early as soon as BmUsbOnline==1 arrives. All host suites PASS (17858 battmgr + 25 contract + 227 charge-thermal + 8441/44 power-policy + 166 log-format checks)."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattmgr.c"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Removed non-stock automatic 0xda (XM_PROP_DAM_OVPGATE) and 0xe4 toggle workarounds from ShengBattmgr and ShengBattery so keyboard cover attachment sends only OP_BOARD_SET(0xe4, 1/0) on real cover attach/detach, matching official sheng-u-oss nanosic_platform.c and main_charge.c 1:1. All host ASan/UBSan suites PASS."
 
 [[area]]
 id = "packaging"
@@ -2641,6 +2655,13 @@ reference = "package/tests/battmgr_host.c"
 revision = "c960029cff3c540494f0314815a907e40169d320"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
 result = "Expanded battmgr_host.c to verify normal refresh polling proceeds while holding keyboard 0xe4=0 (stage 5 AUTO-MOS wait) so BmUsbOnline==1 can restore 0xe4=1 early; 17858 battmgr + 25 ShengBattery contract checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/battmgr_host.c"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Removed deleted non-stock 0xda/0xe4 pulse cases from battmgr_host.c after aligning ShengBattmgr/ShengBattery 1:1 with official sheng-u-oss keyboard plugin behavior; all host ASan/UBSan suites PASS."
 
 [[area]]
 id = "arm64e-os"
