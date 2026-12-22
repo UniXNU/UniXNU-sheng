@@ -22,6 +22,9 @@ volatile int32_t native_als_stats[16];
  * [3] als_suid.high lo32, [4] last ind src_suid.low lo32, [5] suid mismatch count,
  * [6] total sub-events seen, [7] last error event code, [8..15] ring of last 8 msg_ids. */
 volatile uint32_t native_als_ev_stats[16];
+char native_als_pkt_log[640];
+static uint32_t gAlsPktPos;
+static uint32_t gAlsPktCount;
 
 extern int PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg) __attribute__((weak_import));
 extern int sheng_qrtr_register_port(uint32_t service, uint32_t instance, uint32_t port, QcomQrtrReceive receive, void *context);
@@ -53,6 +56,53 @@ typedef struct {
 } ShengAlsState;
 
 static ShengAlsState gAls;
+
+static void pkt_put_ch(char c)
+{
+    if (gAlsPktPos + 1u < sizeof(native_als_pkt_log)) {
+        native_als_pkt_log[gAlsPktPos++] = c;
+        native_als_pkt_log[gAlsPktPos] = '\0';
+    }
+}
+
+static void pkt_put_dec(uint32_t v)
+{
+    char tmp[12];
+    unsigned n = 0;
+    if (v == 0u) { pkt_put_ch('0'); return; }
+    while (v > 0u && n < sizeof tmp) { tmp[n++] = (char)('0' + (v % 10u)); v /= 10u; }
+    while (n > 0u) pkt_put_ch(tmp[--n]);
+}
+
+static void pkt_put_hex32(uint32_t v)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 28; i >= 0; i -= 4) pkt_put_ch(hex[(v >> i) & 0xfu]);
+}
+
+static void pkt_put_hex_bytes(const uint8_t *p, uint32_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    for (uint32_t i = 0; i < n; i++) {
+        pkt_put_ch(hex[p[i] >> 4]);
+        pkt_put_ch(hex[p[i] & 0xfu]);
+    }
+}
+
+static void pkt_log_event(uint32_t msg_id, uint32_t src_lo, uint32_t plen, const uint8_t *pay)
+{
+    if (gAlsPktCount >= 16u || gAlsPktPos + 48u >= sizeof(native_als_pkt_log)) return;
+    if (gAlsPktCount > 0u) pkt_put_ch(' ');
+    pkt_put_dec(msg_id);
+    pkt_put_ch(':');
+    pkt_put_hex32(src_lo);
+    pkt_put_ch(':');
+    pkt_put_dec(plen);
+    pkt_put_ch(':');
+    const uint32_t cpy = plen < 12u ? plen : 12u;
+    pkt_put_hex_bytes(pay, cpy);
+    gAlsPktCount++;
+}
 
 static int str_eq(const char *a, const char *b)
 {
@@ -154,6 +204,7 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         const uint32_t seq = native_als_ev_stats[6];
         native_als_ev_stats[8u + (seq & 7u)] = ev.ev_msg_ids[i];
         native_als_ev_stats[6] = seq + 1u;
+        pkt_log_event(ev.ev_msg_ids[i], (uint32_t)ev.src_suid.low, ev.ev_plens[i], ev.ev_pay[i]);
     }
 
     const uint32_t mseq = __atomic_load_n(&gAls.manual_seq, __ATOMIC_ACQUIRE);
@@ -246,6 +297,81 @@ int sheng_als_enabled(void)
     return gAls.mode != 0u;
 }
 
+int sheng_als_debug_cmd(int cmd)
+{
+    uint8_t pb[160];
+    size_t n = 0;
+    if (!gAls.mode || !gAls.svc_up) return -1;
+    switch (cmd) {
+    case 1:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_STD_ON_CHANGE_CFG,
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP, NULL, 0u);
+        break;
+    case 2:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_STD_ON_CHANGE_CFG,
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, NULL, 0u);
+        break;
+    case 3:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_sensor_cfg_ex(pb, sizeof pb, gAls.als_suid, 0x40A00000u, /* 5.0 Hz */
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+        break;
+    case 4:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_sensor_cfg_ex(pb, sizeof pb, gAls.als_suid, 0x41200000u, /* 10.0 Hz */
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP);
+        break;
+    case 5:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_STD_ATTR_REQ,
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, NULL, 0u);
+        break;
+    case 6:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_STD_FLUSH_REQ,
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, NULL, 0u);
+        break;
+    case 7:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_CLIENT_DISABLE_REQ,
+                                        QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, NULL, 0u);
+        gAls.sensor_enabled = 0;
+        break;
+    case 8:
+        n = qsh_pb_encode_suid_lookup_ex(pb, sizeof pb, SHENG_ALS_DATA_TYPE, 0,
+                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+        break;
+    case 9:
+        gAlsPktPos = 0u;
+        gAlsPktCount = 0u;
+        native_als_pkt_log[0] = '\0';
+        return 0;
+    case 10:
+        n = qsh_pb_encode_suid_lookup_ex(pb, sizeof pb, "rgb", 1,
+                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+        break;
+    case 11:
+        n = qsh_pb_encode_suid_lookup_ex(pb, sizeof pb, "proximity", 1,
+                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+        break;
+    case 12:
+        n = qsh_pb_encode_suid_lookup_ex(pb, sizeof pb, "accel", 1,
+                                         QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+        break;
+    case 13:
+        if (!gAls.has_suid) return -2;
+        n = qsh_pb_encode_client_req_ex(pb, sizeof pb, gAls.als_suid, QSH_MSGID_STD_ON_CHANGE_CFG,
+                                        QSH_CLIENT_PROC_SSC, QSH_DELIVERY_WAKEUP, NULL, 0u);
+        break;
+    default:
+        return -3;
+    }
+    if (!n) return -4;
+    return send_pb(pb, n);
+}
+
 void sheng_als_notify_manual(int32_t nits_16_16)
 {
     if (!__atomic_load_n(&gAls.mode, __ATOMIC_ACQUIRE)) return;
@@ -276,6 +402,9 @@ void sheng_als_attach(void)
     native_als_stats[3] = -1;
     native_als_stats[14] = 1;
     for (unsigned i = 0; i < 16u; ++i) native_als_ev_stats[i] = 0u;
+    gAlsPktPos = 0u;
+    gAlsPktCount = 0u;
+    native_als_pkt_log[0] = '\0';
     if (!mode) return;
 
     if (sheng_qrtr_register_port(0u, 0u, SHENG_ALS_CLIENT_PORT, als_receive, NULL) != 0) {

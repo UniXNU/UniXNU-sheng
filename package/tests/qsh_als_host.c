@@ -17,6 +17,8 @@ static unsigned gChecks;
 /* ---- Mock platform/QRTR shims for ShengAls.c ---- */
 extern volatile int32_t native_als_stats[16];
 extern volatile uint32_t native_als_ev_stats[16];
+extern char native_als_pkt_log[640];
+extern int sheng_als_debug_cmd(int cmd);
 extern int sheng_als_enabled(void);
 extern void sheng_als_attach(void);
 extern void sheng_als_notify_manual(int32_t nits_16_16);
@@ -488,6 +490,18 @@ static void test_lifecycle(void)
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", zero);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gTxCount == 1u && native_als_stats[1] == 3);
+    CHECK(strstr(native_als_pkt_log, "768:") != NULL);
+
+    /* Diagnostic commands emit expected QSH msg_ids and clear packet log */
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(sheng_als_debug_cmd(3) == 0 && decode_last_tx_msgid() == QSH_MSGID_STD_SENSOR_CFG);
+    CHECK(sheng_als_debug_cmd(5) == 0 && decode_last_tx_msgid() == QSH_MSGID_STD_ATTR_REQ);
+    CHECK(sheng_als_debug_cmd(6) == 0 && decode_last_tx_msgid() == QSH_MSGID_STD_FLUSH_REQ);
+    CHECK(sheng_als_debug_cmd(12) == 0 && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(sheng_als_debug_cmd(9) == 0 && native_als_pkt_log[0] == '\0');
+    CHECK(sheng_als_debug_cmd(99) == -3);
 }
 
 static void test_als_hid_core(void)

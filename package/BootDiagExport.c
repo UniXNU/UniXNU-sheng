@@ -415,6 +415,8 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 // Read with `sysctl -n kern.unixnu_als_diag`.
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
+extern char native_als_pkt_log[640] __attribute__((weak_import));
+extern int sheng_als_debug_cmd(int cmd) __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
@@ -423,7 +425,9 @@ extern char native_fastrpc_misses[192] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1536];
+  const size_t cap = 2304u;
+  char *text = IOMallocData(cap);
+  if (!text) return ENOMEM;
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -431,72 +435,93 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     static const char f_als[] BDE_DC =
       "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n";
     const volatile int32_t *a = native_als_stats;
-    int n = snprintf(text + at, sizeof text - at, f_als,
+    int n = snprintf(text + at, cap - at, f_als,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_ev_stats) {
     static const char f_alsev[] BDE_DC =
       "als-ev: rsp=%u rerr=%x suid=%x:%x src=%x mm=%u ev=%u ec=%u ids=%u,%u,%u,%u,%u,%u,%u,%u\n";
     const volatile uint32_t *e = native_als_ev_stats;
-    int n = snprintf(text + at, sizeof text - at, f_alsev,
+    int n = snprintf(text + at, cap - at, f_alsev,
                      e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
                      e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_pkt_log && native_als_pkt_log[0]) {
+    static const char f_alspkt[] BDE_DC = "als-pkt: %.639s\n";
+    int n = snprintf(text + at, cap - at, f_alspkt, native_als_pkt_log);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_qrtr_stats) {
     static const char f_qrtr[] BDE_DC =
       "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x\n";
     const volatile int32_t *q = native_qrtr_stats;
-    int n = snprintf(text + at, sizeof text - at, f_qrtr,
+    int n = snprintf(text + at, cap - at, f_qrtr,
                      q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
                      q[8], q[9], q[10], q[11], q[12], q[13]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_qrtr_text && native_qrtr_text[0]) {
     static const char f_qt[] BDE_DC = "qrtr-svc: %.95s\n";
-    int n = snprintf(text + at, sizeof text - at, f_qt, native_qrtr_text);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    int n = snprintf(text + at, cap - at, f_qt, native_qrtr_text);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_tftp_stats) {
     static const char f_tftp[] BDE_DC =
       "tftp: att=%d rrq=%d wrq=%d srv=%d eno=%d rx=%d\n";
     const volatile int32_t *t = native_tftp_stats;
-    int n = snprintf(text + at, sizeof text - at, f_tftp,
+    int n = snprintf(text + at, cap - at, f_tftp,
                      t[0], t[1], t[2], t[3], t[4], t[5]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_fastrpc_stats) {
     static const char f_frpc[] BDE_DC =
       "fastrpc: st=%d rv=%d cb=%d rx=%d flis=%d hit=%d miss=%d wr=%d dma=%x heap=%x up=%d def=%d tx=%d sc=%x h=%x ro=%d\n";
     const volatile int32_t *f = native_fastrpc_stats;
-    int n = snprintf(text + at, sizeof text - at, f_frpc,
+    int n = snprintf(text + at, cap - at, f_frpc,
                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_fastrpc_misses && native_fastrpc_misses[0]) {
     static const char f_fmiss[] BDE_DC = "fastrpc-miss: %.191s\n";
-    int n = snprintf(text + at, sizeof text - at, f_fmiss, native_fastrpc_misses);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    int n = snprintf(text + at, cap - at, f_fmiss, native_fastrpc_misses);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_hid_stats) {
     static const char f_alshid[] BDE_DC =
       "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
     const volatile int32_t *h = native_als_hid_stats;
-    int n = snprintf(text + at, sizeof text - at, f_alshid,
+    int n = snprintf(text + at, cap - at, f_alshid,
                      h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
-    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
 #pragma clang diagnostic pop
-  if (!at) return ENOTSUP;
-  text[at] = 0;
-  return SYSCTL_OUT(req, text, at + 1);
+  int error = ENOTSUP;
+  if (at) {
+    text[at] = 0;
+    error = SYSCTL_OUT(req, text, at + 1);
+  }
+  IOFreeData(text, cap);
+  return error;
 }
 static const char d_als_diag[] BDE_DC = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag, "A",
             d_als_diag);
+
+static int unixnu_als_cmd SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_als_debug_cmd) return ENOTSUP;
+  int value = 0;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  return sheng_als_debug_cmd(value) < 0 ? EINVAL : 0;
+}
+static const char d_als_cmd[] BDE_DC = "Root-only QSH ALS diagnostic command trigger";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_cmd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_als_cmd, "I",
+            d_als_cmd);
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
