@@ -416,7 +416,6 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
 extern char native_als_pkt_log[640] __attribute__((weak_import));
-extern int sheng_als_debug_cmd(int cmd) __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
@@ -456,11 +455,11 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_qrtr_stats) {
     static const char f_qrtr[] BDE_DC =
-      "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x\n";
+      "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x res=%d\n";
     const volatile int32_t *q = native_qrtr_stats;
     int n = snprintf(text + at, cap - at, f_qrtr,
                      q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7],
-                     q[8], q[9], q[10], q[11], q[12], q[13]);
+                     q[8], q[9], q[10], q[11], q[12], q[13], q[14]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_qrtr_text && native_qrtr_text[0]) {
@@ -510,18 +509,6 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 static const char d_als_diag[] BDE_DC = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag, "A",
             d_als_diag);
-
-static int unixnu_als_cmd SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
-  if (!&sheng_als_debug_cmd) return ENOTSUP;
-  int value = 0;
-  const int result = sysctl_handle_int(oidp, &value, 0, req);
-  if (result || !req->newptr) return result;
-  return sheng_als_debug_cmd(value) < 0 ? EINVAL : 0;
-}
-static const char d_als_cmd[] BDE_DC = "Root-only QSH ALS diagnostic command trigger";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_cmd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_als_cmd, "I",
-            d_als_cmd);
 
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"

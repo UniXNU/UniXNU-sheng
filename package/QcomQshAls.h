@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure C11, zero-allocation, integer-only QMI SNS_CLIENT_SVC (400) + QSH protobuf codec
  * and auto-brightness controller for SM8550 ADSP ambient light sensor (ambient_light).
- * Wire protocol aligned with SharkyWOA qsh_als_proto.h. No floating-point instructions used. */
+ * Wire protocol follows Qualcomm SEE/QSH protobuf definitions. No floating-point instructions used. */
 #ifndef QCOM_QSH_ALS_H
 #define QCOM_QSH_ALS_H
 
@@ -40,7 +40,7 @@ extern "C" {
 #define QSH_DELIVERY_WAKEUP             0u
 #define QSH_DELIVERY_NO_WAKEUP          1u
 
-/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng, SharkyWoA g_PctToDbv[0] = DBV 100) */
+/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng minimum DBV 100) */
 #define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
 #define SHENG_ALS_MAX_NITS              500u
 #define SHENG_ALS_MAX_MILLILUX          100000000u  /* 100,000 lux */
@@ -142,13 +142,13 @@ static inline size_t qsh_pb_encode_client_req_ex(uint8_t *out, size_t cap,
     return (w.err == QSHPB_OK) ? w.pos : 0u;
 }
 
-/* Encode sns_client_request_msg (fixed32 msg_id + APSS NO_WAKEUP suspend_config + sns_std_request). */
+/* Encode sns_client_request_msg (fixed32 msg_id + suspend_config + sns_std_request). */
 static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
                                               QshSuid suid, uint32_t msg_id,
                                               const uint8_t *inner_payload, size_t inner_len)
 {
     return qsh_pb_encode_client_req_ex(out, cap, suid, msg_id,
-                                       QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP,
+                                       QSH_CLIENT_PROC_SSC, QSH_DELIVERY_NO_WAKEUP,
                                        inner_payload, inner_len);
 }
 
@@ -170,7 +170,7 @@ static inline size_t qsh_pb_encode_suid_lookup_ex(uint8_t *out, size_t cap, cons
 
 static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type)
 {
-    return qsh_pb_encode_suid_lookup_ex(out, cap, data_type, 1, QSH_CLIENT_PROC_APSS, QSH_DELIVERY_NO_WAKEUP);
+    return qsh_pb_encode_suid_lookup_ex(out, cap, data_type, 1, QSH_CLIENT_PROC_SSC, QSH_DELIVERY_NO_WAKEUP);
 }
 
 static inline size_t qsh_pb_encode_sensor_cfg_ex(uint8_t *out, size_t cap, QshSuid sensor_suid,
