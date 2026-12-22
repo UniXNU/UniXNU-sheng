@@ -609,6 +609,13 @@ revision = "3c5ab850656e1066d92490c3152f4dea51afe5e3"
 command = "xcrun size -m && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-log-formats.py"
 result = "Moved ShengSensorsVfs.h static config/prefix/dir strings and QcomFastrpcListener.h kPath into __DATA,__firmware on macOS (__DATA_CONST,__const on other Darwin) to free ~1.5 KiB from __PRELINK_TEXT vs the 688 B (0x2b0) shortfall (0x1db2b0 vs 0x1db000 whole pages in CI run 50604889806); all host suites PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py"
+result = "Registered ShengBattmgr.h, ShengAdc5Gen3.h, and ShengChargeThermal.h in the board display archive source fingerprint and compiled ShengBattery.cpp and ShengBattmgr.c with -Oz to preserve __PRELINK_TEXT headroom; all host suites PASS."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -888,6 +895,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "2b40a2c0536be2c24b99a9dc94255519741e6e66"
 command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qsh-als-host.py"
 result = "Compiled ShengAls.c and ShengTftp.c with -Oz for __PRELINK_TEXT headroom; keyboard build units unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py"
+result = "Added ShengAdc5Gen3.h, ShengChargeThermal.h, and ShengBattmgr.h to the board archive fingerprint and compiled ShengBattery.cpp/ShengBattmgr.c with -Oz; keyboard cover units unchanged."
 
 [[area]]
 id = "gpu"
@@ -1352,6 +1366,13 @@ revision = "0dfcbc71a304246a65f9076e6ca19d1c11026d53"
 command = "fastboot boot boot-8gb-dpu-vblank.img && ssh sysctl kern.unixnu_disp_diag"
 result = "Enabled dpu-vblank=1 in macos-27.3-26C5035r kernel_args (925 of 1000 bytes); USB stacks unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py"
+result = "Integrated PMK8550 ADC5_GEN3 board thermistor sampling, Xiaomi sheng charging thermal policy, and USB-C NTC safety backstop into ShengBattery.cpp; UCSI/DWC3/MiPPS USB role paths unchanged and all host suites PASS."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -1532,7 +1553,7 @@ result = "Raised QcomQrtr MAX_PACKET to 1200u, QCOM_QRTR_MAX_LOCAL to 12u, AdspP
 id = "power"
 status = "implemented"
 components = ["AppleKeyStoreState"]
-paths = ["package/ShengSleep.*", "package/ShengLed.*", "package/ShengScm*", "package/tests/sheng_sleep_host.c", "scripts/check-sheng-sleep-host.py", "package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*", "package/ThermalProbe.*", "package/ThermalLevel.*", "package/ThermalPolicy.h", "package/tests/thermallevel_host.c", "package/tests/thermal_policy_host.c", "scripts/check-thermal-level-host.py", "scripts/check-thermal-policy-host.py", "package/BoardClock.*", "package/tests/thermal_host.c", "package/tests/boardclock_host.c", "package/tests/battmgr_host.c", "package/*ChargeAuth*", "scripts/check-charger-auth-host.py", "scripts/charge-sheng-linux.py", "package/linux-log/charge.cpp", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/run-sheng-charge-test.py", "scripts/read-sheng-log.py"]
+paths = ["package/ShengSleep.*", "package/ShengLed.*", "package/ShengScm*", "package/tests/sheng_sleep_host.c", "scripts/check-sheng-sleep-host.py", "package/*Battery*", "package/*Battmgr*", "package/*Power*", "package/*PlatformPower*", "package/QcomQmp*", "package/QcomRpmh*", "package/QcomScm.h", "scripts/*power*", "scripts/*battery*", "scripts/*pmgr*", "package/ThermalProbe.*", "package/ThermalLevel.*", "package/ThermalPolicy.h", "package/tests/thermallevel_host.c", "package/tests/thermal_policy_host.c", "scripts/check-thermal-level-host.py", "scripts/check-thermal-policy-host.py", "package/BoardClock.*", "package/tests/thermal_host.c", "package/tests/boardclock_host.c", "package/tests/battmgr_host.c", "package/*ChargeAuth*", "package/ShengAdc5Gen3.h", "package/ShengChargeThermal.h", "package/tests/charge_thermal_host.c", "scripts/check-charge-thermal-host.py", "scripts/check-charger-auth-host.py", "scripts/charge-sheng-linux.py", "package/linux-log/charge.cpp", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/run-sheng-charge-test.py", "scripts/read-sheng-log.py"]
 inputs = ["Board PMGR integration, clocks/regulators and per-peripheral power requirements.", "ADSP battery manager: PMIC GLINK owner 32778 on PMIC_RTR_ADSP_APPS; board properties use opcode 0x50; fuel gauges 0x8a/0x8b and 0xa6/0xa7."]
 configuration = ["CONFIG_XNU_SHENG_PMGR=y; pmgr=2 selects the board integration.", "AppleKeyStoreState is selected with the OS event integration.", "adsp=2 publishes the battery as an IOPMPowerSource; battery=0 leaves it off.", "usb-sdp-ma sets the input limit on a standard computer port (default 900; 0 keeps the firmware limit).", "cpufreq=4 scales the CPU domains with load (cpufreq-min sets a floor in MHz); cpufreq=3 fixes the highest non-turbo level.", "gpu-dcvs=1 scales the GPU clock with its busy time (gpu-dcvs-min sets the floor level, default 3); gpu-perf fixes a level instead."]
 procedure = ["Document each clock, regulator and firmware-owned state before enabling power transitions.", "Check battery units and update behavior separately from suspend/resume and peripheral power.", "Read the [battery], [battery-raw] and [charger] log lines with scripts/read-sheng-log.py."]
@@ -1721,6 +1742,13 @@ reference = "package/GpuPowerProbe.cpp"
 revision = "b8c1396383bb40137a742ad811440babead85dcd"
 command = "python3 scripts/check-gpu-dcvs-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Restored mainline GPU DCVS defaults (active-min=1, idle-ms=80, boost-ms=0, hid-boost=0, 85% top, 1.1x need_mhz, 4+hold step-down) while preserving desktop display_wake and 1 C thermal hysteresis; all host tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengChargeThermal.h"
+revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Implemented PMK8550 ADC5_GEN3 board thermistor reader (ShengAdc5Gen3.h: quiet/cpu/wifi/charger0/usb 100k NTCs with adcmap7_100k), official Xiaomi sheng VIRTUAL-SENSOR, 12-step [MONITOR-BAT], incremental PID [SIC-BAT] across NORMAL/CHG-ONLY/TGAME profiles, pack JEITA & USB-C NTC safety backstops, ADSP OP_BATTERY_SET (0x31) prop 10/12 writes, 2 s AC-only sleep-aware thermal loop, dynamic charging refresh cadence, and skin/battery thermal bypass v2; all host ASan/UBSan suites PASS (227 charge-thermal + 16762 battery + 8441/44 power-policy + 160 literal IOLog checks)."
 
 [[area]]
 id = "packaging"
@@ -2351,6 +2379,13 @@ reference = "package/BootDiagExport.c"
 revision = "40f37b0ad492906c8e179773647b36f18e99d46c"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-aks-diag-export-host.py"
 result = "Added read-only kern.unixnu_als_diag sysctl exporting native_als_stats, native_qrtr_stats, native_qrtr_text, native_tftp_stats, and native_fastrpc_stats via weak_import hooks; both host suites PASS (123 ALS checks). Not yet run on hardware."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
+command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-log-formats.py"
+result = "Extended read-only kern.unixnu_charger_diag sysctl with charger-thermal line exporting native_charge_thermal_stats (ADC5_GEN3 NTCs, VIRTUAL-SENSOR, profile, JEITA/USB flags, thermal level and FCC applied/acked/sets/results) via weak_import."
 
 [[area]]
 id = "arm64e-os"
