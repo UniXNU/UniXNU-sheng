@@ -439,6 +439,11 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
+
+[[area.evidence]]
 kind = "host"
 reference = "package/ShengDpu9Backend.cpp"
 revision = "bfb976e4c0e426ad9abfdee1ea0561068fcda5d2"
@@ -799,6 +804,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The keyboard objects and bindings are built as before."
 
 [[area.evidence]]
 kind = "source"
@@ -1265,6 +1275,23 @@ findings = ["The macOS desktop transport builds BootShim, board firmware and Dar
 completion = ["A Mac enumerates the device, usbmuxd lists it and lockdownd answers, at 10 Gbps on a USB 3 cable and 480 Mbps on a USB 2 cable.", "A physical reconnect re-enumerates.", "Trust appears on the panel, the Mac pairs and starts a session, and lockdownd starts installation_proxy, afc, atc and diagnostics_relay."]
 limits = ["Sustained transfers and app installation have not run.", "One cable orientation has run on USB 3.", "Host mode runs Apple's xHCI stack and completes commands; enumerating a peripheral is not verified.", "MobileDeviceMinimumVersion has no answer; a Mac treats that as no update needed.", "fairplayd.A2 and adid stay disabled: with both enabled, SpringBoard does not finish starting."]
 next_action = ["Run a sustained transfer and an app installation.", "Test the reverse cable orientation on USB 3.", "Verify peripheral enumeration in host mode."]
+
+[[area.evidence]]
+kind = "source"
+reference = "drivers/QcomDwc3"
+result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (feat/dp-ucsi-xhci): merges xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+command = "Compile QcomDwc3.cpp as arm64e with the macOS kernel flags against the generated OriginalUsbXhciABI.h"
+revision = "34d454f1d52e022dfb23951dfd33bae2123e306d"
+result = "The pinned driver 7c13943a757cd5e0234b51e13b159c858de6b57b and the host-mode driver both compile with -Werror. This revision has not run on hardware."
 
 [[area.evidence]]
 kind = "source"
@@ -1903,6 +1930,11 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
+
+[[area.evidence]]
+kind = "source"
 reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
 
@@ -2215,6 +2247,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BootDiagExport.c"
+result = "kern.unixnu_usb_diag returns the text of qcom_dwc3_format_diag() (roles, controller registers, interrupter progress, first failed transfers). It returns ENOTSUP with a driver that has no such function."
 
 [[area.evidence]]
 kind = "source"
