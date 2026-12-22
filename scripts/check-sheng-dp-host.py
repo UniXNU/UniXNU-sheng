@@ -94,7 +94,13 @@ for marker in (
     'sheng_dp_dpu_plan_mode',
     'sheng_dp_dpu_start',
     'sheng_dp_dpu_flip',
+    'sheng_dp_dpu_flip_ubwc',
     'sheng_dp_dpu_stop',
+    'sheng_dp_compute_sspp_frame',
+    'dpDpuResetUbwcPipe',
+    'dpDpuObserveUbwcErrors',
+    'native_dpu_ubwc_ready',
+    'native_dpu_ubwc_hbb',
     'sheng_dp_dpu_is_active',
     'sheng_dp_is_active',
     'sheng_dp_sleep_quiesce',
@@ -148,9 +154,18 @@ for marker in (
     'sheng_display_standby_wait_awake',
     'sheng_system_sleeping',
     'dispClockReady',
+    'native_dpu_ubwc_ready',
+    'native_dpu_set_scanout_slot',
+    'native_dpu_retain_ubwc_companion',
+    'native_dpu_ubwc_companion_matches',
+    'sheng_dp_ubwc_covers',
+    'sheng_dp_dpu_flip_ubwc',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+board_toml = (ROOT / 'board.toml').read_text()
+if '"dp=3"' not in board_toml:
+    raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
 cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
 if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
     raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')

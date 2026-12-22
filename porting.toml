@@ -182,6 +182,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
 command = "python3 tomllib check on board.toml && python3 scripts/check-sensors-fastrpc-host.py"
 result = "Expanded owned_memory_outside_reserved from 0xd0000000:0x11000 to 0xd0000000:0x70000 (16 KiB-aligned within the 76.94 MiB conventional low-DRAM gap 0xd0000000..0xd4d00000) to provide dedicated <4 GiB DMA windows for ShengFastRpc metadata (0xd0020000, 16 KiB) and listener heap (0xd0030000, 256 KiB)."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib kernel_args length check (930 bytes < 1000)"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 B < 1000 B) for USB-C DisplayPort Alt-Mode external display with DPU 9.0 UBWC 4.0 and INTF_0 VSync IRQ; host-verified only, awaiting on-device external monitor verification."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -432,6 +439,11 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
+
+[[area.evidence]]
 kind = "host"
 reference = "package/ShengDpu9Backend.cpp"
 revision = "bfb976e4c0e426ad9abfdee1ea0561068fcda5d2"
@@ -637,6 +649,34 @@ revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
 command = "fastboot boot ci-51027095063/boot-8gb.img && ssh sysctl -n kern.unixnu_als_diag && ioreg -r -c ShengAlsHidService && log show WindowServer commitBrightness"
 result = "Deferred CurrentLux publication until the first live QSH sample and verified end-to-end auto-brightness on sheng 8GB: als st=6 rx=21 err=0 smp=8 mlux=64000, als-hid in=8 tx=8 cp=7 lux=64 CurrentLux=64, WindowServer commitBrightness ambient lux=62 -> sdr=81.42 nits (DBV 1449..1452), smooth shading/brightening transitions confirmed live."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Implemented external DisplayPort DPU 9.0 UBWC 4.0 direct scanout on DMA4/DMA5 strictly aligned with internal ShengDpu9Backend: exported native_dpu_ubwc_hbb(), added pure-C UBWC coverage/SSPP encoder (SRC_IMG_SIZE, SRC0/SRC2 flag+pixel planes, YSTRIDE0/1, WZYX unpack, UBWC_STATIC_CTRL RGB 4.0, FETCH_CONFIG HBB, SW_PIX_EXT, W1C error observation/clear, clean linear reset on stop/transition) in ShengDpCore.h and ShengDp.cpp, wired UBWC companion lookup/staleness/lifetime and DPU scanout slot 4..6 registration in ShengExternalDisplay.cpp, and enabled dp=3 in macOS board.toml. All host ASan/UBSan tests PASS (sheng_dp_core_host 258 checks C11+C++17, sheng_dpu9_backend_host PASS, 160 IOLog checks PASS); awaiting on-device verification."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDp.cpp"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
+result = "Fixed USB-C AltMode PAN handshake ordering and decode resilience: schedule ALTMODE_PAN_EN at 200 ms after PMIC_RTR_ADSP_APPS opens (before UCSI PPM_RESET at 1500 ms) with bounded 1 s retry until ACK, decode short >=12 B USBC_NOTIFY_IND and legacy SC8180X notices so ALTMODE_PAN_ACK is never skipped, cache early AltMode events arriving before sheng_dp_probe(), re-trigger PAN enable on kern.unixnu_dp_ctrl=1 when unacked, and export pan= handshake counters in kern.unixnu_dp_status. Host ASan/UBSan tests PASS (268 C11+C++17 DP checks, 17248 battery checks, 162 IOLog checks); awaiting on-device single-cable USB-C monitor verification."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengDp.cpp"
+revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
+command = "fastboot boot ci-51066557474/boot-8gb.img && ssh sysctl -n kern.unixnu_dp_status && sysctl -n kern.unixnu_charger_diag"
+result = "Verified live on sheng 8GB: ALTMODE_PAN_EN acked on first try (pan=1/1 r0 op=0x15:16) and UCSI reached Ready (st=9 ver=110); single-cable powered USB-C DP monitor reported stat=0x202b0000 (PD Consumer, Partner=DFP, AltMode=0, QcomDwc3Xdci Disconnected/OnBus=No). Added guarded 1-shot UCSI SET_UOR(DFP) after 2 s when PD partner stays DFP with no USB host enumeration so ADSP initiates DP Alt-Mode SVDM discovery, plus pan rc= result telemetry."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengDp.cpp"
+revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
+command = "fastboot boot ci-51079645125/boot-8gb.img && ssh sysctl -n kern.unixnu_dp_status && python3 scripts/check-sheng-dp-host.py"
+result = "Verified live 4K@60Hz external DisplayPort + Dual-LM DPU 9.0 UBWC 4.0 + simultaneous PD charging with keyboard cover attached on sheng 8GB (Mi Monitor 3840x2160@60: stage=7 alt=1(5) lanes=4 rate=540000 aux ok=76 err=0 dpu active=1 dual=1 ubwc=1 flips=102 uflips=96 uerr=0 frames=1028 vblanks=1027 ur=1). Fixed dual->single LM mode-switch underrun (2560x1440@60 ur=2480/2481) by clearing MERGE_3D_2 and LM_5 before flush and always setting CTL_MERGE_3D_FLUSH + FLUSH_MERGE3D/LM5/DMA5 in dpDpuStopLocked() and dpDpuStartLocked()."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -764,6 +804,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The added xHCI interrupter define affects only the generated USB header. The keyboard objects and bindings are built as before."
 
 [[area.evidence]]
 kind = "source"
@@ -1233,6 +1278,23 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8"
+result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (merged to QcomDwc3 main): combines xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were added after the file was generated; add them again when it is regenerated. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+command = "Compile QcomDwc3.cpp as arm64e with the macOS kernel flags against the generated OriginalUsbXhciABI.h"
+revision = "34d454f1d52e022dfb23951dfd33bae2123e306d"
+result = "The pinned driver 7c13943a757cd5e0234b51e13b159c858de6b57b and the host-mode driver both compile with -Werror. This revision has not run on hardware."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/AudioProbe.cpp"
 result = "The 2 ms period uses the existing ADSP buffer. USB and shared SMMU setup are unchanged."
 
@@ -1419,6 +1481,34 @@ reference = "board.toml"
 revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
 command = "python3 tomllib check on board.toml && python3 -m py_compile scripts/build-gop-legacy-display-27.py"
 result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 and added ShengAlsHidService build rules in build-gop-legacy-display-27.py; USB stacks unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for USB-C DisplayPort Alt-Mode (PMIC GLINK owner 32780, FSA4480/PS5169/QMP combo mux coordination); USB host/device stacks remain unchanged when no DP Alt-Mode sink is attached."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Deferred UCSI PPM_RESET default delay to 1500 ms (overridable via ucsi-delay) and ordered PMIC GLINK AltMode PAN enable at 200 ms with 1 s ACK retry and wake/control re-enable so ADSP Type-C PD/AltMode bring-up settles before UCSI reset; host contract and ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengBattery.cpp"
+revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "On live sheng 8GB with powered USB-C monitor, UCSI reported stat=0x202b0000 (PD Consumer, Partner=DFP) with QcomDwc3Xdci Disconnected/OnBus=No; added 2 s-delayed guarded UCSI SET_UOR(DFP) in ShengBattery.cpp (skipped when QcomDwc3Xdci is enumerated by a USB host such as a Mac) to enable DP Alt-Mode DR_SWAP."
+
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/1d1ee953b9f8b22c98e9dbf1ae4a00043dcdc594"
+revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out"
+result = "Updated drivers/QcomDwc3 to 1d1ee95 (fix/ucsi-busy-recovery): added 1 s CCI_BUSY polling grace window before UCSI 6.5.2 CANCEL, bounded 3x PPM_RESET auto-recovery on command timeout, automatic revival from kUcsiFailed on incoming kUcsiOpNotify, and kUcsiFailed fallback in cableChanged(); prevents transient CCI_BUSY during SET_UOR(DFP) from wedging hotplug UCSI. Host ASan/UBSan tests PASS."
 
 [[area]]
 id = "network"
@@ -1638,6 +1728,11 @@ result = "Linux 7.3.4: SDAM bootloader reason write/readback passed, ADSP starte
 [[area.evidence]]
 kind = "source"
 reference = "package/ShengBattery.cpp"
+result = "Gated automatic UCSI SET_UOR(DFP) behind boot-arg dp-uor=1 (default off) so non-DP cables do not trigger repeated CCI_BUSY/PPM_RESET cycles, allowed manual kern.unixnu_dp_ctrl=1 PAN re-enable to resend ALTMODE_PAN_EN, and removed the keyboard-attached gate from one-shot 0xda SC8581 OVPGATE unlatch when UCSI reports connected with usb=0 and mv<2000."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengBattery.cpp"
 result = "Implementation and configuration described in this section"
 
 [[area.evidence]]
@@ -1811,6 +1906,20 @@ revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-thermal-policy-host.py && python3 scripts/check-thermal-level-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
 result = "Implemented PMK8550 ADC5_GEN3 board thermistor reader (ShengAdc5Gen3.h: quiet/cpu/wifi/charger0/usb 100k NTCs with adcmap7_100k), official Xiaomi sheng VIRTUAL-SENSOR, 12-step [MONITOR-BAT], incremental PID [SIC-BAT] across NORMAL/CHG-ONLY/TGAME profiles, pack JEITA & USB-C NTC safety backstops, ADSP OP_BATTERY_SET (0x31) prop 10/12 writes, 2 s AC-only sleep-aware thermal loop, dynamic charging refresh cadence, and skin/battery thermal bypass v2; all host ASan/UBSan suites PASS (227 charge-thermal + 16762 battery + 8441/44 power-policy + 160 literal IOLog checks)."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattmgr.c"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py"
+result = "Added one-shot two-step SC8581 OVPGATE unlatch state machine (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0 -> refresh) in ShengBattmgr and ShengBattery triggered when the keyboard cover is attached while UsbOnline==0 and UsbVoltage<2000 mV (once after channel settle and once per new UCSI cable generation), preventing VBUS/WPCGATE lockout with powered USB-C monitors; 17248 battmgr checks (+25 ShengBattery contract checks) PASS."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengBattmgr.c"
+revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py"
+result = "On live sheng 8GB with keyboard cover attached, 0xda OVPGATE unlatch raised monitor VBUS from 0 mV to 4981 mV while UsbOnline remained 0 until cover 0xe4 toggled 0 -> 1 (after which charging stayed active at 4985 mV / 1109 mA with cover re-attached). Added proactive unplug 0xda unlatch and bounded 1-shot 0xe4 re-arm (0 -> 120 ms -> 1) when UCSI connected with VBUS>=3.5 V and UsbOnline==0; all host tests PASS."
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -1823,6 +1932,11 @@ findings = ["The selected --icon-path capture requests the chosen IconServices t
 completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
 limits = ["Device logging confirms the reference/import repair passed corecrypto initialization and reached the native legacy-display constructor. The next failure exposed unrelocated absolute adapter branches. Hardware verifies the branch repair and vnode descriptor repair through OS/SystemCryptex mounting. The final collection still reports two unresolved data references and 24 trap references; later boot validation must be recorded separately.", "Image output depends on the selected ABI audits, firmware and volume policy inputs."]
 next_action = ["Attach artifact paths and exact source revisions to the next image build record."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
 
 [[area.evidence]]
 kind = "source"
@@ -2119,6 +2233,13 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
 command = "python3 tomllib check on board.toml"
 result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 in board.toml for FastRPC low-DRAM buffers; packaging layout and CI defaults unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && python3 tomllib check on board.toml"
+result = "Enabled dp=3 in macos-27.3-26C5035r kernel_args (930 of 1000 bytes) for external DisplayPort UBWC 4.0 scanout; iPadOS overrides and packaging layout unchanged."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2131,6 +2252,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BootDiagExport.c"
+result = "kern.unixnu_usb_diag returns the text of qcom_dwc3_format_diag() (roles, controller registers, interrupter progress, first failed transfers). It returns ENOTSUP with a driver that has no such function."
 
 [[area.evidence]]
 kind = "source"
@@ -2473,6 +2599,27 @@ reference = "package/BootDiagExport.c"
 revision = "b8f7588ab42aa3091fb82bbe8672723c96f06ebc"
 command = "python3 scripts/check-qrtr-host.py && python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-log-formats.py"
 result = "Extended read-only kern.unixnu_als_diag with als-ev, als-pkt, fastrpc-miss, and qrtr res (RESUME_TX count) using a heap-allocated 2304 B buffer; verified live on sheng 8GB (CI 51027095063) and all host suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/sheng_dp_core_host.c"
+revision = "2b4662bca3615c412d73f565cc78d0d57639986e"
+command = "python3 scripts/check-sheng-dp-host.py && clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined package/tests/sheng_dpu9_backend_host.cpp"
+result = "Expanded sheng_dp_core_host.c (258 checks C11+C++17), sheng_dpu9_backend_host.cpp, and check-sheng-dp-host.py to cover external DP UBWC 4.0 SSPP encoding (single/dual-LM), HBB fetch config, coverage bounds, scanout slots 4..6, and dp_status UBWC telemetry (ubwc/uflips/uerr); all ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "b80f7aafe27e569cfaceb6970198f8c3ed23dd96"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-log-formats.py"
+result = "Extended read-only kern.unixnu_charger_diag with live usb-ucsi telemetry from weak_import native_usb_stats[54] and expanded host tests (sheng_dp_core_host.c 268 checks for short AltMode notices and pan= telemetry; battmgr_host.c 17248 checks for 0xda OVPGATE unlatch normal/timeout/error paths); all ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/battmgr_host.c"
+revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Expanded battmgr_host.c with one-shot keyboard 0xe4 re-arm and mid-wait detach regressions, and updated sheng_dp_core_host.c for pan rc= telemetry; all ASan/UBSan suites PASS."
 
 [[area]]
 id = "arm64e-os"

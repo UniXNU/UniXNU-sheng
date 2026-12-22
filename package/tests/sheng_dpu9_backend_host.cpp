@@ -48,6 +48,7 @@ int main() {
     assert(gDpu9.topo.mixers == 2u && gDpu9.topo.sliceWidth() == 1524u);
     assert(gDpu9.ubwc.highestBankBit == 15u);
     assert(native_dpu_ubwc_ready() && native_adreno_dpu_ubwc_ready());
+    assert(native_dpu_ubwc_hbb() == 15u);
     // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
     assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
@@ -159,9 +160,13 @@ int main() {
     assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
     assert((mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] & kMdpOpBwcEn) == 0u);
 
-    // Registry + DPUQ slot hooks.
+    // Registry + DPUQ slot hooks (internal slots 0..3 and external DP slots 4..6).
     native_dpu_set_scanout_slot(0u, 0x930000000ull);
+    native_dpu_set_scanout_slot(4u, 0x950000000ull);
+    native_dpu_set_scanout_slot(6u, 0x960000000ull);
     assert(native_adreno_is_dpu_scanout_surface(0x930000000ull));
+    assert(native_adreno_is_dpu_scanout_surface(0x950000000ull));
+    assert(native_adreno_is_dpu_scanout_surface(0x960000000ull));
     assert(!native_adreno_is_dpu_scanout_surface(0x940000000ull));
     assert(native_adreno_note_ubwc_surface(0x930000000ull, 25067520u, 98304u, 12288u, 192u));
     void *compOut = nullptr;
@@ -181,7 +186,11 @@ int main() {
     native_adreno_clear_ubwc_by_companion(&dummyComp);
     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, false));
     native_dpu_set_scanout_slot(0u, 0u);
+    native_dpu_set_scanout_slot(4u, 0u);
+    native_dpu_set_scanout_slot(6u, 0u);
     assert(!native_adreno_is_dpu_scanout_surface(0x930000000ull));
+    assert(!native_adreno_is_dpu_scanout_surface(0x950000000ull));
+    assert(!native_adreno_is_dpu_scanout_surface(0x960000000ull));
 
     assert(ops->blank(ops->context, true));
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
@@ -193,6 +202,7 @@ int main() {
     mock.hbb = 16u;
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
     assert(native_dpu_ubwc_ready());
+    assert(native_dpu_ubwc_hbb() == 16u);
     assert(mock.mdss[kMdssUbwcStaticReg] == 0x103eu);
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
     assert(mock.mdss[kMdssUbwcPredModeReg] == 1u);

@@ -2316,9 +2316,9 @@
    "parameters": ""
   },
   "391": {
-   "name": "opaque391_225204",
+   "name": "isochronousInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "392": {
    "name": "opaque392_173046",
@@ -2326,9 +2326,9 @@
    "parameters": ""
   },
   "393": {
-   "name": "opaque393_337423",
+   "name": "ioInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "394": {
    "name": "opaque394_124790",
@@ -2351,9 +2351,9 @@
    "parameters": ""
   },
   "398": {
-   "name": "opaque398_178090",
-   "returns": "void",
-   "parameters": ""
+   "name": "ringDoorbell",
+   "returns": "IOReturn",
+   "parameters": "uint32_t,uint32_t"
   },
   "399": {
    "name": "opaque399_133021",
@@ -2451,9 +2451,9 @@
    "parameters": ""
   },
   "418": {
-   "name": "opaque418_122748",
-   "returns": "void",
-   "parameters": ""
+   "name": "opaque418_115797",
+   "returns": "uint32_t",
+   "parameters": "void *,uint32_t"
   },
   "419": {
    "name": "opaque419_184055",
@@ -2461,9 +2461,9 @@
    "parameters": "void *,uint32_t"
   },
   "420": {
-   "name": "opaque420_269576",
+   "name": "opaque420_100041",
    "returns": "void",
-   "parameters": ""
+   "parameters": "void *,uint32_t,uint32_t"
   },
   "421": {
    "name": "opaque421_250860",
@@ -2498,7 +2498,9 @@
  },
  "macros": {
   "292": "XHCI_DESIRED_POWER",
+  "418": "XHCI_READ32",
   "419": "XHCI_READ64",
+  "420": "XHCI_WRITE32",
   "421": "XHCI_WRITE64"
  },
  "service_overrides": [

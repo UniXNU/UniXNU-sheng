@@ -36,7 +36,9 @@ extern "C" {
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
 #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
+#define SHENG_BATTMGR_DAM_OVPGATE 0xdau
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+#define SHENG_BATTMGR_OVP_PULSE_MS 120u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
@@ -78,6 +80,12 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
+    /* One-shot SC8581 OVPGATE unlatch (0xda: 1 -> 120 ms -> 0) and keyboard 0xe4 USBIN re-arm (0 -> 120 ms -> 1).
+     * ovp_stage: 0 idle, 1 send 0xda=1, 2 wait, 3 send 0xda=0, 4 send 0xe4=0, 5 wait, 6 send 0xe4=1. */
+    uint8_t ovp_stage;
+    int8_t ovp_in_flight; /* -1 none, 0/1 for 0xda=0/1, 2/3 for 0xe4=0/1 */
+    uint32_t ovp_sets;
+    int32_t ovp_result;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
     uint8_t charge_limit_pct;
     uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
@@ -139,6 +147,14 @@ enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 
 void sheng_battmgr_init(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
+/* Trigger one-shot SC8581 OVPGATE unlatch pulse (0xda: 1 -> 120 ms -> 0). */
+void sheng_battmgr_request_ovp_recover(ShengBattmgr *b);
+/* Trigger one-shot keyboard cover 0xe4 re-arm pulse (0 -> 120 ms -> 1) when VBUS is present yet UsbOnline stays 0. */
+void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b);
+/* Advance from 120 ms wait (stage 2 or 5) to sending step 2 (stage 3 or 6). */
+void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b);
+/* Non-zero while waiting 120 ms between step 1 and step 2 of OVPGATE unlatch or keyboard 0xe4 re-arm. */
+int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
