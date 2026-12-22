@@ -665,6 +665,13 @@ revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
 command = "fastboot boot ci-51066557474/boot-8gb.img && ssh sysctl -n kern.unixnu_dp_status && sysctl -n kern.unixnu_charger_diag"
 result = "Verified live on sheng 8GB: ALTMODE_PAN_EN acked on first try (pan=1/1 r0 op=0x15:16) and UCSI reached Ready (st=9 ver=110); single-cable powered USB-C DP monitor reported stat=0x202b0000 (PD Consumer, Partner=DFP, AltMode=0, QcomDwc3Xdci Disconnected/OnBus=No). Added guarded 1-shot UCSI SET_UOR(DFP) after 2 s when PD partner stays DFP with no USB host enumeration so ADSP initiates DP Alt-Mode SVDM discovery, plus pan rc= result telemetry."
 
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengDp.cpp"
+revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
+command = "fastboot boot ci-51079645125/boot-8gb.img && ssh sysctl -n kern.unixnu_dp_status && python3 scripts/check-sheng-dp-host.py"
+result = "Verified live 4K@60Hz external DisplayPort + Dual-LM DPU 9.0 UBWC 4.0 + simultaneous PD charging with keyboard cover attached on sheng 8GB (Mi Monitor 3840x2160@60: stage=7 alt=1(5) lanes=4 rate=540000 aux ok=76 err=0 dpu active=1 dual=1 ubwc=1 flips=102 uflips=96 uerr=0 frames=1028 vblanks=1027 ur=1). Fixed dual->single LM mode-switch underrun (2560x1440@60 ur=2480/2481) by clearing MERGE_3D_2 and LM_5 before flush and always setting CTL_MERGE_3D_FLUSH + FLUSH_MERGE3D/LM5/DMA5 in dpDpuStopLocked() and dpDpuStartLocked()."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1468,6 +1475,13 @@ reference = "package/ShengBattery.cpp"
 revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
 result = "On live sheng 8GB with powered USB-C monitor, UCSI reported stat=0x202b0000 (PD Consumer, Partner=DFP) with QcomDwc3Xdci Disconnected/OnBus=No; added 2 s-delayed guarded UCSI SET_UOR(DFP) in ShengBattery.cpp (skipped when QcomDwc3Xdci is enumerated by a USB host such as a Mac) to enable DP Alt-Mode DR_SWAP."
+
+[[area.evidence]]
+kind = "host"
+reference = "drivers/QcomDwc3"
+revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out"
+result = "Updated drivers/QcomDwc3 to 1d1ee95 (fix/ucsi-busy-recovery): added 1 s CCI_BUSY polling grace window before UCSI 6.5.2 CANCEL, bounded 3x PPM_RESET auto-recovery on command timeout, automatic revival from kUcsiFailed on incoming kUcsiOpNotify, and kUcsiFailed fallback in cableChanged(); prevents transient CCI_BUSY during SET_UOR(DFP) from wedging hotplug UCSI. Host ASan/UBSan tests PASS."
 
 [[area]]
 id = "network"

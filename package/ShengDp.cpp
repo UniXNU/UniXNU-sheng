@@ -1061,18 +1061,23 @@ void dpDpuStopLocked(ShengDpState *st) {
     if (st->dpuUbwcActive) dpDpuObserveUbwcErrors(st, m);
     wr32(m, SHENG_DPU_INTF0 + 0x000u, 0u); // INTF_TIMING_ENGINE_EN = 0
     IODelay(20000);
-    wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);  // CTL_LAYER(LM_4)
-    wr32(m, SHENG_DPU_CTL1 + 0x024u, 0u);  // CTL_LAYER(LM_5)
-    wr32(m, SHENG_DPU_CTL1 + 0x0c8u, 0u);  // CTL_LAYER_EXT4(LM_4)
-    wr32(m, SHENG_DPU_CTL1 + 0x0ccu, 0u);  // CTL_LAYER_EXT4(LM_5)
-    wr32(m, SHENG_DPU_CTL1 + 0x0fcu, 0u);  // CTL_FETCH_PIPE_ACTIVE
-    wr32(m, SHENG_DPU_CTL1 + 0x0e4u, 0u);  // CTL_MERGE_3D_ACTIVE
-    wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 0u);  // CTL_INTF_ACTIVE
-    wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);  // CTL_INTF_MASTER
-    wr32(m, SHENG_DPU_CTL1 + 0x100u, 0u);  // CTL_MERGE_3D_FLUSH
-    wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);  // CTL_INTF_FLUSH (INTF_0)
-    wr32(m, SHENG_DPU_CTL1 + 0x018u, SHENG_DPU_FLUSH_CTL | SHENG_DPU_FLUSH_INTF);
-    wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);        // MERGE_3D_MODE = 0
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x000u, 0u);        // MERGE_3D_MUX = 0
+    wr32(m, SHENG_DPU_MERGE3D2 + 0x004u, 0u);        // MERGE_3D_MODE = 0 (precedes CTL_FLUSH)
+    wr32(m, SHENG_DPU_LM5 + 0x000u, 0u);             // clear LM_5 SPLIT_LEFT_RIGHT
+    wr32(m, SHENG_DPU_LM5 + 0x004u, 0u);
+    wr32(m, SHENG_DPU_CTL1 + 0x010u, 0u);            // CTL_LAYER(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x024u, 0u);            // CTL_LAYER(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0c8u, 0u);            // CTL_LAYER_EXT4(LM_4)
+    wr32(m, SHENG_DPU_CTL1 + 0x0ccu, 0u);            // CTL_LAYER_EXT4(LM_5)
+    wr32(m, SHENG_DPU_CTL1 + 0x0fcu, 0u);            // CTL_FETCH_PIPE_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0e4u, 0u);            // CTL_MERGE_3D_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x0f4u, 0u);            // CTL_INTF_ACTIVE
+    wr32(m, SHENG_DPU_CTL1 + 0x134u, 0u);            // CTL_INTF_MASTER
+    wr32(m, SHENG_DPU_CTL1 + 0x100u, 1u << 2);       // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
+    wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);            // CTL_INTF_FLUSH (INTF_0)
+    wr32(m, SHENG_DPU_CTL1 + 0x018u,
+         SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
+         SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
     wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu); // unbind INTF_MUX
     // Leave DMA4/DMA5 in clean linear defaults before releasing them back to ShengDpu9Backend.
     dpDpuResetUbwcPipe(m, SHENG_DPU_DMA4);
@@ -1171,6 +1176,9 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         wr32(m, SHENG_DPU_LM5 + 0x010u, 0u);
         wr32(m, SHENG_DPU_LM5 + 0x024u, 0x00ff0000u);
         wr32(m, SHENG_DPU_LM5 + 0x020u, 0x00000400u);
+    } else {
+        wr32(m, SHENG_DPU_LM5 + 0x000u, 0u);
+        wr32(m, SHENG_DPU_LM5 + 0x004u, 0u);
     }
 
     // 4. Program PP_4/5 & MERGE_3D_2 (BLEND_3D_H_ROW_INT = 3 when dual, 0 when single).
@@ -1226,10 +1234,12 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     wr32(m, SHENG_DPU_CTL1 + 0x024u, dual ? (1u << 24) : 0u); // CTL_LAYER(LM_5)
     wr32(m, SHENG_DPU_CTL1 + 0x0ccu, dual ? ext4Pair : 0u);   // CTL_LAYER_EXT4(LM_5)
 
-    wr32(m, SHENG_DPU_CTL1 + 0x100u, plan.merge_3d_active);
+    // Always flush MERGE_3D_2 and LM_5/DMA_5 on start so dual->single mode switches latch MERGE_3D_MODE=0 cleanly.
+    wr32(m, SHENG_DPU_CTL1 + 0x100u, 1u << 2); // CTL_MERGE_3D_FLUSH (MERGE_3D_2)
     wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u); // CTL_INTF_FLUSH (INTF_0)
     wr32(m, SHENG_DPU_CTL1 + 0x128u, 1u); // CTL_PERIPH_FLUSH (INTF_0 -> DP0)
-    wr32(m, SHENG_DPU_CTL1 + 0x018u, plan.ctl_flush_start);
+    wr32(m, SHENG_DPU_CTL1 + 0x018u,
+         plan.ctl_flush_start | SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_DMA5);
     wr32(m, SHENG_DPU_CTL1 + 0x01cu, 1u); // CTL_START
 
     // 7. Enable INTF_0 timing engine & VSync IRQ, then cleanly transition SEND_VIDEO (0 -> 0x80).
