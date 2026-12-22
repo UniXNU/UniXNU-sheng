@@ -1233,6 +1233,18 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 AppleUSBXHCI layout names isochronousInterrupt, ioInterrupt, ringDoorbell and the 32-bit register accessors (slots 391, 393, 398, 418, 420). The names were set by hand from the disassembly; add them again after regenerating the file. The build defines QCOM_DWC3_HAS_XHCI_INTR_HOOKS only when the first three are present, so layouts without them are unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+command = "Compile QcomDwc3.cpp as arm64e with the macOS kernel flags against the generated OriginalUsbXhciABI.h"
+revision = "34d454f1d52e022dfb23951dfd33bae2123e306d"
+result = "The pinned driver 7c13943a757cd5e0234b51e13b159c858de6b57b and the host-mode driver both compile with -Werror. This revision has not run on hardware."
+
+[[area.evidence]]
+kind = "source"
 reference = "package/AudioProbe.cpp"
 result = "The 2 ms period uses the existing ADSP buffer. USB and shared SMMU setup are unchanged."
 
@@ -2131,6 +2143,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BootDiagExport.c"
+result = "kern.unixnu_usb_diag returns the text of qcom_dwc3_format_diag() (roles, controller registers, interrupter progress, first failed transfers). It returns ENOTSUP with a driver that has no such function."
 
 [[area.evidence]]
 kind = "source"
