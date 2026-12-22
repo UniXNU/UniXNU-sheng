@@ -168,6 +168,7 @@ class ShengBattery : public IOPMPowerSource {
     bool ovpBootTried = false, ovpTimerArmed = false;
     int lastUsbOnlineForOvp = -1;
     uint32_t ovpLastCableGen = 0, kbdRearmCableGen = 0;
+    uint64_t ovpSettleUntilMs = 0, kbdRearmDeadlineMs = 0;
     bool dpSwapEnabled = false, dpSwapArmed = false;
     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
     uint64_t channelUpMs = 0;
@@ -198,11 +199,19 @@ class ShengBattery : public IOPMPowerSource {
         uint32_t generation = 0, status = 0;
         if (!qcom_ucsi_connection || !qcom_ucsi_connection(&generation, &status)) return false;
         const uint64_t now = chargeNowMs();
+        const bool wasKnown = cableKnown;
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
             sheng_charge_auth_reconnect(&auth, now);
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
+            // Refresh ALTMODE_PAN_EN once on hotplug attach when DP is not yet active so ADSP's
+            // owner 32780 notification subscription is guaranteed live for the new Type-C session.
+            if (wasKnown && ((status >> 19) & 1u) && wasUp && sheng_dp_altmode_start && panTimer &&
+                !(&sheng_dp_is_active && sheng_dp_is_active())) {
+                panAttempts = 0;
+                panTimer->setTimeoutMS(kPanInitialDelayMs);
+            }
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
@@ -252,8 +261,19 @@ class ShengBattery : public IOPMPowerSource {
         if (!self) return;
         self->ovpTimerArmed = false;
         if (!self->wasUp) return;
-        if (sheng_battmgr_ovp_waiting_step2(&self->bm)) {
+        const uint64_t now = chargeNowMs();
+        if (sheng_battmgr_kbd_rearm_waiting(&self->bm)) {
+            if (self->kbdRearmDeadlineMs == 0 || now >= self->kbdRearmDeadlineMs) {
+                self->kbdRearmDeadlineMs = 0;
+                sheng_battmgr_ovp_step2_ready(&self->bm);
+            } else {
+                sheng_battmgr_refresh(&self->bm, 0);
+            }
+        } else if (sheng_battmgr_ovp_waiting_step2(&self->bm)) {
             sheng_battmgr_ovp_step2_ready(&self->bm);
+        } else if (self->ovpSettleUntilMs != 0 && now >= self->ovpSettleUntilMs) {
+            self->ovpSettleUntilMs = 0;
+            sheng_battmgr_refresh(&self->bm, 0);
         } else {
             self->checkOvpRecover();
         }
@@ -261,6 +281,22 @@ class ShengBattery : public IOPMPowerSource {
     }
     void syncOvpTimer() {
         if (!ovpTimer) return;
+        if (sheng_battmgr_kbd_rearm_waiting(&bm)) {
+            const uint64_t now = chargeNowMs();
+            if (kbdRearmDeadlineMs == 0) {
+                kbdRearmDeadlineMs = now + SHENG_BATTMGR_KBD_REARM_MS;
+                sheng_battmgr_refresh(&bm, 0);
+            }
+            if (!ovpTimerArmed) {
+                const uint64_t rem = (kbdRearmDeadlineMs > now) ? (kbdRearmDeadlineMs - now) : 1u;
+                const uint32_t delay = rem < SHENG_BATTMGR_KBD_REARM_POLL_MS
+                                       ? (uint32_t)rem : SHENG_BATTMGR_KBD_REARM_POLL_MS;
+                ovpTimerArmed = true;
+                ovpTimer->setTimeoutMS(delay);
+            }
+            return;
+        }
+        kbdRearmDeadlineMs = 0;
         if (sheng_battmgr_ovp_waiting_step2(&bm)) {
             if (!ovpTimerArmed) {
                 ovpTimerArmed = true;
@@ -377,9 +413,17 @@ class ShengBattery : public IOPMPowerSource {
                 IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot OVPGATE unlatch (gen=%u kbd=%d)\n",
                       uv / 1000, gen, kbdAttached ? 1 : 0);
             } else if (kbdAttached && uv >= 3500000 && gen != kbdRearmCableGen) {
+                if (ovpSettleUntilMs != 0 && now < ovpSettleUntilMs) {
+                    if (ovpTimer && !ovpTimerArmed) {
+                        ovpTimerArmed = true;
+                        ovpTimer->setTimeoutMS((uint32_t)(ovpSettleUntilMs - now));
+                    }
+                    return;
+                }
+                ovpSettleUntilMs = 0;
                 kbdRearmCableGen = gen;
                 sheng_battmgr_request_kbd_rearm(&bm);
-                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot keyboard 0xe4 rearm (gen=%u)\n",
+                IOLog("sheng battery: ucsi connected with usb=0 mv=%d -> 1-shot keyboard 0xe4 AUTO-MOS rearm (gen=%u)\n",
                       uv / 1000, gen);
             }
         }
@@ -984,6 +1028,8 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastUsbOnlineForOvp = -1;
                 self->ovpLastCableGen = 0;
                 self->kbdRearmCableGen = 0;
+                self->ovpSettleUntilMs = 0;
+                self->kbdRearmDeadlineMs = 0;
                 self->dpSwapArmed = false;
                 self->dpSwapSentGen = 0;
                 self->dpSwapRetries = 0;
@@ -1042,6 +1088,8 @@ class ShengBattery : public IOPMPowerSource {
                 self->lastUsbOnlineForOvp = -1;
                 self->ovpLastCableGen = 0;
                 self->kbdRearmCableGen = 0;
+                self->ovpSettleUntilMs = 0;
+                self->kbdRearmDeadlineMs = 0;
                 self->dpSwapArmed = false;
                 self->dpSwapSentGen = 0;
                 self->dpSwapRetries = 0;
@@ -1145,9 +1193,22 @@ class ShengBattery : public IOPMPowerSource {
                 continue;
             }
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
+            const bool ovpUnlatchFinish = self->bm.ovp_in_flight == 0;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
+            if (ovpUnlatchFinish && self->bm.ovp_stage == 0u && self->bm.ovp_in_flight < 0) {
+                self->ovpSettleUntilMs = chargeNowMs() + SHENG_BATTMGR_OVP_SETTLE_MS;
+            }
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
+                if (!self->usbDisconnected && sheng_battmgr_kbd_rearm_waiting(&self->bm)) {
+                    self->kbdRearmDeadlineMs = 0;
+                    if (self->ovpTimer && self->ovpTimerArmed) {
+                        self->ovpTimer->cancelTimeout();
+                        self->ovpTimerArmed = false;
+                    }
+                    sheng_battmgr_ovp_step2_ready(&self->bm);
+                    IOLog("sheng battery: usb online during 0xe4 AUTO-MOS hold -> restoring keyboard 0xe4=1\n");
+                }
                 if (self->usbDisconnected) {
                     sheng_charge_auth_observe(&self->auth, 0, 0, chargeNowMs());
                     self->authTimer->cancelTimeout();
@@ -1164,7 +1225,11 @@ class ShengBattery : public IOPMPowerSource {
             sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
         }
         const uint32_t before = self->bm.cycles_done;
+        const bool ovpUnlatchFinish = self->bm.ovp_in_flight == 0;
         sheng_battmgr_timeout(&self->bm);
+        if (ovpUnlatchFinish && self->bm.ovp_stage == 0u) {
+            self->ovpSettleUntilMs = chargeNowMs() + SHENG_BATTMGR_OVP_SETTLE_MS;
+        }
         self->handle(self->bm.cycles_done != before ? BmCycleDone : BmAnswer);
     }
     static void refreshAction(OSObject *owner, IOTimerEventSource *sender) {

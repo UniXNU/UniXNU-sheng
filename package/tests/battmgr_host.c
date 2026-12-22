@@ -920,18 +920,24 @@ int main(void)
         CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.ovp_stage == 0u && b.keyboard_acked == 1);
         CHECK(run_cycle(&b) == BmFields - 8);
 
-        /* Cover detached during 120 ms wait skips restoring 0xe4=1 and stays detached cleanly. */
+        /* Cover detached during wait skips restoring 0xe4=1 and stays detached cleanly. */
         sheng_battmgr_request_kbd_rearm(&b);
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
         answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer &&
+              sheng_battmgr_ovp_waiting_step2(&b) && sheng_battmgr_kbd_rearm_waiting(&b));
+        /* Normal refresh polling MUST proceed during stage 5 (0xe4=0 AUTO-MOS hold) so BmUsbOnline==1 can restore 0xe4=1 early. */
+        usb[0] = 1;
+        sheng_battmgr_refresh(&b, 0);
+        CHECK(run_cycle(&b) == BmFields - 8 && b.value[BmUsbOnline] == 1 && sheng_battmgr_kbd_rearm_waiting(&b));
         sheng_battmgr_keyboard(&b, 0);
         sheng_battmgr_ovp_step2_ready(&b);
         /* Next request must not re-send 0xe4=1; finishes stage 6 cleanly and moves to read cycle. */
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) != SHENG_BATTMGR_OP_BOARD_SET);
-        CHECK(b.ovp_stage == 0u && b.keyboard_acked == 0);
+        CHECK(b.ovp_stage == 0u && b.keyboard_acked == 0 && !sheng_battmgr_kbd_rearm_waiting(&b));
         sheng_battmgr_timeout(&b);
         run_cycle(&b);
+        usb[0] = 0;
     }
 
     printf("PASS battery manager: %u checks\n", checks);

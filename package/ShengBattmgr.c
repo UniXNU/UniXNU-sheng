@@ -117,6 +117,11 @@ int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b)
     return b && (b->ovp_stage == 2u || b->ovp_stage == 5u);
 }
 
+int sheng_battmgr_kbd_rearm_waiting(const ShengBattmgr *b)
+{
+    return b && b->ovp_stage == 5u;
+}
+
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
 {
     if (limit_pct != 0u && (limit_pct < SHENG_BATTMGR_CHARGE_LIMIT_MIN || limit_pct > SHENG_BATTMGR_CHARGE_LIMIT_MAX))

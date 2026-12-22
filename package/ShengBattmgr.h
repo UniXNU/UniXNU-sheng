@@ -39,6 +39,9 @@ extern "C" {
 #define SHENG_BATTMGR_DAM_OVPGATE 0xdau
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
 #define SHENG_BATTMGR_OVP_PULSE_MS 120u
+#define SHENG_BATTMGR_OVP_SETTLE_MS 1500u
+#define SHENG_BATTMGR_KBD_REARM_MS 2500u
+#define SHENG_BATTMGR_KBD_REARM_POLL_MS 500u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
@@ -149,12 +152,14 @@ void sheng_battmgr_init(ShengBattmgr *b);
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Trigger one-shot SC8581 OVPGATE unlatch pulse (0xda: 1 -> 120 ms -> 0). */
 void sheng_battmgr_request_ovp_recover(ShengBattmgr *b);
-/* Trigger one-shot keyboard cover 0xe4 re-arm pulse (0 -> 120 ms -> 1) when VBUS is present yet UsbOnline stays 0. */
+/* Trigger one-shot keyboard cover 0xe4 AUTO-MOS re-arm (0 -> up to 2500 ms -> 1) when VBUS is present yet UsbOnline stays 0. */
 void sheng_battmgr_request_kbd_rearm(ShengBattmgr *b);
-/* Advance from 120 ms wait (stage 2 or 5) to sending step 2 (stage 3 or 6). */
+/* Advance from wait stage (stage 2 or 5) to sending step 2 (stage 3 or 6). */
 void sheng_battmgr_ovp_step2_ready(ShengBattmgr *b);
-/* Non-zero while waiting 120 ms between step 1 and step 2 of OVPGATE unlatch or keyboard 0xe4 re-arm. */
+/* Non-zero while waiting between step 1 and step 2 of OVPGATE unlatch or keyboard 0xe4 re-arm. */
 int sheng_battmgr_ovp_waiting_step2(const ShengBattmgr *b);
+/* Non-zero specifically while holding keyboard 0xe4=0 (AUTO MOS) waiting for USBIN attach (stage 5). */
+int sheng_battmgr_kbd_rearm_waiting(const ShengBattmgr *b);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
