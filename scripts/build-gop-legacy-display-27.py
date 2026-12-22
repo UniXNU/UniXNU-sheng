@@ -590,7 +590,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
-for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ()), ('ShengAudioService', ()), ('ThermalLevel', ())]:
+for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
@@ -613,7 +613,7 @@ if USE_NATIVE_IOA2_AUDIO:
 for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ('LegacyDisplaySupport27',)):
     # Cold graph/DSP-init builders shrink dramatically under -Oz (~19.6 KiB saved in __PRELINK_TEXT).
-    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp') else ()
+    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp', 'ShengBattmgr') else ()
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Local stock tuning is consumed by this existing board builder, never by a
@@ -1080,7 +1080,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
-            'ShengBattery.cpp', 'ShengBattmgr.c',
+            'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
