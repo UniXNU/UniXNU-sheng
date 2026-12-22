@@ -418,6 +418,7 @@ extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char text[1024];
@@ -462,6 +463,14 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_frpc,
                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
                      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_als_hid_stats) {
+    static const char f_alshid[] BDE_DC =
+      "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
+    const volatile int32_t *h = native_als_hid_stats;
+    int n = snprintf(text + at, sizeof text - at, f_alshid,
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
 #pragma clang diagnostic pop

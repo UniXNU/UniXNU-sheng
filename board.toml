@@ -348,9 +348,13 @@ ramdisk_max_bytes = 199229440
 # (sysctl kern.boot_payload_memory).
 "loader_inputs" = true
 # XNU adopts the low bank through DarwinBoot's free-range table. Keep the
-# fixed ADSP buffer outside the VM allocator.
+# fixed <4 GiB DMA buffers outside the VM allocator (16 KiB / 64 KiB aligned):
+#   0xd0000000..0xd000ffff (64 KiB): AudioProbe ADSP period buffer
+#   0xd0010000..0xd0013fff (16 KiB): ShengDisplayStandby Dual-DSI CMD DMA
+#   0xd0020000..0xd0023fff (16 KiB): ShengFastRpc metadata page
+#   0xd0030000..0xd006ffff (256 KiB): ShengFastRpc listener heap
 "owned_memory_outside_ranges" = 64
-"owned_memory_outside_reserved" = ["0xd0000000:0x11000"]
+"owned_memory_outside_reserved" = ["0xd0000000:0x70000"]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."runtime"]
 "target" = "macos27"

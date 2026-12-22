@@ -175,6 +175,13 @@ revision = "2407e9e0bd9a35406cc36f6d4cc71a01f91fbded"
 command = "python3 tomllib check on board.toml && kernel_args byte-length check (899 bytes < 1000)"
 result = "Enabled awdl=1 (AirDrop) and als=2 (QSH ALS auto-brightness with TFTP/FastRPC sensorspd and embedded OS3.0.305.0.WNXMIXM sensor configs) in macos-27.3-26C5035r kernel_args."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
+command = "python3 tomllib check on board.toml && python3 scripts/check-sensors-fastrpc-host.py"
+result = "Expanded owned_memory_outside_reserved from 0xd0000000:0x11000 to 0xd0000000:0x70000 (16 KiB-aligned within the 76.94 MiB conventional low-DRAM gap 0xd0000000..0xd4d00000) to provide dedicated <4 GiB DMA windows for ShengFastRpc metadata (0xd0020000, 16 KiB) and listener heap (0xd0030000, 256 KiB)."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -415,7 +422,7 @@ result = "Bumped drivers/ShengUfs to d9cdb02ce0f9a601224612cbbc791dc71c101801 (U
 id = "display"
 status = "implemented"
 components = ["GopFramebuffer"]
-paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h", "package/QcomQshPb.h", "package/QcomQshAls.h", "package/ShengAls.c", "package/QcomTftpQrtr.h", "package/ShengTftp.c", "package/QcomFastrpcProto.h", "package/QcomFastrpcListener.h", "package/ShengSensorsVfs.h", "package/ShengSensorsRegistryData.h", "package/ShengFastRpc.cpp"]
+paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "package/AppleARMBacklight.cpp", "package/ShengDscPps.h", "package/ShengPanelPower.*", "package/ShengDpu9Backend.cpp", "package/ShengDp*", "package/ShengQmpDpTables.h", "package/GeniI2c*", "scripts/*display*", "scripts/*gop*", "scripts/*framebuffer*", "scripts/check-dpu9-backend-host.py", "scripts/gen-qmp-dp-table.py", "package/LidClamshell.h", "package/QcomQshPb.h", "package/QcomQshAls.h", "package/ShengAls.c", "package/ShengAlsHidCore.h", "package/ShengAlsHidService.cpp", "scripts/hid-event-service-26C5035r.json", "scripts/gen-hid-event-service-abi.py", "package/QcomTftpQrtr.h", "package/ShengTftp.c", "package/QcomFastrpcProto.h", "package/QcomFastrpcListener.h", "package/ShengSensorsVfs.h", "package/ShengSensorsRegistryData.h", "package/ShengFastRpc.cpp"]
 inputs = ["UEFI GOP framebuffer, stride, pixel format, splash reservation and board panel/backlight controls."]
 configuration = ["Select GopFramebuffer; CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y; artwork-display-gamut = sRGB.", "vsync=120 requests board display timing.", "dpu-scanout=2 lets the display pipes fetch the compositor surface through a stage 1 window of the display bank (TCR2 SEP 7); off by default. The flip waits for the GPU fence of the frame (always on).", "backlight=1 starts the backlight driver; backlight-control=0 leaves out backlight-control and the AppleARMBacklight metaclass answer."]
 procedure = ["Verify GOP address, dimensions, stride and pixel layout before enabling presentation.", "Build the late display archive with the selected OS ABI records, then check display publication and frame presentation."]
@@ -616,6 +623,13 @@ revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py"
 result = "Registered ShengBattmgr.h, ShengAdc5Gen3.h, and ShengChargeThermal.h in the board display archive source fingerprint and compiled ShengBattery.cpp and ShengBattmgr.c with -Oz to preserve __PRELINK_TEXT headroom; all host suites PASS."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengAlsHidService.cpp"
+revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-qrtr-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
+result = "Fixed ShengFastRpc low-DRAM DMA via IODeviceMemory::withRange + WriteCombine (0xd0020000/0xd0030000) and shared SmmuBypass bank for {0x1003,0x1083,0x1063}, and added native macOS IOHIDEventService ALS publisher (ShengAlsHidCore.h, ShengAlsHidService.cpp, gen-hid-event-service-abi.py, hid-event-service-26C5035r.json, staged IOHIDEventTypes.h ABI header, -Oz) with ShengAls kernel-loop handoff to CoreBrightness; verified green in CI 50934904476."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -723,6 +737,13 @@ reference = "scripts/check-vmm-hide-policy-host.py"
 revision = "732eb51fb83c06f7d7dc0fc62fba09fc4193f0e1"
 command = "python3 scripts/check-vmm-hide-policy-host.py"
 result = "Extended macOS vmm-hide host test coverage for Weather and WeatherWidget (16 names, 184/255 bytes); input paths unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/HidInputProbe.cpp"
+revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-log-formats.py"
+result = "Wired macOS-only ShengAlsHidService IOHIDEventService bring-up in HidInputProbe.cpp (gated on native_hid_class_sizes[2]==200 and als!=0) with 326-slot 26C5035r vtable/PAC descriptor (hid-event-service-26C5035r.json); digitizer, button, and fingerprint input paths unchanged."
 
 [[area]]
 id = "keyboard"
@@ -902,6 +923,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py"
 result = "Added ShengAdc5Gen3.h, ShengChargeThermal.h, and ShengBattmgr.h to the board archive fingerprint and compiled ShengBattery.cpp/ShengBattmgr.c with -Oz; keyboard cover units unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py scripts/gen-hid-event-service-abi.py && python3 scripts/check-qsh-als-host.py"
+result = "Compiled and PAC-verified macOS ShengAlsHidService.cpp (-Oz, staged IOHIDEventTypes.h) against hid-event-service-26C5035r.json in build-gop-legacy-display-27.py; keyboard build units unchanged."
 
 [[area]]
 id = "gpu"
@@ -1372,6 +1400,13 @@ reference = "package/ShengBattery.cpp"
 revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-battery-host.py && python3 scripts/check-charger-auth-host.py"
 result = "Integrated PMK8550 ADC5_GEN3 board thermistor sampling, Xiaomi sheng charging thermal policy, and USB-C NTC safety backstop into ShengBattery.cpp; UCSI/DWC3/MiPPS USB role paths unchanged and all host suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+command = "python3 tomllib check on board.toml && python3 -m py_compile scripts/build-gop-legacy-display-27.py"
+result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 and added ShengAlsHidService build rules in build-gop-legacy-display-27.py; USB stacks unchanged."
 
 [[area]]
 id = "network"
@@ -2051,6 +2086,13 @@ revision = "0dfcbc71a304246a65f9076e6ca19d1c11026d53"
 command = "fastboot boot boot-8gb-dpu-vblank.img && ssh sysctl kern.unixnu_disp_diag"
 result = "Enabled dpu-vblank=1 in macos-27.3-26C5035r kernel_args (925 of 1000 bytes); verified live on sheng 8GB (5115/5115 flips/irqs, fault=0, spur=0, mean=4922us, max=9192us, err=0x0, to=0)."
 
+[[area.evidence]]
+kind = "host"
+reference = "board.toml"
+revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
+command = "python3 tomllib check on board.toml"
+result = "Expanded owned_memory_outside_reserved to 0xd0000000:0x70000 in board.toml for FastRPC low-DRAM buffers; packaging layout and CI defaults unchanged."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2386,6 +2428,13 @@ reference = "package/BootDiagExport.c"
 revision = "401699a241c86d0bc0443a1d3c841bd666fca9b6"
 command = "python3 scripts/check-charge-thermal-host.py && python3 scripts/check-log-formats.py"
 result = "Extended read-only kern.unixnu_charger_diag sysctl with charger-thermal line exporting native_charge_thermal_stats (ADC5_GEN3 NTCs, VIRTUAL-SENSOR, profile, JEITA/USB flags, thermal level and FCC applied/acked/sets/results) via weak_import."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
+command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-sensors-fastrpc-host.py && python3 scripts/check-aks-diag-export-host.py"
+result = "Extended kern.unixnu_als_diag with als-hid counters (native_als_hid_stats[8]) and expanded qsh_als_host.c (159 checks) and sensors_fastrpc_host.c (167 checks) with ShengAlsHidCore, ShengAls-to-HID handoff, and shared SmmuBypass bank regressions; all host suites PASS."
 
 [[area]]
 id = "arm64e-os"
