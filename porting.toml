@@ -1278,6 +1278,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
+result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8"
 result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (merged to QcomDwc3 main): combines xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
 
