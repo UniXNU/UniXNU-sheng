@@ -94,7 +94,7 @@ class ShengAlsHidService : public IOHIDEventService {
         native_als_hid_stats[5] = static_cast<int32_t>(lux);
         if (!emit) return;
 
-        setProperty("CurrentLux", lux, 32);
+        setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
         IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
             mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
         if (event) {
@@ -131,10 +131,10 @@ public:
 
         setProperty("Built-In", true);
         setProperty("HIDServiceSupport", true);
-        setProperty("Orientation", 1u, 32);
-        setProperty("Placement", 1u, 32);
-        setProperty("ALSSensorType", 0u, 32);
-        setProperty("CurrentLux", 0u, 32);
+        setProperty("Orientation", 1ULL, 32);
+        setProperty("Placement", 1ULL, 32);
+        setProperty("ALSSensorType", 0ULL, 32);
+        setProperty("CurrentLux", 0ULL, 32);
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
@@ -198,7 +198,7 @@ public:
                 IOLockLock(stateLock);
                 sheng_als_hid_filter_set_interval(&filter, clamped);
                 IOLockUnlock(stateLock);
-                setProperty("ReportInterval", clamped, 32);
+                setProperty("ReportInterval", static_cast<unsigned long long>(clamped), 32);
                 native_als_hid_stats[4] = native_als_hid_stats[4] + 1;
                 native_als_hid_stats[6] = static_cast<int32_t>(clamped);
             }

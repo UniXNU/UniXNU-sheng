@@ -608,7 +608,7 @@ if HAS_ALS_HID:
         elif value != '-DNATIVE_HID_SOURCE_API=1':
             als_hid_command.append(value)
         i += 1
-    als_hid_command += ['-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
+    als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
     run(als_hid_command, cwd=r['directory'])
     als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
     als_hid_found = object_symbols(als_hid_raw)
