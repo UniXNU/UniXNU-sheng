@@ -124,6 +124,56 @@ jobs:
         with:
           path: device
           submodules: recursive
+
+      - name: patch ShengUfs for unixnu dual-boot partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path('device/drivers/ShengUfs/RootLayout.h')
+          src = p.read_text()
+          old_head = '  static const char wanted[] = "userdata";\n  bool found = false;'
+          new_head = (
+              '  static const char wantedDual[] = "unixnu";\n'
+              '  static const char wanted[] = "userdata";\n'
+              '  bool foundDual = false, found = false;\n'
+              '  uint64_t dualFirst = 0, dualLast = 0;'
+          )
+          old_match = '    bool match = true;'
+          new_match = (
+              '    bool matchDual = true;\n'
+              '    for (unsigned c = 0; c < sizeof (wantedDual); c++) {\n'
+              '      if (entry[56 + 2 * c] != static_cast<uint8_t> (wantedDual[c]) || entry[57 + 2 * c] != 0) {\n'
+              '        matchDual = false;\n'
+              '        break;\n'
+              '      }\n'
+              '    }\n'
+              '    if (matchDual) {\n'
+              '      if (foundDual) {\n'
+              '        *why = "duplicate unixnu partition";\n'
+              '        return false;\n'
+              '      }\n'
+              '      dualFirst = le64 (entry + 32);\n'
+              '      dualLast = le64 (entry + 40);\n'
+              '      foundDual = true;\n'
+              '    }\n'
+              '    bool match = true;'
+          )
+          old_tail = '  if (!found || layout->userdataLast < layout->userdataFirst) {'
+          new_tail = (
+              '  if (foundDual) {\n'
+              '    layout->userdataFirst = dualFirst;\n'
+              '    layout->userdataLast = dualLast;\n'
+              '    found = true;\n'
+              '  }\n'
+              '  if (!found || layout->userdataLast < layout->userdataFirst) {'
+          )
+          for old, new in ((old_head, new_head), (old_match, new_match), (old_tail, new_tail)):
+              assert old in src, f'pattern not found: {old!r}'
+              src = src.replace(old, new, 1)
+          p.write_text(src)
+          print('Patched ShengUfs/RootLayout.h to prefer unixnu partition (fallback: userdata)')
+          PY
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
