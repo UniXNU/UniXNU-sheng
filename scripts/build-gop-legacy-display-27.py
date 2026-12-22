@@ -559,6 +559,40 @@ HAS_ALS_HID = MACOS and ALS_HID_ABI_PATH.is_file()
 if HAS_ALS_HID:
     ALS_HID_DIR = OUT / 'als-hid'
     ALS_HID_DIR.mkdir(exist_ok=True)
+    # Public IOHIDFamily source drops omit IOKit/hid/IOHIDEventTypes.h; supply the Apple ABI typedefs
+    # and ALS event enum needed by IOHIDEvent.h / IOHIDEventService.h (PAC-checked below).
+    als_hid_inc = ALS_HID_DIR / 'include/IOKit/hid'
+    als_hid_inc.mkdir(parents=True, exist_ok=True)
+    (als_hid_inc / 'IOHIDEventTypes.h').write_text(
+        '#ifndef _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+        '#define _IOKIT_HID_IOHIDEVENTTYPES_H\n'
+        '#include <stdint.h>\n'
+        'typedef uint32_t IOHIDEventType;\n'
+        'typedef uint32_t IOHIDEventField;\n'
+        'typedef uint32_t IOHIDEventOptionBits;\n'
+        'typedef uint8_t IOHIDEventPhaseBits;\n'
+        'typedef uint32_t IOHIDEventTimestampType;\n'
+        'typedef uint32_t IOHIDBiometricEventType;\n'
+        'typedef uint32_t IOHIDDigitizerTransducerType;\n'
+        'typedef uint32_t IOHIDUnicodeEncodingType;\n'
+        'typedef uint32_t IOHIDGenericGestureType;\n'
+        'typedef uint32_t IOHIDMotionType;\n'
+        'typedef uint32_t IOHIDMotionPath;\n'
+        'typedef uint32_t IOHIDPowerType;\n'
+        'typedef uint32_t IOHIDPowerSubType;\n'
+        'typedef uint32_t IOHIDProximityDetectionMask;\n'
+        'typedef double IOHIDDouble;\n'
+        'typedef double IOHIDFloat;\n'
+        'enum {\n'
+        '    kIOHIDEventTypeNULL = 0,\n'
+        '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
+        '};\n'
+        'enum {\n'
+        '    kIOHIDEventOptionNone = 0,\n'
+        '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
+        '};\n'
+        '#endif\n'
+    )
     als_hid_abi = json.loads(ALS_HID_ABI_PATH.read_text())
     require(als_hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'ALS HIDEventService fixture of the same collection')
     als_hid_slots = [(int(t, 16), int(d, 16)) for t, d in als_hid_abi['slots']]
@@ -574,7 +608,7 @@ if HAS_ALS_HID:
         elif value != '-DNATIVE_HID_SOURCE_API=1':
             als_hid_command.append(value)
         i += 1
-    als_hid_command += ['-I', str(ROOT / 'kits/sheng')]
+    als_hid_command += ['-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
     run(als_hid_command, cwd=r['directory'])
     als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
     als_hid_found = object_symbols(als_hid_raw)
