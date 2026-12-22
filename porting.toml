@@ -1848,6 +1848,11 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/usb-xhci-26C5035r.json"
+result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
+
+[[area.evidence]]
+kind = "source"
 reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
 
