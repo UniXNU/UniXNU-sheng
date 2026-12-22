@@ -121,13 +121,13 @@ int main(void)
     CHECK(s.time_to_empty_min == 360 && s.time_to_full_min == -1 && s.adapter_family == 0 && s.adapter_watts == 0);
     CHECK(s.health_valid && s.health == 1 && s.soh == 96 && s.max_capacity_percent == 96 && s.health_good);
 
-    /* A plain refresh skips full, design, cycles, both cell authentications, health and SOH (7 slow fields). */
+    /* A plain refresh skips full, design, cycles, both cell authentications, health, SOH and thermal_level_max (8 slow fields). */
     memset(asked_battery, 0, sizeof asked_battery);
     sheng_battmgr_refresh(&b, 0);
-    CHECK(run_cycle(&b) == BmFields - 7 && !asked_battery[1] && !asked_battery[5] && !asked_battery[16] && !asked_battery[17] && !asked_battery[18]);
+    CHECK(run_cycle(&b) == BmFields - 8 && !asked_battery[1] && !asked_battery[5] && !asked_battery[11] && !asked_battery[16] && !asked_battery[17] && !asked_battery[18]);
     CHECK(asked_battery[13] && asked_battery[15] && asked_battery[20] && asked_battery[21] && !asked_battery[19] && !asked_battery[14]);
     sheng_battmgr_refresh(&b, 1);
-    CHECK(run_cycle(&b) == BmFields && asked_battery[1] && asked_battery[5]);
+    CHECK(run_cycle(&b) == BmFields && asked_battery[1] && asked_battery[5] && asked_battery[11]);
 
     /* On a PD charger, charging: 9 V at 2.6 A in, 23 W; then full. */
     battery[0] = 1; usb[0] = 1; usb[6] = 6; usb[1] = 9000000; usb[3] = -2600000; battery[9] = -2400000; battery[20] = 1800;
@@ -283,7 +283,7 @@ int main(void)
     CHECK(run_cycle(&b) == BmFields && b.keyboard_acked == -1);
     keyboard_set_result = 1;
     sheng_battmgr_refresh(&b, 0);
-    CHECK(run_cycle(&b) == BmFields - 7 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
+    CHECK(run_cycle(&b) == BmFields - 8 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
     keyboard_set_result = 0;
     sheng_battmgr_refresh(&b, 0); run_cycle(&b); run_cycle(&b);
     CHECK(b.keyboard_acked == 1 && b.keyboard_sets == 1);

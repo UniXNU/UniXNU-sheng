@@ -12,12 +12,14 @@
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
 #include "ShengAdsp.h"
 #include "ShengSensorsVfs.h"
 #include "ShengSensorsRegistryData.h"
 extern "C" {
+#include "SmmuBypass.h"
 #include "QcomFastrpcProto.h"
 #include "QcomFastrpcListener.h"
 uint32_t sheng_qrtr_servloc_answered(void) __attribute__((weak_import));
@@ -29,18 +31,22 @@ extern "C" {
  * [7] vfs_writes, [8] dma_pa_lo, [9] heap_pa_lo, [10] ch_up, [11] def_handle, [12] tx_count,
  * [13] last_sc, [14] last_handle, [15] ro_file_count */
 volatile int32_t native_fastrpc_stats[16];
+char native_fastrpc_misses[192];
 }
 
 namespace {
 
 constexpr uint64_t kSmmuBase = 0x15000000ull;
 constexpr size_t   kSmmuSize = 0x00100000u;
-constexpr uint32_t kFrpcSid0 = 0x1003u;
-constexpr uint32_t kFrpcMask0 = 0x0080u;
-constexpr uint32_t kFrpcSid1 = 0x1063u;
+constexpr uint16_t kFrpcStreams[] = { 0x1003u, 0x1083u, 0x1063u };
 constexpr uint32_t kFrpcRxMax = 256u;
 constexpr uint32_t kFrpcRxQueue = 8u;
 constexpr size_t   kHeapBytes = FLIS_HEAP_MIN_BYTES; /* 256 KiB */
+/* Dedicated <4 GiB low-DRAM window inside the UEFI conventional gap 0xCCF80000..0xD4D00000,
+ * right above AudioProbe (0xd0000000, 64 KiB) and ShengDisplayStandby (0xd0010000, 16 KiB),
+ * reserved in board.toml owned_memory_outside_reserved = ["0xd0000000:0x70000"]. */
+constexpr uint64_t kLowDmaPa  = 0xd0020000ull;
+constexpr uint64_t kLowHeapPa = 0xd0030000ull;
 constexpr uint32_t kAllocMagic = 0x534e5356u; /* 'SNSV' */
 
 struct AllocHdr {
@@ -218,6 +224,16 @@ int popRx(uint8_t *out, uint32_t cap)
     return len;
 }
 
+uint32_t smmuRd(void *ctx, unsigned off)
+{
+    return rd32(reinterpret_cast<uintptr_t>(ctx), off);
+}
+
+void smmuWr(void *ctx, unsigned off, uint32_t v)
+{
+    wr32(reinterpret_cast<uintptr_t>(ctx), off, v);
+}
+
 bool mapSmmuComputeCb3()
 {
     IODeviceMemory *mem = IODeviceMemory::withRange(kSmmuBase, kSmmuSize);
@@ -228,117 +244,54 @@ bool mapSmmuComputeCb3()
     gFrpc.smmu.va = static_cast<uintptr_t>(gFrpc.smmu.map->getVirtualAddress());
     if (!gFrpc.smmu.va) return false;
 
+    const uint64_t lo = gFrpc.dma.pa < gFrpc.heap.pa ? gFrpc.dma.pa : gFrpc.heap.pa;
+    const uint64_t hiDma = gFrpc.dma.pa + gFrpc.dma.bytes;
+    const uint64_t hiHeap = gFrpc.heap.pa + gFrpc.heap.bytes;
+    const uint64_t hi = hiDma > hiHeap ? hiDma : hiHeap;
+    if (hi <= lo || hi > 0x100000000ull) return false;
+
     AppsSmmuLock guard;
     if (!guard.ready()) return false;
 
-    const uintptr_t base = gFrpc.smmu.va;
-    const uint32_t idr0 = rd32(base, 0x20u);
-    const uint32_t idr1 = rd32(base, 0x24u);
-    const uint32_t numSmrRaw = idr0 & 0xffu;
-    const uint32_t numSmr = numSmrRaw > 128u ? 128u : numSmrRaw;
-    const uint32_t numCb = idr1 & 0xffu;
-    const uint32_t pgShift = ((idr1 >> 28) & 0x7u) + 1u;
-    const uint32_t pgSize = (idr1 & (1u << 31)) ? 65536u : 4096u;
-    const uint32_t cbBase = (1u << pgShift) * pgSize;
-    if (!numSmr || numCb < 10u || cbBase + numCb * pgSize > kSmmuSize) return false;
-
-    uint32_t cbUsedMask[8]{};
-    uint32_t s0 = 0xffffffffu, s1 = 0xffffffffu;
-    bool cov0 = false, cov1 = false, conflict = false;
-    for (uint32_t i = 0; i < numSmr; ++i) {
-        const uint32_t smr = rd32(base, 0x800u + 4u * i);
-        const uint32_t s2cr = rd32(base, 0xc00u + 4u * i);
-        if (smr & 0x80000000u) {
-            const uint32_t id = smr & 0x7fffu;
-            const uint32_t mask = (smr >> 16) & 0x7fffu;
-            const bool hit0 = (((kFrpcSid0 ^ id) & ~(mask | kFrpcMask0)) == 0u);
-            const bool hit1 = (((kFrpcSid1 ^ id) & ~mask) == 0u);
-            if (hit0 || hit1) {
-                const uint32_t s2type = (s2cr >> 16) & 3u;
-                const uint32_t cb = s2cr & 0xffu;
-                const uint32_t sctlr = (s2type == 0u && cb < numCb) ? rd32(base, cbBase + cb * pgSize) : 0xffffffffu;
-                if (s2type == 1u || (s2type == 0u && (sctlr & 1u) == 0u)) {
-                    if (hit0) cov0 = true;
-                    if (hit1) cov1 = true;
-                } else {
-                    conflict = true;
-                }
-            }
-            if (((s2cr >> 16) & 3u) == 0u) {
-                const uint32_t cb = s2cr & 0xffu;
-                if (cb < 256u) cbUsedMask[cb >> 5] |= (1u << (cb & 31u));
-            }
-        } else if (smr == 0u && s2cr == 0x00020000u) {
-            if (s0 == 0xffffffffu) s0 = i;
-            else if (s1 == 0xffffffffu) s1 = i;
+    struct smmu_io io = { reinterpret_cast<void *>(gFrpc.smmu.va), smmuRd, smmuWr };
+    uint32_t bank = 0u;
+    for (unsigned i = 0; i < sizeof(kFrpcStreams) / sizeof(kFrpcStreams[0]); ++i) {
+        struct smmu_plan plan = smmu_plan_bypass(&io, kFrpcStreams[i], lo, hi - lo);
+        const char *err = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kFrpcStreams[i]);
+        if (err) {
+            native_fastrpc_stats[2] = -static_cast<int32_t>(i + 1u);
+            return false;
         }
+        bank = plan.bank;
     }
-    if (conflict) return false;
-    if (cov0 && cov1) {
-        gFrpc.smmuActive = true;
-        gFrpc.smmuCb = 0u;
-        return true;
-    }
-    if ((!cov0 && s0 == 0xffffffffu) || (!cov1 && ((cov0 ? s0 : s1) == 0xffffffffu))) return false;
-
-    uint32_t cbIdx = 0xffffffffu;
-    for (int32_t c = static_cast<int32_t>(numCb) - 2; c >= 8; --c) {
-        const uint32_t uc = static_cast<uint32_t>(c);
-        if (cbBase + (uc + 1u) * pgSize > kSmmuSize) continue;
-        if (cbUsedMask[uc >> 5] & (1u << (uc & 31u))) continue;
-        const uint32_t sctlr = rd32(base, cbBase + uc * pgSize);
-        const uint32_t fsr = rd32(base, cbBase + uc * pgSize + 0x58u);
-        const uint32_t cbar = rd32(base, pgSize + 4u * uc);
-        const uint32_t cba2r = rd32(base, pgSize + 0x800u + 4u * uc);
-        if ((sctlr & 0x61u) == 0u && (fsr & ~0x400u) == 0u &&
-            ((cbar == 0u && cba2r == 0u) || (cbar == 0x0001f300u && cba2r == 1u))) {
-            cbIdx = uc;
-            break;
-        }
-    }
-    if (cbIdx == 0xffffffffu) return false;
-
-    const uint32_t cbOff = cbBase + cbIdx * pgSize;
-    wr32(base, cbOff + 0x000u, 0u);
-    wr32(base, pgSize + 0x800u + 4u * cbIdx, 0x00000001u);
-    wr32(base, pgSize + 0x000u + 4u * cbIdx, 0x0001f300u);
-    if (rd32(base, pgSize + 0x800u + 4u * cbIdx) != 0x00000001u ||
-        rd32(base, pgSize + 0x000u + 4u * cbIdx) != 0x0001f300u) return false;
-    wr32(base, cbOff + 0x010u, 0x00000060u);
-    wr32(base, cbOff + 0x020u, 0u);
-    wr32(base, cbOff + 0x024u, 0u);
-    wr32(base, cbOff + 0x028u, 0u);
-    wr32(base, cbOff + 0x02cu, 0u);
-    wr32(base, cbOff + 0x030u, 0x80a000a0u);
-    wr32(base, cbOff + 0x034u, 0u);
-    wr32(base, cbOff + 0x038u, 0u);
-    wr32(base, cbOff + 0x03cu, 0u);
-    wr32(base, cbOff + 0x000u, 0x0a5f00e0u);
-    if (rd32(base, cbOff + 0x000u) != 0x0a5f00e0u) return false;
-
-    if (!cov0) {
-        const uint32_t smr0 = 0x80000000u | ((kFrpcMask0 & 0x7fffu) << 16) | (kFrpcSid0 & 0x7fffu);
-        wr32(base, 0x0c00u + 4u * s0, cbIdx);
-        if (rd32(base, 0x0c00u + 4u * s0) != cbIdx) return false;
-        wr32(base, 0x0800u + 4u * s0, smr0);
-        if (rd32(base, 0x0800u + 4u * s0) != smr0) return false;
-    }
-    if (!cov1) {
-        const uint32_t useS1 = cov0 ? s0 : s1;
-        const uint32_t smr1 = 0x80000000u | (kFrpcSid1 & 0x7fffu);
-        wr32(base, 0x0c00u + 4u * useS1, cbIdx);
-        if (rd32(base, 0x0c00u + 4u * useS1) != cbIdx) return false;
-        wr32(base, 0x0800u + 4u * useS1, smr1);
-        if (rd32(base, 0x0800u + 4u * useS1) != smr1) return false;
-    }
-    wr32(base, 0x070u, 0u); /* TLBIALLNSNH */
-    for (unsigned i = 0; i < 100; ++i) {
-        if ((rd32(base, 0x074u) & 1u) == 0u) break;
+    wr32(gFrpc.smmu.va, 0x070u, 0u); /* TLBIALLNSNH */
+    for (unsigned i = 0; i < 100u; ++i) {
+        if ((rd32(gFrpc.smmu.va, 0x074u) & 1u) == 0u) break;
         IODelay(100);
     }
-    gFrpc.smmuCb = cbIdx;
+    gFrpc.smmuCb = bank;
     gFrpc.smmuActive = true;
-    native_fastrpc_stats[2] = static_cast<int32_t>(cbIdx);
+    native_fastrpc_stats[2] = static_cast<int32_t>(bank);
+    return true;
+}
+
+bool mapReservedDma32(DmaBuf &d, uint64_t pa, size_t bytes)
+{
+    if (!pa || !bytes || (pa & 0xfffu) != 0u || pa > 0x100000000ull || bytes > 0x100000000ull - pa) return false;
+    const uint64_t granule = PAGE_SIZE;
+    const uint64_t off = pa & (granule - 1u);
+    const uint64_t span = (bytes + off + granule - 1u) & ~(granule - 1u);
+    IODeviceMemory *mem = IODeviceMemory::withRange(pa - off, span);
+    if (!mem) return false;
+    /* Write-combined (Normal Non-Cacheable): memset/memcpy require normal memory on ARM64. */
+    d.map = mem->map(kIOMapAnywhere | kIOMapWriteCombineCache);
+    mem->release();
+    if (!d.map) return false;
+    d.va = reinterpret_cast<uint8_t *>(d.map->getVirtualAddress() + off);
+    d.pa = pa;
+    d.bytes = bytes;
+    memset(d.va, 0, bytes);
+    cleanInvPoC(d.va, bytes);
     return true;
 }
 
@@ -362,7 +315,7 @@ bool allocDma32(DmaBuf &d, size_t bytes)
         d.desc = nullptr;
         return false;
     }
-    d.map = d.desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache);
+    d.map = d.desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
     if (!d.map) {
         d.desc->complete();
         d.desc->release();
@@ -375,6 +328,25 @@ bool allocDma32(DmaBuf &d, size_t bytes)
     memset(d.va, 0, bytes);
     cleanInvPoC(d.va, bytes);
     return true;
+}
+
+bool setupDmaBuffers()
+{
+    uint64_t dmaPa = kLowDmaPa;
+    uint64_t heapPa = kLowHeapPa;
+    uint64_t overrideBase = 0;
+    if (PE_parse_boot_argn("fastrpc-pa", &overrideBase, sizeof(overrideBase))) {
+        dmaPa = overrideBase;
+        heapPa = overrideBase ? overrideBase + 0x10000ull : 0ull;
+    }
+    if (dmaPa && heapPa &&
+        mapReservedDma32(gFrpc.dma, dmaPa, QCOM_FASTRPC_PAGE_SIZE) &&
+        mapReservedDma32(gFrpc.heap, heapPa, kHeapBytes)) {
+        return true;
+    }
+    if (gFrpc.dma.map) { gFrpc.dma.map->release(); gFrpc.dma = {}; }
+    if (gFrpc.heap.map) { gFrpc.heap.map->release(); gFrpc.heap = {}; }
+    return allocDma32(gFrpc.dma, QCOM_FASTRPC_PAGE_SIZE) && allocDma32(gFrpc.heap, kHeapBytes);
 }
 
 int flisReadCb(void *ctx, const char *path, uint8_t **outBuf, uint32_t *outLen)
@@ -417,6 +389,56 @@ int flisStatCb(void *ctx, const char *path, int *outIsDir, uint64_t *outSize)
     const int rc = sheng_sns_vfs_stat(&gFrpc.vfs, path, outIsDir, outSize);
     IOLockUnlock(gFrpc.vfsLock);
     return rc;
+}
+
+uint32_t gMissPos = 0;
+
+void appendMissStr(const char *s, size_t maxLen)
+{
+    if (!s) return;
+    size_t n = 0;
+    while (s[n] && n < maxLen) {
+        if (gMissPos + 1u >= sizeof(native_fastrpc_misses)) return;
+        native_fastrpc_misses[gMissPos++] = s[n++];
+    }
+    native_fastrpc_misses[gMissPos] = '\0';
+}
+
+void flisLogCb(void *ctx, const char *op, const char *s, uint32_t a, uint32_t b)
+{
+    (void)ctx;
+    if (!op) return;
+    const bool isMiss =
+        (strcmp(op, "STD_OPEN_MISS") == 0) ||
+        (strcmp(op, "STD_STAT_MISS") == 0) ||
+        (strcmp(op, "STD_OPENDIR_MISS") == 0);
+    const bool isUnsup =
+        (strcmp(op, "STD_UNSUP") == 0) ||
+        (strcmp(op, "STD_EXT_UNSUP") == 0) ||
+        (strcmp(op, "RPC_UNSUP") == 0);
+    if (!isMiss && !isUnsup) return;
+    if (gMissPos > 0u && gMissPos + 2u < sizeof(native_fastrpc_misses)) {
+        native_fastrpc_misses[gMissPos++] = ' ';
+        native_fastrpc_misses[gMissPos] = '\0';
+    }
+    const char *tag = isMiss ? (op[4] == 'O' && op[8] == 'D' ? "D:" : (op[4] == 'S' ? "S:" : "F:")) : "U:";
+    appendMissStr(tag, 2u);
+    if (isMiss && s) {
+        const char *base = s;
+        for (const char *p = s; *p; ++p) {
+            if (*p == '/' || *p == '\\') base = p + 1;
+        }
+        appendMissStr(base, 44u);
+    } else {
+        char num[20];
+        static const char hex[] = "0123456789abcdef";
+        int k = 0;
+        for (int i = 28; i >= 0; i -= 4) num[k++] = hex[(a >> i) & 0xfu];
+        num[k++] = '/';
+        for (int i = 28; i >= 0; i -= 4) num[k++] = hex[(b >> i) & 0xfu];
+        num[k] = '\0';
+        appendMissStr(num, 17u);
+    }
 }
 
 int flisListDirCb(void *ctx, const char *path, uint8_t **outNames, uint32_t *outLen)
@@ -529,7 +551,9 @@ void handleRx(const uint8_t *rx, uint32_t len)
         native_fastrpc_stats[11] = static_cast<int32_t>(w0);
         queueStage(8u);
     } else if (st == 8u && rv == 0) {
-        qcom_flis_init(&gFrpc.flis, flisReadCb, flisFreeCb, flisStatCb, flisListDirCb, nullptr, nullptr);
+        gMissPos = 0;
+        native_fastrpc_misses[0] = '\0';
+        qcom_flis_init(&gFrpc.flis, flisReadCb, flisFreeCb, flisStatCb, flisListDirCb, flisLogCb, nullptr);
         qcom_flis_set_write_cb(&gFrpc.flis, flisWriteCb);
         queueStage(9u);
     } else {
@@ -545,7 +569,7 @@ void fastrpcThread(void *, wait_result_t)
     /* Allow early boot SMMU users (Wi-Fi, UFS, Touch, BT, Audio, Video) to finish first. */
     IOSleep(4000);
 
-    if (!allocDma32(gFrpc.dma, QCOM_FASTRPC_PAGE_SIZE) || !allocDma32(gFrpc.heap, kHeapBytes)) {
+    if (!setupDmaBuffers()) {
         native_fastrpc_stats[0] = -1;
         return;
     }

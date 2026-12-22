@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure C11, zero-allocation, integer-only QMI SNS_CLIENT_SVC (400) + QSH protobuf codec
  * and auto-brightness controller for SM8550 ADSP ambient light sensor (ambient_light).
- * Wire protocol aligned with SharkyWOA qsh_als_proto.h. No floating-point instructions used. */
+ * Wire protocol follows Qualcomm SEE/QSH protobuf definitions. No floating-point instructions used. */
 #ifndef QCOM_QSH_ALS_H
 #define QCOM_QSH_ALS_H
 
@@ -26,6 +26,8 @@ extern "C" {
 /* QSH / SEE message IDs */
 #define QSH_SUID_LOOKUP_LOW             0xABABABABABABABABULL
 #define QSH_SUID_LOOKUP_HIGH            0xABABABABABABABABULL
+#define QSH_MSGID_STD_ATTR_REQ          1u
+#define QSH_MSGID_STD_FLUSH_REQ         2u
 #define QSH_MSGID_CLIENT_DISABLE_REQ    10u
 #define QSH_MSGID_SUID_REQ              512u
 #define QSH_MSGID_SUID_EVENT            768u
@@ -33,7 +35,12 @@ extern "C" {
 #define QSH_MSGID_STD_ON_CHANGE_CFG     514u
 #define QSH_MSGID_STD_SENSOR_EVENT      1025u
 
-/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng, SharkyWoA g_PctToDbv[0] = DBV 100) */
+#define QSH_CLIENT_PROC_SSC             0u
+#define QSH_CLIENT_PROC_APSS            1u
+#define QSH_DELIVERY_WAKEUP             0u
+#define QSH_DELIVERY_NO_WAKEUP          1u
+
+/* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng minimum DBV 100) */
 #define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
 #define SHENG_ALS_MAX_NITS              500u
 #define SHENG_ALS_MAX_MILLILUX          100000000u  /* 100,000 lux */
@@ -101,10 +108,11 @@ static inline int qsh_f32_bits_to_millilux(uint32_t bits, uint32_t *out_mlux)
     return 1;
 }
 
-/* Encode sns_client_request_msg (fixed32 msg_id + APSS NO_WAKEUP suspend_config + sns_std_request). */
-static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
-                                              QshSuid suid, uint32_t msg_id,
-                                              const uint8_t *inner_payload, size_t inner_len)
+/* Encode sns_client_request_msg with explicit processor and delivery enums. */
+static inline size_t qsh_pb_encode_client_req_ex(uint8_t *out, size_t cap,
+                                                 QshSuid suid, uint32_t msg_id,
+                                                 uint32_t client_proc, uint32_t delivery,
+                                                 const uint8_t *inner_payload, size_t inner_len)
 {
     qshpb_writer w;
     size_t m1 = 0, m3 = 0, m4 = 0;
@@ -118,10 +126,10 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     /* field 2: fixed32 msg_id (I32 wire type per sns_client.proto) */
     qshpb_put_fixed32(&w, 2u, msg_id);
 
-    /* field 3: suspend_config { client_proc_type=0 APSS, delivery_type=1 NO_WAKEUP } */
+    /* field 3: suspend_config { client_proc_type, delivery_type } */
     qshpb_submsg_begin(&w, 3u, &m3);
-    qshpb_put_uint64(&w, 1u, 0u);
-    qshpb_put_uint64(&w, 2u, 1u);
+    qshpb_put_uint64(&w, 1u, client_proc);
+    qshpb_put_uint64(&w, 2u, delivery);
     qshpb_submsg_end(&w, m3);
 
     /* field 4: sns_std_request { bytes payload = 2; } */
@@ -134,7 +142,18 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     return (w.err == QSHPB_OK) ? w.pos : 0u;
 }
 
-static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type)
+/* Encode sns_client_request_msg (fixed32 msg_id + suspend_config + sns_std_request). */
+static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
+                                              QshSuid suid, uint32_t msg_id,
+                                              const uint8_t *inner_payload, size_t inner_len)
+{
+    return qsh_pb_encode_client_req_ex(out, cap, suid, msg_id,
+                                       QSH_CLIENT_PROC_SSC, QSH_DELIVERY_NO_WAKEUP,
+                                       inner_payload, inner_len);
+}
+
+static inline size_t qsh_pb_encode_suid_lookup_ex(uint8_t *out, size_t cap, const char *data_type,
+                                                  int default_only, uint32_t client_proc, uint32_t delivery)
 {
     uint8_t inner[64];
     qshpb_writer iw;
@@ -144,9 +163,27 @@ static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const c
     qshpb_writer_init(&iw, inner, sizeof inner);
     qshpb_put_bytes(&iw, 1u, (const uint8_t *)data_type, slen);
     qshpb_put_bool(&iw, 2u, 0); /* register_updates = false */
-    qshpb_put_bool(&iw, 3u, 1); /* default_only = true */
+    qshpb_put_bool(&iw, 3u, default_only ? 1 : 0);
     if (iw.err != QSHPB_OK) return 0u;
-    return qsh_pb_encode_client_req(out, cap, s, QSH_MSGID_SUID_REQ, inner, iw.pos);
+    return qsh_pb_encode_client_req_ex(out, cap, s, QSH_MSGID_SUID_REQ, client_proc, delivery, inner, iw.pos);
+}
+
+static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type)
+{
+    return qsh_pb_encode_suid_lookup_ex(out, cap, data_type, 1, QSH_CLIENT_PROC_SSC, QSH_DELIVERY_NO_WAKEUP);
+}
+
+static inline size_t qsh_pb_encode_sensor_cfg_ex(uint8_t *out, size_t cap, QshSuid sensor_suid,
+                                                 uint32_t sample_rate_f32_bits,
+                                                 uint32_t client_proc, uint32_t delivery)
+{
+    uint8_t inner[16];
+    qshpb_writer iw;
+    qshpb_writer_init(&iw, inner, sizeof inner);
+    qshpb_put_fixed32(&iw, 1u, sample_rate_f32_bits); /* float sample_rate = 1 */
+    if (iw.err != QSHPB_OK) return 0u;
+    return qsh_pb_encode_client_req_ex(out, cap, sensor_suid, QSH_MSGID_STD_SENSOR_CFG,
+                                       client_proc, delivery, inner, iw.pos);
 }
 
 static inline size_t qsh_pb_encode_on_change_enable(uint8_t *out, size_t cap, QshSuid sensor_suid)
@@ -214,6 +251,30 @@ static inline int qsh_qmi_extract_ind_pb(const uint8_t *qmi, size_t qmi_len,
     return found_pb ? 0 : -6;
 }
 
+/* Extract QMI result TLV (0x02: uint16 result, uint16 error) from SNS_CLIENT_RESP.
+ * Returns 0 and writes (result << 16) | error into *out_res_err when TLV 0x02 is found. */
+static inline int qsh_qmi_extract_resp_err(const uint8_t *qmi, size_t qmi_len, uint32_t *out_res_err)
+{
+    if (!qmi || qmi_len < 7u || qmi[0] != QSH_QMI_TYPE_RESP) return -1;
+    const uint16_t msg_len = qsh_rd16(qmi + 5);
+    if (7u + (size_t)msg_len > qmi_len) return -2;
+    size_t pos = 7u, end = 7u + (size_t)msg_len;
+    while (pos + 3u <= end) {
+        const uint8_t tag = qmi[pos];
+        const uint16_t len = qsh_rd16(qmi + pos + 1);
+        pos += 3u;
+        if (pos + len > end) return -3;
+        if (tag == 0x02u && len == 4u) {
+            const uint16_t res = qsh_rd16(qmi + pos);
+            const uint16_t err = qsh_rd16(qmi + pos + 2);
+            if (out_res_err) *out_res_err = ((uint32_t)res << 16) | (uint32_t)err;
+            return 0;
+        }
+        pos += len;
+    }
+    return -4;
+}
+
 typedef struct {
     QshSuid src_suid;
     int has_suid_resp;
@@ -223,6 +284,13 @@ typedef struct {
     uint32_t data_count;
     uint32_t data_bits[4]; /* raw IEEE-754 float bits */
     uint32_t accuracy;
+    uint32_t suid_count;
+    uint32_t ev_count;
+    uint32_t ev_msg_ids[8];
+    uint32_t ev_plens[8];
+    uint8_t  ev_pay[8][16];
+    uint32_t last_msg_id;
+    uint32_t error_code;
 } QshEventParsed;
 
 static inline int qsh_pb_parse_suid_msg(qshpb_reader *r, QshSuid *out)
@@ -272,6 +340,16 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 }
             }
             if (rc != QSHPB_END) return -1;
+            out->last_msg_id = msg_id;
+            if (out->ev_count < 8u) {
+                out->ev_msg_ids[out->ev_count] = msg_id;
+                out->ev_plens[out->ev_count] = (uint32_t)plen;
+                if (pay && plen > 0u) {
+                    const size_t cpy = plen < 16u ? plen : 16u;
+                    for (size_t k = 0; k < cpy; k++) out->ev_pay[out->ev_count][k] = pay[k];
+                }
+            }
+            out->ev_count++;
             if (msg_id == QSH_MSGID_SUID_EVENT && pay && plen > 0u) {
                 qshpb_reader sr;
                 qshpb_reader_init(&sr, pay, plen);
@@ -284,13 +362,34 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         size_t cpy = dlen < sizeof(out->suid_data_type) - 1u ? dlen : sizeof(out->suid_data_type) - 1u;
                         for (size_t k = 0; k < cpy; k++) out->suid_data_type[k] = (char)dt[k];
                         out->suid_data_type[cpy] = 0;
-                    } else if (sf == 2u && sw == QSHPB_WT_LEN && !out->has_suid_resp) {
+                    } else if (sf == 2u && sw == QSHPB_WT_LEN) {
                         qshpb_reader ssub;
+                        QshSuid cand = {0, 0};
                         if (qshpb_get_submsg(&sr, sw, &ssub) != QSHPB_OK) return -1;
-                        if (qsh_pb_parse_suid_msg(&ssub, &out->found_suid) != 0) return -1;
-                        out->has_suid_resp = 1;
+                        if (qsh_pb_parse_suid_msg(&ssub, &cand) != 0) return -1;
+                        out->suid_count++;
+                        if (!out->has_suid_resp ||
+                            ((out->found_suid.low == 0u && out->found_suid.high == 0u) &&
+                             (cand.low != 0u || cand.high != 0u))) {
+                            out->found_suid = cand;
+                            out->has_suid_resp = 1;
+                        }
                     } else {
                         if (qshpb_skip(&sr, sw) != QSHPB_OK) return -1;
+                    }
+                }
+                if (rc != QSHPB_END) return -1;
+            } else if ((msg_id == 129u || msg_id == 770u) && pay && plen > 0u) {
+                qshpb_reader er;
+                qshpb_reader_init(&er, pay, plen);
+                uint32_t erf = 0, erw = 0;
+                while ((rc = qshpb_next_field(&er, &erf, &erw)) == QSHPB_OK) {
+                    if (erf == 1u && erw == QSHPB_WT_VARINT) {
+                        uint64_t code = 0;
+                        if (qshpb_get_uint64(&er, erw, &code) != QSHPB_OK) return -1;
+                        out->error_code = (uint32_t)code;
+                    } else {
+                        if (qshpb_skip(&er, erw) != QSHPB_OK) return -1;
                     }
                 }
                 if (rc != QSHPB_END) return -1;

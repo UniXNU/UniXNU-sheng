@@ -19,10 +19,17 @@ extern "C" {
 #define SHENG_BATTMGR_OP_REQUEST_NOTIFICATION 0x04u
 #define SHENG_BATTMGR_OP_NOTIFICATION 0x07u
 #define SHENG_BATTMGR_OP_BATTERY_GET 0x30u
+#define SHENG_BATTMGR_OP_BATTERY_SET 0x31u
 #define SHENG_BATTMGR_OP_USB_GET 0x32u
 #define SHENG_BATTMGR_OP_USB_SET 0x33u
 #define SHENG_BATTMGR_OP_BOARD_GET 0x50u  /* the board's own properties, same request and answer shape: fuel gauges, charger state */
 #define SHENG_BATTMGR_OP_BOARD_SET 0x51u
+#define SHENG_BATTMGR_PROP_THERMAL_LEVEL 10u
+#define SHENG_BATTMGR_PROP_THERMAL_LEVEL_MAX 11u
+#define SHENG_BATTMGR_PROP_CHARGE_CURRENT 12u
+#define SHENG_BATTMGR_FCC_MIN_UA 300000u
+#define SHENG_BATTMGR_FCC_DEFAULT_UA 22000000u
+#define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
 #define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
 #define SHENG_BATTMGR_SMART_CHG 0x70u
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
@@ -49,7 +56,7 @@ enum {
      * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmThermalLevelMax, BmFields
 };
 
 typedef struct {
@@ -83,6 +90,17 @@ typedef struct {
     uint32_t suspend_in_flight_val;
     uint32_t suspend_sets;
     int32_t suspend_result;
+    /* Charging thermal throttling writes via OP_BATTERY_SET (0x31):
+     *   prop 10 (BATT_CHG_CTRL_LIM): 0..max_level (-1 unmanaged)
+     *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
+    int8_t thermal_wanted, thermal_acked, thermal_in_flight;
+    uint8_t thermal_tries;
+    uint32_t thermal_sets;
+    int32_t thermal_result;
+    uint32_t fcc_wanted, fcc_acked, fcc_in_flight;
+    uint8_t fcc_tries;
+    uint32_t fcc_sets;
+    int32_t fcc_result;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -123,6 +141,14 @@ void sheng_battmgr_init(ShengBattmgr *b);
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
+/* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
+uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
+/* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */
+void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
+/* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
+void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
+/* Non-zero while any request (read or write) is awaiting an ADSP reply. */
+int sheng_battmgr_busy(const ShengBattmgr *b);
 /* The notification enable request (sent once the channel is up). */
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
