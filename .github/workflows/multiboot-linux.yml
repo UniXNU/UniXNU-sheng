@@ -209,10 +209,26 @@ jobs:
         run: |
           sudo mkdir -p /opt/unixnu-linux
           sudo chown -R "$(id -u):$(id -g)" /opt/unixnu-linux
+          # Pre-build TianoCompress only (avoids unrelated edk2 BaseTools C++ build failures)
+          if [ ! -x "$WORKDIR/bin/TianoCompress" ]; then
+            mkdir -p "$WORKDIR/bin" "$WORKDIR/tools"
+            git clone --depth 1 https://github.com/tianocore/edk2.git "$WORKDIR/tools/edk2-tiano"
+            make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/Common" -j4
+            make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/TianoCompress" -j4
+            cp "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
+          fi
           ./sheng-build setup-toolchain
 
+      - name: check toolchain ready for cache
+        id: tc-ready
+        if: always() && steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -x /opt/unixnu-linux/CommandLineTools/usr/bin/ld ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: save Linux cross-toolchain cache
-        if: steps.tc-cache.outputs.cache-hit != 'true'
+        if: always() && steps.tc-cache.outputs.cache-hit != 'true' && steps.tc-ready.outputs.ready == 'true'
         uses: actions/cache/save@v4
         with:
           path: |
