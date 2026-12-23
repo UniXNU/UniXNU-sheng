@@ -558,6 +558,59 @@ static void test_phase3_ubwc_sspp_encoding(void)
     CHECK(strstr(buf, "dpu active=1 dual=1 ubwc=1 flips=42 uflips=40 uerr=0(0)") != NULL);
 }
 
+// A dock whose HDMI output follows a new mode answers "no display" or "link not locked" for a moment. Only an answer that stays bad is a loss.
+static void test_irq_settle_and_resume(void)
+{
+    //                     count vec  lanes       align
+    const uint8_t good[8]    = {0x01u, 0u, 0x77u, 0x00u, 0x01u, 0u, 0u, 0u};
+    const uint8_t noSink[8]  = {0x00u, 0u, 0x77u, 0x00u, 0x01u, 0u, 0u, 0u};
+    const uint8_t cpOnly[8]  = {0x40u, 0u, 0x77u, 0x00u, 0x01u, 0u, 0u, 0u};   // CP_READY without a sink
+    const uint8_t noLock[8]  = {0x01u, 0u, 0x11u, 0x00u, 0x00u, 0u, 0u, 0u};
+    const uint8_t noAlign[8] = {0x01u, 0u, 0x77u, 0x00u, 0x80u, 0u, 0u, 0u};   // only LINK_STATUS_UPDATED
+    const uint8_t half[8]    = {0x01u, 0u, 0x07u, 0x00u, 0x01u, 0u, 0u, 0u};
+    CHECK(sheng_dp_irq_action(1, good, 2u, 0u) == SHENG_DP_IRQ_KEEP);
+    CHECK(sheng_dp_irq_action(1, good, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_KEEP);   // recovered at the last look
+    CHECK(sheng_dp_irq_action(1, good, 4u, 0u) == SHENG_DP_IRQ_WAIT);                       // two of four lanes
+    CHECK(sheng_dp_irq_action(1, half, 1u, 0u) == SHENG_DP_IRQ_KEEP);
+    // A display that is there but not locked does not lock again without a training: that is known much sooner.
+    const struct {const uint8_t *status; uint32_t limit;} bad[] = {
+        {noSink, SHENG_DP_IRQ_SETTLE_MS}, {cpOnly, SHENG_DP_IRQ_SETTLE_MS},
+        {noLock, SHENG_DP_LINK_SETTLE_MS}, {noAlign, SHENG_DP_LINK_SETTLE_MS}, {half, SHENG_DP_LINK_SETTLE_MS},
+    };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, 0u) == SHENG_DP_IRQ_WAIT);
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, bad[i].limit - 1u) == SHENG_DP_IRQ_WAIT);
+        CHECK(sheng_dp_irq_action(1, bad[i].status, 2u, bad[i].limit) == SHENG_DP_IRQ_LOST);
+    }
+    CHECK(SHENG_DP_LINK_SETTLE_MS < SHENG_DP_IRQ_SETTLE_MS && SHENG_DP_LINK_SETTLE_MS % SHENG_DP_IRQ_POLL_MS == 0u);
+    CHECK(sheng_dp_irq_action(0, good, 2u, 0u) == SHENG_DP_IRQ_WAIT);                       // AUX did not answer
+    CHECK(sheng_dp_irq_action(0, good, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_LOST);
+    CHECK(sheng_dp_irq_action(1, NULL, 2u, SHENG_DP_IRQ_SETTLE_MS) == SHENG_DP_IRQ_LOST);
+    CHECK(SHENG_DP_IRQ_POLL_MS > 0u && SHENG_DP_IRQ_SETTLE_MS % SHENG_DP_IRQ_POLL_MS == 0u);
+
+    // The mode a display was showing, looked up in what it offers after it was found again.
+    struct ShengDpTiming modes[3];
+    memset(modes, 0, sizeof(modes));
+    modes[0].h_active = 1920u; modes[0].v_active = 1080u; modes[0].refresh_hz = 60u; modes[0].pixel_clock_khz = 148500u; modes[0].preferred = 1u;
+    modes[1] = modes[0]; modes[1].refresh_hz = 50u; modes[1].preferred = 0u;
+    modes[2].h_active = 1280u; modes[2].v_active = 720u; modes[2].refresh_hz = 60u; modes[2].pixel_clock_khz = 74250u;
+    struct ShengDpTiming keep = modes[2];
+    CHECK(sheng_dp_find_mode(modes, 3u, &keep) == 2);
+    CHECK(sheng_dp_find_mode(modes, 2u, &keep) == -1);
+    keep = modes[1];
+    CHECK(sheng_dp_find_mode(modes, 3u, &keep) == 1);     // same size and clock, the rate decides
+    keep.pixel_clock_khz = 1u;
+    CHECK(sheng_dp_find_mode(modes, 3u, &keep) == -1);
+    CHECK(sheng_dp_find_mode(modes, 3u, NULL) == -1 && sheng_dp_find_mode(NULL, 3u, &keep) == -1);
+
+    // A mode that was already brought back once and loses the link again at once must not be tried for ever.
+    CHECK(sheng_dp_resume_again(0, 0u) == 1);
+    CHECK(sheng_dp_resume_again(1, 0u) == 0);
+    CHECK(sheng_dp_resume_again(1, SHENG_DP_RESUME_GUARD_MS - 1u) == 0);
+    CHECK(sheng_dp_resume_again(1, SHENG_DP_RESUME_GUARD_MS) == 1);
+    CHECK(SHENG_DP_RESUME_GUARD_MS > 2u * SHENG_DP_IRQ_SETTLE_MS);
+}
+
 int main(void)
 {
     test_altmode_wire();
@@ -566,6 +619,7 @@ int main(void)
     test_phase2_link_math_and_training();
     test_phase3_dpu_pipeline_plan();
     test_phase3_ubwc_sspp_encoding();
+    test_irq_settle_and_resume();
     printf("PASS sheng_dp_core_host (%d checks)\n", gChecks);
     return 0;
 }

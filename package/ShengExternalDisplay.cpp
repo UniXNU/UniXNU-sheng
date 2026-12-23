@@ -587,6 +587,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         for (unsigned i = 0; i < modeCount; ++i) {
             if (modes[i].preferred) { activeModeIdx = i; break; }
         }
+        ShengDpTiming resume = {};
+        if (sheng_dp_get_resume_mode(&resume)) {
+            const int at = sheng_dp_find_mode(modes, modeCount, &resume);
+            if (at >= 0) activeModeIdx = static_cast<unsigned>(at);
+        }
         activeMode     = modes[activeModeIdx];
         activeTimingID = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
         activeWidth    = activeMode.h_active;

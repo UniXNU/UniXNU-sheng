@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the external display's pipe start, stop and sleep teardown against a model of the DPU's double-buffered registers."""
+"""Run the external display's pipe start, stop and mode changes against a model of the DPU's registers and of a dock."""
 import os
 from pathlib import Path
 import subprocess
@@ -23,7 +23,9 @@ def function(signature):
 types = [function(s) + ';' for s in ('struct MmioWin {', 'struct ShengDpState {')]
 code = [function(s) for s in ('void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
                               'void dpDpuProgramSspp(', 'void dpDpuStopLocked(', 'void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
-                              'bool dpDpuFlipLocked(', 'void teardownDpLocked(', 'void sheng_dp_sleep_quiesce(')]
+                              'bool dpDpuFlipLocked(', 'void teardownDpLocked(', 'int dpSettleIrqLocked(',
+                              'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool sheng_dp_get_resume_mode(', 'bool sheng_dp_dpu_start(',
+                              'void sheng_dp_dpu_stop(')]
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / 'sheng-dp-types.inc').write_text('\n\n'.join(types) + '\n')
