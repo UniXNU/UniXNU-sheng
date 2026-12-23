@@ -113,8 +113,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git patch rsync curl wget ca-certificates \
-            python3 python3-dev python3-pip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            llvm llvm-dev clang libclang-dev lld bison flex m4 tcsh bzip2 xz-utils \
+            python3 python3-dev python3-pip python3-setuptools gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            llvm llvm-dev clang libclang-dev lld bison flex m4 tcsh bzip2 xz-utils unzip \
             autopoint automake libtool libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
             zstd libbsd-dev uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
             device-tree-compiler mtools dosfstools cpio meson glslang-tools lzfse unifdef
@@ -123,8 +123,22 @@ jobs:
           rm -f /tmp/ipsw.deb
           ipsw version
           LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")
+          LLVM_PREFIX=$(dirname "$LLVM_BIN")
+          for t in clang lld-link llvm-lib llvm-rc llvm-objcopy llvm-nm llvm-size llvm-readelf ld.lld; do
+            test -x "$LLVM_BIN/$t" || { echo "missing LLVM tool: $LLVM_BIN/$t" >&2; exit 1; }
+          done
           echo "USER_LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          echo "USER_LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "CLANG_BIN=${LLVM_BIN}/" >> "$GITHUB_ENV"
+
+          # Pre-install Linux UEFIExtract so import-sheng-uefi.py does not download the macOS binary
+          mkdir -p UniXNU/build/tools/uefiextract
+          curl -fsSL "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip" -o /tmp/uefiextract.zip
+          unzip -oq /tmp/uefiextract.zip -d /tmp/uefiextract
+          UEFI_BIN=$(find /tmp/uefiextract -type f -iname "uefiextract" | head -n 1)
+          test -f "$UEFI_BIN" || { echo "UEFIExtract binary not found in zip" >&2; exit 1; }
+          install -m 755 "$UEFI_BIN" UniXNU/build/tools/uefiextract/uefiextract
+          rm -rf /tmp/uefiextract /tmp/uefiextract.zip
 
       - name: apply multiboot UEFI, ShengUfs, and Linux AEA patches
         run: |
@@ -243,6 +257,30 @@ jobs:
           for name in xcrun plutil codesign; do
             sudo install -m 755 "UniXNU/scripts/linux/$name" "/usr/bin/$name"
           done
+          # Allow `xcrun --sdk macosx --show-sdk-path` to return $UNIXNU_MACOS_SDKROOT
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p = Path("/usr/bin/xcrun")
+          s = p.read_text(encoding="utf-8")
+          old = 'echo "${UNIXNU_SDKROOT:-${sdk}}"; exit 0 ;;'
+          new = 'if [ "${sdk}" = "macosx" ] && [ -n "${UNIXNU_MACOS_SDKROOT:-}" ]; then echo "${UNIXNU_MACOS_SDKROOT}"; else echo "${UNIXNU_SDKROOT:-${sdk}}"; fi; exit 0 ;;'
+          assert old in s, "xcrun pattern not found"
+          p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          PY
+          # Provide a minimal `brew --prefix llvm|lld` shim for upstream archive scripts
+          sudo tee /usr/local/bin/brew >/dev/null <<EOF
+          #!/bin/bash
+          if [ "\$1" = "--prefix" ]; then
+            case "\${2:-}" in
+              llvm|lld) echo "$USER_LLVM_PREFIX"; exit 0 ;;
+              *) echo "/usr"; exit 0 ;;
+            esac
+          fi
+          echo "brew shim: unsupported args: \$*" >&2
+          exit 1
+          EOF
+          sudo chmod 755 /usr/local/bin/brew
+          brew --prefix llvm
           echo "XNU_TOOLCHAIN_BIN=/opt/unixnu-linux/CommandLineTools/usr/bin /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_ENV"
 
       - name: restore cached data.dbr seed
