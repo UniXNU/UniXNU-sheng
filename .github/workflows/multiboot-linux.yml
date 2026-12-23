@@ -100,7 +100,7 @@ jobs:
           curl -fsSL "$IPSW_URL" -o /tmp/ipsw.deb
           sudo dpkg -i /tmp/ipsw.deb
           rm -f /tmp/ipsw.deb
-          ipsw --version
+          ipsw version
           echo "USER_LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV"
 
       - name: restore cached data.dbr seed
