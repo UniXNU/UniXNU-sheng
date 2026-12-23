@@ -213,6 +213,13 @@ jobs:
           if bhook in bsrc and 'authenticates-null-values' not in bsrc:
               bp.write_text(bsrc.replace(bhook, bpatch, 1), encoding="utf-8")
               print("Patched build-xnu-4k-baseline.sh to strip 4-arg __ptrauth before installhdrs")
+
+          # GNU patch rejects --fuzz=0 on hand-trimmed hunks that macOS BSD patch accepts
+          for pf in Path("device/drivers").rglob("apply-*.py"):
+              pt = pf.read_text(encoding="utf-8")
+              if '"--fuzz=0", ' in pt:
+                  pf.write_text(pt.replace('"--fuzz=0", ', ''), encoding="utf-8")
+                  print(f"Removed --fuzz=0 from {pf}")
           PY
 
       - name: restore Linux cross-toolchain cache
