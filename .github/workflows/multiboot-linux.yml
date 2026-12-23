@@ -181,17 +181,18 @@ jobs:
           bsrc = bp.read_text(encoding="utf-8")
           bhook = 'make -C .cache/xnu-work installhdrs'
           bpatch = (
-              'python3 -c \'from pathlib import Path\n'
-              'for f in Path(".cache/xnu-work").rglob("*.h"):\n'
-              '    try:\n'
-              '        t = f.read_text(encoding="utf-8", errors="ignore")\n'
-              '    except OSError:\n'
-              '        continue\n'
-              '    if "authenticates-null-values" in t:\n'
-              '        f.write_text(t.replace(\', "authenticates-null-values"\', ""), encoding="utf-8")\n'
-              '        print("Patched 4-arg __ptrauth in", f)\n'
-              '\'\n'
-              'make -C .cache/xnu-work installhdrs'
+              "python3 - <<'PTRAUTH_PY'\n"
+              "from pathlib import Path\n"
+              "for f in Path('.cache/xnu-work').rglob('*.h'):\n"
+              "    try:\n"
+              "        t = f.read_text(encoding='utf-8', errors='ignore')\n"
+              "    except OSError:\n"
+              "        continue\n"
+              "    if 'authenticates-null-values' in t:\n"
+              "        f.write_text(t.replace(', \"authenticates-null-values\"', ''), encoding='utf-8')\n"
+              "        print('Patched 4-arg __ptrauth in', f)\n"
+              "PTRAUTH_PY\n"
+              "make -C .cache/xnu-work installhdrs"
           )
           if bhook in bsrc and 'authenticates-null-values' not in bsrc:
               bp.write_text(bsrc.replace(bhook, bpatch, 1), encoding="utf-8")
