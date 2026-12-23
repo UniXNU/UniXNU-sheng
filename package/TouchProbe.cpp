@@ -28,6 +28,7 @@ extern "C" {
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
 #include "TouchLid.h"
+#include "TouchWake.h"
 #include "TouchDoze.h"
 #include "TouchTrace.h"
 #include "TouchDiagExport.h"
@@ -703,6 +704,10 @@ static void touchIrq(void *) {
 }
 // Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
 extern "C" { volatile uint32_t native_touch_wake_diag[6]; }
+// [0] processed frames with fingers, [1] frames that only collected the reference, [2] frames suppressed as a palm.
+extern "C" { volatile uint32_t native_touch_detect[3]; }
+// The interrupt line now: 0 low, 1 high, 2 before the pin is mapped.
+extern "C" uint32_t native_touch_pin_level(void) {return gTouchPin ? gTouchPin[0x4 / 4] & 1u : 2u;}
 extern "C" void sheng_touch_post_display_wake(void) {
     queueTouchWork(TouchDisplayWake);
 }
@@ -961,17 +966,28 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
                 IOSleep(30);
                 struct nvt_fw_info winfo = {};
-                uint8_t pk[NVT_THP_PEEK_LEN];
-                const bool healthy = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver &&
-                    !nvt_peek_frame_header(&s->chip, pk) && nvt_peek_valid(pk) &&
-                    nvt_peek_counter(pk) != lastCounter;
+                const bool firmware = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver;
+                touch_wake_peek peeks[TOUCH_WAKE_PEEKS] = {};
+                for (unsigned i = 0; firmware && i < TOUCH_WAKE_PEEKS; ++i) {
+                    uint8_t pk[NVT_THP_PEEK_LEN];
+                    if (i) IOSleep(TOUCH_WAKE_PEEK_MS);
+                    peeks[i].valid = !nvt_peek_frame_header(&s->chip, pk) && nvt_peek_valid(pk);
+                    if (peeks[i].valid) peeks[i].counter = nvt_peek_counter(pk);
+                }
                 native_touch_wake_diag[5] = winfo.fw_ver;
-                if (!healthy) {
+                if (!touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
                     native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
-                    continue;
+                    // A reload can leave a stale TLMM latch behind.
+                    if (gTouchPin) {
+                        gTouchPin[0xc / 4] = 0;
+                        __asm__ volatile("dsb sy" ::: "memory");
+                    }
+                } else {
+                    native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
                 }
-                native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+                // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
+                if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
                 appliedResponse = appliedCharger = -1;
             }
             const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());
@@ -1078,6 +1094,9 @@ static void touchThread(void *, wait_result_t) {
                 const auto merges = s->core->merges;
                 const unsigned long healed = s->core->rebuilds[NVT_REBUILD_HEAL];
                 int n = nvt_touch_process(s->core, matrix, type, out, NVT_SLOTS);
+                if (n > 0) native_touch_detect[0] = native_touch_detect[0] + 1;
+                else if (n < 0) native_touch_detect[1] = native_touch_detect[1] + 1;
+                native_touch_detect[2] = static_cast<uint32_t>(s->core->palm_frames);
                 if (s->core->rebuilds[NVT_REBUILD_HEAL] != healed) {
                     native_touch_filter[2] = static_cast<uint32_t>(s->core->rebuilds[NVT_REBUILD_HEAL]);
                     if (native_touch_filter[2] <= 3 || (native_touch_filter[2] & 63) == 0)   // the first three, then every 64th

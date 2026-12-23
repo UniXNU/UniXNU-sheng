@@ -675,6 +675,10 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+extern volatile uint32_t native_touch_detect[3] __attribute__((weak_import));
+extern volatile uint32_t native_touch_filter[5] __attribute__((weak_import));
+extern uint32_t native_touch_pin_level(void) __attribute__((weak_import));
+extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -1627,6 +1631,15 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
            &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
+    // Panel off and lid closed now; frames with fingers, collecting the reference, suppressed as a palm; frames skipped at rest;
+    // reference rebuilds after rest and after abnormal frames; the interrupt line.
+    static const char f_touch2[] BL_DC_STR = "[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\n";
+    DD_PUT(f_touch2, &native_legacy_panel_off ? native_legacy_panel_off : 0u,
+           &native_keyboard_lid_closed ? native_keyboard_lid_closed : 0u,
+           &native_touch_detect ? native_touch_detect[0] : 0u, &native_touch_detect ? native_touch_detect[1] : 0u,
+           &native_touch_detect ? native_touch_detect[2] : 0u, &native_touch_filter ? native_touch_filter[3] : 0u,
+           &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,
+           native_touch_pin_level ? native_touch_pin_level() : 2u);
   }
 #pragma clang diagnostic pop
   text[len] = 0;

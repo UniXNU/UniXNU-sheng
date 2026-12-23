@@ -792,6 +792,20 @@ revision = "abfc6515f41bd86db9f3dd34ba9b4d2a3d6b6fef"
 command = "python3 scripts/check-qsh-als-host.py && python3 scripts/check-log-formats.py"
 result = "Wired macOS-only ShengAlsHidService IOHIDEventService bring-up in HidInputProbe.cpp (gated on native_hid_class_sizes[2]==200 and als!=0) with 326-slot 26C5035r vtable/PAC descriptor (hid-event-service-26C5035r.json); digitizer, button, and fingerprint input paths unchanged."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/touch_wake_host.c"
+revision = "a8baa50ca20fe4d87d15ebc0edb8ddfeca6071d7"
+command = "python3 scripts/check-touch-wake-host.py"
+result = "A display wake counts as healthy only when the frame counter moves between peeks. A stopped controller with a valid stale header, one valid peek or a failed firmware read is reloaded."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/TouchProbe.cpp"
+revision = "a8baa50ca20fe4d87d15ebc0edb8ddfeca6071d7"
+command = "sysctl -n kern.unixnu_disp_diag"
+result = "Xiaomi Pad 6S Pro 12 GiB, macOS 27.3 26C5035r, in a build of an earlier main with the same wake code: touch works after a cold boot, and two display wakes found the scan stopped, reloaded the firmware and received touches again. Lid closing was not tested."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
@@ -2667,6 +2681,13 @@ reference = "package/tests/battmgr_host.c"
 revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
 result = "Removed deleted non-stock 0xda/0xe4 pulse cases from battmgr_host.c after aligning ShengBattmgr/ShengBattery 1:1 with official sheng-u-oss keyboard plugin behavior; all host ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/BootDiagExport.c"
+revision = "12dbd4c7221f843e2c81ffa0178ca0c2fe951747"
+command = "python3 scripts/check-touch-diag-export-host.py && python3 scripts/check-log-formats.py"
+result = "kern.unixnu_disp_diag has a [touch state] row: panel and lid state, hit frames, reference updates, palm frames, skipped frames, rebuilds and the interrupt line."
 
 [[area]]
 id = "arm64e-os"
