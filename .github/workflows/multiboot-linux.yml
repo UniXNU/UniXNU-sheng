@@ -131,13 +131,15 @@ jobs:
           echo "USER_LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "CLANG_BIN=${LLVM_BIN}/" >> "$GITHUB_ENV"
 
-          # Pre-install Linux UEFIExtract so import-sheng-uefi.py does not download the macOS binary
-          mkdir -p UniXNU/build/tools/uefiextract
+          # Pre-install Linux UEFIExtract into both UniXNU and work_dir/tree so import-sheng-uefi.py uses the Linux x64 binary
+          WORK_TREE="${{ steps.refs.outputs.work_dir }}/tree"
+          mkdir -p UniXNU/build/tools/uefiextract "$WORK_TREE/build/tools/uefiextract"
           curl -fsSL "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip" -o /tmp/uefiextract.zip
           unzip -oq /tmp/uefiextract.zip -d /tmp/uefiextract
           UEFI_BIN=$(find /tmp/uefiextract -type f -iname "uefiextract" | head -n 1)
           test -f "$UEFI_BIN" || { echo "UEFIExtract binary not found in zip" >&2; exit 1; }
           install -m 755 "$UEFI_BIN" UniXNU/build/tools/uefiextract/uefiextract
+          install -m 755 "$UEFI_BIN" "$WORK_TREE/build/tools/uefiextract/uefiextract"
           rm -rf /tmp/uefiextract /tmp/uefiextract.zip
 
       - name: apply multiboot UEFI, ShengUfs, and Linux AEA patches
