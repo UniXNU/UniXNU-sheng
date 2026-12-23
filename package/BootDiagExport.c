@@ -249,6 +249,11 @@ static const char d_aks_diag[] BDE_DC = "AppleKeyStoreState selector, per-user h
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_diag, "A",
             d_aks_diag);
 
+#include "AksUsersExport.h"
+static const char d_aks_users[] BDE_DC = "Keybag passcodes of the macOS users (AksUsersExport.h)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_users, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_users, "A",
+            d_aks_users);
+
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Device-tree properties asked for by name and not found (the XNU patch iokit-dt-property-miss-report.patch records the
 // last 64). Read with `sysctl -n kern.unixnu_dt_miss`; empty when the kernel lacks the patch.

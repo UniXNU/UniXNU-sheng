@@ -273,6 +273,8 @@ static bool g_has_user_nf = false;
 static unsigned g_user_nf_val = 0;
 
 extern "C" int proc_selfpid(void) { return g_mock_pid; }
+extern "C" unsigned kauth_getuid(void) { return 502; }
+extern "C" uint32_t native_aks_caller_uid(void);
 extern "C" void stub_keyevents_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" void stub_keyevents_init(void) {}
 extern "C" class IOService *native_keyevents_allocate(void) { return nullptr; }
@@ -325,6 +327,7 @@ int main() {
     native_aks_call(1000, static_cast<int32_t>(0xe00002c7u));
     native_aks_call_detail(1000, 1, static_cast<uint64_t>(static_cast<int64_t>(-501)), static_cast<int32_t>(0xe00002c7u));
 
+    assert(native_aks_caller_uid() == 502);
     assert(native_aks_opens == 1);
     assert(native_aks_calls == 45);
     assert(native_aks_user_calls == 2);
@@ -370,6 +373,7 @@ int native_aks_soft_screen_lock(void);
 int native_aks_keybag_enabled(void);
 int native_aks_passcode_reset(void);
 int proc_selfpid(void) {{ return 1; }}
+unsigned kauth_getuid(void) {{ return 0; }}
 void stub_keyevents_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 void stub_keyevents_init(void) {{}}
 class IOService *native_keyevents_allocate(void) {{ return nullptr; }}
