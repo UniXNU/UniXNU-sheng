@@ -227,6 +227,25 @@ jobs:
                   pf.write_text(pt.replace('"--fuzz=0", ', ''), encoding="utf-8")
                   print(f"Removed --fuzz=0 from {pf}")
 
+          # Skip build-boot-runtime.py (which needs macOS hdiutil) when all three prebuilt
+          # runtime artifacts (--data-ramdisk, --gpu-addon, --owner-trust-cache) are supplied
+          rp = Path("UniXNU/scripts/unixnu/runtime.py")
+          rps = rp.read_text(encoding="utf-8")
+          r_old = "    if getattr(ctx, '_runtime_prepared', False):\n        return"
+          r_new = (
+              "    if getattr(ctx, '_runtime_prepared', False):\n        return\n"
+              "    if (getattr(ctx.args, 'data_ramdisk', None) and getattr(ctx.args, 'gpu_addon', None)\n"
+              "            and getattr(ctx.args, 'owner_trust_cache', None)):\n"
+              "        seed_path = Path(ctx.args.data_ramdisk).expanduser().resolve()\n"
+              "        bind_seed(ctx, seed_path, kernel_build=kernel_build)\n"
+              "        ctx._runtime_prepared = True\n"
+              "        log('runtime: using caller-supplied data-ramdisk, gpu-addon, and owner-trust-cache')\n"
+              "        return"
+          )
+          assert r_old in rps, "runtime.py prepare pattern not found"
+          rp.write_text(rps.replace(r_old, r_new, 1), encoding="utf-8")
+          print("Patched UniXNU/scripts/unixnu/runtime.py to accept prebuilt runtime inputs on Linux")
+
           # Build libcc_kext.a for arm64e-apple-ios27.0 and include udivti3/udivmodti4 builtins (needed by AudioProbe.o)
           px = Path("UniXNU/scripts/linux/prepare-xnu.py")
           pxs = px.read_text(encoding="utf-8")
@@ -394,7 +413,8 @@ jobs:
           cd UniXNU
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
-          ./unixnu build kernel -D ../device --os macos-27
+          ./unixnu build kernel -D ../device --os macos-27 \
+            --data-ramdisk "$WORKDIR/inputs/scratch-data.img"
           ./unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
           ./unixnu build payload -D ../device --os macos-27 --uefi ../uefi-sheng \
             --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" \
