@@ -17,18 +17,22 @@ This guide covers building and flashing macOS 27.3 and iPadOS images for Xiaomi 
 
 ## GitHub Actions Workflows
 
-Three manual workflows are available under `.github/workflows/`:
+Four manual workflows are available under `.github/workflows/`:
 
-1. **`package (single / dual boot)`** ([package-boot-modes.yml](../.github/workflows/package-boot-modes.yml))
+1. **`multiboot (HyperOS + macOS + ESP)`** ([multiboot.yml](../.github/workflows/multiboot.yml))
+   - Persistent cold-boot multiboot workflow inspired by `mccding/UniXNU-xiaomipad6spro` (`BSD-2-Clause-Patent`).
+   - Emits `esp-bundle` (`/EFI/UniXNU/` for a FAT32 `esp` partition with **macOS**, **HyperOS**, **Fastboot**, plus templates for **Linux** and **Windows 11 ARM64**) and `multiboot-uefi` (`uefi-payload.bin`, `selector.bin`, `pack-multiboot.py`, and test `boot-<ram>gb.img`).
+   - Uses open-source `ShengUfsBlockIoDxe` (read-only UFS ESP reader), SPMI SDAM `0x7149`/`0x7148` boot-menu actions, and the bare-metal `sheng-selector` so a single `< 96 MiB` `boot_a.img` boots both HyperOS and the UEFI menu.
+2. **`package (single / dual boot)`** ([package-boot-modes.yml](../.github/workflows/package-boot-modes.yml))
    - Unified workflow modeled on upstream `package.yml`.
    - Supports `boot_mode=single` and `boot_mode=dual`.
    - In `dual` mode, patches `drivers/ShengUfs/RootLayout.h` to select the `unixnu` partition first (falling back to `userdata` if absent).
    - Supports optional `build_root_storage=true` (macOS only) to emit `userdata-root.img.zst` alongside `boot-<ram>gb.img`.
    - Isolates `data.dbr` Actions caches by `boot_mode` and `data_size_gib` so single-boot and dual-boot seeds do not collide.
    - Works zero-config on forks: when `UNIXNU_LAB_PASSWORD` is unset, CI creates user `unixnu` with password `password` and auto-login. Change this password after first login.
-2. **`package`** ([package.yml](../.github/workflows/package.yml))
+3. **`package`** ([package.yml](../.github/workflows/package.yml))
    - Unmodified upstream workflow for single-boot boot images (`macos`, `27`, `26`, `17`). Does not build `userdata-root.img.zst`.
-3. **`sheng macOS lab`** ([macos-lab.yml](../.github/workflows/macos-lab.yml))
+4. **`sheng macOS lab`** ([macos-lab.yml](../.github/workflows/macos-lab.yml))
    - Unmodified upstream macOS 27.3 workflow. Builds both `boot-*.img` and `userdata-root.img.zst` when `root_storage=true`. Requires the `UNIXNU_LAB_PASSWORD` repository secret on the first run.
 
 ### Workflow Inputs (`package-boot-modes.yml`)
@@ -250,6 +254,93 @@ Choose how you want to boot UniXNU:
   ```
 
 On the first UniXNU boot, press **Volume Down** at the UEFI menu and select **Initialize macOS Data and boot**.
+
+---
+
+## Persistent Multiboot (HyperOS + macOS via `esp`, Extensible to Linux & Windows 11)
+
+Unlike the standard embedded-ramdisk `boot.img` (~190+ MiB), persistent multiboot keeps `boot_a` under the stock **96 MiB** limit by wrapping:
+1. Your **stock HyperOS v4 `boot.img`** kernel (intact; second instruction redirected to the selector).
+2. **`sheng-selector`** (`firmware/selector/`, bare-metal AArch64 EL1, SPMI SDAM `0x7149`/`0x7148`).
+3. **`BootShim + SILICIUM_UEFI.fd`** with open-source **`ShengUfsBlockIoDxe`** (read-only UFS ESP reader) and `action = "android"` / `action = "fastboot"` menu actions.
+
+All large OS payloads live on a shared **FAT32 `esp` partition** (1–2 GiB). Holding **Volume Up** at power-on bypasses UEFI straight into HyperOS; holding **Volume Down** enters Fastboot; selecting **HyperOS (Android)** in the UEFI menu writes a one-shot flag (`0xA1`) to SPMI SDAM `0x7149` and reboots directly into HyperOS.
+
+### 1. Partition Layout for Multiboot
+
+| Partition | Filesystem | Purpose |
+| --- | --- | --- |
+| `userdata` | F2FS | Stock **HyperOS (Android)** (shrunken) |
+| `esp` | FAT32 (1–2 GiB) | Shared EFI: `/EFI/UniXNU/` (menu + macOS payloads), optional `/EFI/Debian/` (Linux) and `/EFI/Microsoft/Boot/bootmgfw.efi` (Windows 11 ARM64) |
+| `unixnu` (or `macos`) | Raw `SHNGROOT` + APFS | **macOS 27.3** root image + persistent Data volume |
+| *(Optional)* `linux` | ext4 / btrfs | Linux rootfs |
+| *(Optional)* `win` | NTFS | Windows 11 ARM64 (requires WOA SM8550 ACPI + drivers) |
+
+Create `esp` (FAT32) and `unixnu` (e.g. via TWRP `sgdisk` / `parted` after shrinking `userdata`), then format `esp` as FAT32 (`mkfs.vfat -F 32 -n SHENGESP /dev/block/by-name/esp`).
+
+### 2. Build Multiboot Artifacts via GitHub Actions
+
+```sh
+gh workflow run multiboot.yml \
+  -f os=macos \
+  -f page_size=16k \
+  -f ram=8gb \
+  -f macos_part_label=unixnu \
+  -f data_size_gib=200 \
+  -f menu_timeout=8 \
+  -f build_root_storage=false \
+  -f init_data=true
+```
+
+Set `build_root_storage=true` if you also need `userdata-root.img.zst`.
+
+Download both artifacts:
+- `esp-bundle-macos-16k-8gb` (contains `EFI/UniXNU/...`)
+- `multiboot-uefi-macos-16k-8gb` (contains `uefi-payload.bin`, `selector.bin`, `pack-multiboot.py`, `boot-8gb.img`)
+
+### 3. Stage the `esp` Partition and Flash `unixnu`
+
+In TWRP:
+```sh
+# Mount the FAT32 esp partition and copy EFI/UniXNU/ onto it
+adb shell 'mkdir -p /mnt/esp && mount -t vfat /dev/block/by-name/esp /mnt/esp'
+adb push esp-bundle/EFI /mnt/esp/
+adb shell 'sync && umount /mnt/esp'
+```
+
+In Fastboot (if `userdata-root.img` is not yet flashed to `unixnu`):
+```sh
+fastboot flash unixnu userdata-root.img
+```
+
+### 4. Pack `boot_a.img` with Your Stock HyperOS `boot.img`
+
+Extract your tablet's stock HyperOS `boot.img` (from your firmware package or `adb exec-out 'dd if=/dev/block/by-name/boot_a bs=1048576 2>/dev/null' > stock-boot.img` before modifying `boot_a`), then pack:
+
+```sh
+python3 multiboot-uefi/pack-multiboot.py pack \
+  --stock-boot stock-boot.img \
+  --selector multiboot-uefi/selector.bin \
+  --uefi multiboot-uefi/uefi-payload.bin \
+  -o multiboot-boot_a.img
+
+# Verify the packed image (< 96 MiB, lossless round-trip check)
+python3 multiboot-uefi/pack-multiboot.py verify multiboot-boot_a.img
+```
+
+Test temporarily first, then flash permanently to `boot_a`:
+```sh
+# 1. Safe RAM test boot first
+fastboot boot multiboot-boot_a.img
+
+# 2. Once the UEFI menu boots macOS and HyperOS cleanly, flash permanently to boot_a
+fastboot flash boot_a multiboot-boot_a.img
+```
+
+To recover the exact original stock HyperOS `boot.img` from a packed image at any time:
+```sh
+python3 scripts/pack-multiboot.py unpack multiboot-boot_a.img -o recovered-stock-boot.img
+```
 
 ---
 

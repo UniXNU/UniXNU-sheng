@@ -1,0 +1,38 @@
+## @file
+#  Open-source read-only UFSHCI + apps_smmu LUN 0 BlockIo DXE driver for Xiaomi Pad 6S Pro (sheng).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = ShengUfsBlockIoDxe
+  FILE_GUID                      = 4B9C3E7A-8A2D-4C1E-9E55-1A7D6C8B04F2
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = ShengUfsBlockIoEntry
+
+[Sources]
+  ShengUfsBlockIoDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiBlockIoProtocolGuid                       ## PRODUCES
+  gEfiDevicePathProtocolGuid                    ## PRODUCES
+
+[Guids]
+  gEfiEventExitBootServicesGuid                 ## CONSUMES
+
+[Depex]
+  TRUE
