@@ -175,6 +175,9 @@ ramdisk_max_bytes = 199229440
 
 ["adt"."product"."string"]
 "model" = "J120AP"
+# The chip's name: XNU's machdep.cpu.brand_string, and "Chip" in macOS's About page and System Information. A name only: hw.cpufamily stays
+# unknown, so that nothing takes this for an Apple chip with Apple's instructions.
+"product-soc-name" = "Snapdragon 8 Gen 2"
 "artwork-display-gamut" = "sRGB"
 
 
