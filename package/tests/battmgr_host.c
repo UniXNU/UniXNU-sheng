@@ -20,7 +20,6 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 static int32_t battery[24], usb[8], board[256];
 static uint32_t usb_set[8], usb_set_count, usb_set_result;
 static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result;
-static uint32_t ovp_set_count, ovp_set_value, ovp_set_result;
 static uint32_t smart_chg_set_count, smart_chg_set_value, smart_chg_set_result;
 static int smart_chg_nav_ok = 1, smart_chg_global_ok = 1;
 static int smart_chg_mode_disable_clears = 1, smart_chg_zero_clears = 1;
@@ -47,10 +46,6 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
             keyboard_set_value = le32(request + 20);
             keyboard_set_count++;
             put32(out + 16, keyboard_set_value); put32(out + 20, keyboard_set_result);
-        } else if (property == SHENG_BATTMGR_DAM_OVPGATE) {
-            ovp_set_value = le32(request + 20);
-            ovp_set_count++;
-            put32(out + 16, ovp_set_value); put32(out + 20, ovp_set_result);
         } else {
             CHECK(property == SHENG_BATTMGR_SMART_CHG);  /* 0x2a (BmInputSuspend) must NEVER be written */
             smart_chg_set_value = le32(request + 20);
@@ -829,109 +824,6 @@ int main(void)
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
         board[0x07] = 0;
         board_answers = 0;
-    }
-
-    /* One-shot SC8581 OVPGATE unlatch pulse (OP_BOARD_SET 0xda: 1 -> 120 ms -> 0 -> refresh). */
-    {
-        usb[0] = 0; usb[6] = 0; usb[7] = 0;
-        ovp_set_count = 0; ovp_set_value = 99; ovp_set_result = 0;
-        sheng_battmgr_init(&b);
-        CHECK(!sheng_battmgr_ovp_waiting_step2(&b) && !sheng_battmgr_busy(&b));
-        sheng_battmgr_request_ovp_recover(&b);
-        CHECK(b.ovp_stage == 1u);
-        /* Step 1: write 0xda = 1 */
-        CHECK(sheng_battmgr_next(&b, request) == 24 &&
-              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
-              le32(request + 16) == SHENG_BATTMGR_DAM_OVPGATE &&
-              le32(request + 20) == 1u);
-        CHECK(sheng_battmgr_busy(&b) && sheng_battmgr_next(&b, reply) == 0);
-        /* Re-requesting while active is a no-op. */
-        sheng_battmgr_request_ovp_recover(&b);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-        CHECK(ovp_set_count == 1 && ovp_set_value == 1u && b.ovp_sets == 1u && !b.ovp_result);
-        CHECK(!sheng_battmgr_busy(&b) && sheng_battmgr_ovp_waiting_step2(&b));
-        CHECK(sheng_battmgr_next(&b, request) == 0); /* waits for 120 ms timer */
-        /* Step 2: timer fires -> write 0xda = 0 -> triggers refresh */
-        sheng_battmgr_ovp_step2_ready(&b);
-        CHECK(!sheng_battmgr_ovp_waiting_step2(&b) && b.ovp_stage == 3u);
-        CHECK(sheng_battmgr_next(&b, request) == 24 &&
-              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
-              le32(request + 16) == SHENG_BATTMGR_DAM_OVPGATE &&
-              le32(request + 20) == 0u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-        CHECK(ovp_set_count == 2 && ovp_set_value == 0u && b.ovp_sets == 2u && b.ovp_stage == 0u);
-        CHECK(run_cycle(&b) == BmFields); /* post-unlatch refresh ran */
-        /* Unsolicited 0xda reply is ignored. */
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored);
-
-        /* Timeout on step 1 still advances to wait -> step 2 (0xda = 0) so gate is never left latched at 1. */
-        sheng_battmgr_request_ovp_recover(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1u);
-        sheng_battmgr_timeout(&b);
-        CHECK(b.ovp_result == -60 && sheng_battmgr_ovp_waiting_step2(&b));
-        sheng_battmgr_ovp_step2_ready(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
-        sheng_battmgr_timeout(&b);
-        CHECK(b.ovp_result == -60 && b.ovp_stage == 0u && !sheng_battmgr_busy(&b));
-        CHECK(run_cycle(&b) == BmFields - 8);
-
-        /* Firmware error reply on step 1 still clears with 0xda = 0 and counts errors cleanly. */
-        ovp_set_result = 5;
-        const uint32_t err0 = b.errors;
-        sheng_battmgr_request_ovp_recover(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 1u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-        CHECK(b.ovp_result == 5 && b.errors == err0 + 1 && sheng_battmgr_ovp_waiting_step2(&b));
-        sheng_battmgr_ovp_step2_ready(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
-        CHECK(b.ovp_result == 5 && b.errors == err0 + 2 && b.ovp_stage == 0u);
-        ovp_set_result = 0;
-        run_cycle(&b);
-
-        /* One-shot keyboard 0xe4 USBIN re-arm pulse (0 -> 120 ms -> 1 -> refresh), plus mid-wait cover detach. */
-        sheng_battmgr_init(&b);
-        sheng_battmgr_request_kbd_rearm(&b);
-        CHECK(b.ovp_stage == 0u); /* ignored while keyboard_acked != 1 */
-        sheng_battmgr_keyboard(&b, 1);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN && le32(request + 20) == 1u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1);
-        run_cycle(&b);
-        sheng_battmgr_request_kbd_rearm(&b);
-        CHECK(b.ovp_stage == 4u);
-        CHECK(sheng_battmgr_next(&b, request) == 24 &&
-              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
-              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
-              le32(request + 20) == 0u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
-        sheng_battmgr_ovp_step2_ready(&b);
-        CHECK(b.ovp_stage == 6u);
-        CHECK(sheng_battmgr_next(&b, request) == 24 &&
-              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
-              le32(request + 16) == SHENG_BATTMGR_KEYBOARD_PLUGIN &&
-              le32(request + 20) == 1u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.ovp_stage == 0u && b.keyboard_acked == 1);
-        CHECK(run_cycle(&b) == BmFields - 8);
-
-        /* Cover detached during 120 ms wait skips restoring 0xe4=1 and stays detached cleanly. */
-        sheng_battmgr_request_kbd_rearm(&b);
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
-        answer(request, reply);
-        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && sheng_battmgr_ovp_waiting_step2(&b));
-        sheng_battmgr_keyboard(&b, 0);
-        sheng_battmgr_ovp_step2_ready(&b);
-        /* Next request must not re-send 0xe4=1; finishes stage 6 cleanly and moves to read cycle. */
-        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) != SHENG_BATTMGR_OP_BOARD_SET);
-        CHECK(b.ovp_stage == 0u && b.keyboard_acked == 0);
-        sheng_battmgr_timeout(&b);
-        run_cycle(&b);
     }
 
     printf("PASS battery manager: %u checks\n", checks);

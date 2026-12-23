@@ -1278,6 +1278,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
+result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8"
 result = "Pinned drivers/QcomDwc3 to 9ebf88ef637db8bdc2a93d60ae3eabbf83869ce8 (merged to QcomDwc3 main): combines xHCI host enumeration, secondary interrupter polling and qcom_dwc3_format_diag with UCSI CCI_BUSY recovery, expands gXhciRegs MMIO mapping to 0x8000, and guards GUSB3PIPECTL resets/quirks while 4-lane DP Alt-Mode owns the QMP combo PHY."
 
@@ -1509,6 +1514,20 @@ reference = "https://github.com/UniXNU/QcomDwc3/commit/1d1ee953b9f8b22c98e9dbf1a
 revision = "cc0e1a3c33ded2696bb0fa172de8c6727ab4b139"
 command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out"
 result = "Updated drivers/QcomDwc3 to 1d1ee95 (fix/ucsi-busy-recovery): added 1 s CCI_BUSY polling grace window before UCSI 6.5.2 CANCEL, bounded 3x PPM_RESET auto-recovery on command timeout, automatic revival from kUcsiFailed on incoming kUcsiOpNotify, and kUcsiFailed fallback in cableChanged(); prevents transient CCI_BUSY during SET_UOR(DFP) from wedging hotplug UCSI. Host ASan/UBSan tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/7d2219763f18c9df89f1ba0cb60294d9446e136a"
+revision = "c960029cff3c540494f0314815a907e40169d320"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out && python3 scripts/check-sheng-dp-host.py"
+result = "Pinned drivers/QcomDwc3 to 7d2219763f18c9df89f1ba0cb60294d9446e136a: aligned UCSI init/connector-change sequencing with Linux ucsi.c (GET_ALTERNATE_MODES during init, non-fatal GET_CAM_SUPPORTED before ACK_CI, post-ACK GET_CONNECTOR_STATUS re-read, 3 s CCI_BUSY grace window), added PS5169 SAFE mode on unplug in enterRole(kRoleNone) with orientation-preserving re-enable in followOrientation(), and added one-shot ALTMODE_PAN_EN hotplug refresh in ShengBattery.cpp. All host ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "https://github.com/UniXNU/QcomDwc3/commit/5682b962bc80047c974e0c369d6a745f932cf5af"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I. tests/ucsi_host.cpp && ./a.out && python3 scripts/check-sheng-dp-host.py"
+result = "Pinned drivers/QcomDwc3 to 5682b962bc80047c974e0c369d6a745f932cf5af for strict 1:1 parity with official sheng-u-oss Linux drivers: gated UCSI GET_ALTERNATE_MODES (0x0c) behind UCSI_CAP_ALT_MODE_DETAILS (skipped when features=0), added UCSI_GET_ERROR_STATUS (0x13) on CCI_ERROR and post-ACK status change loop per ucsi.c, matched ps5169.c GPIO 7 suspend/50ms resume power cycle and Device-mode 0x04=0x44 config, aligned ALTMODE_PAN_EN delay to 20 ms per altmode-glink.c, and removed non-stock DP SET_UOR and hotplug PAN resend workarounds from ShengBattery.cpp. All host ASan/UBSan suites PASS."
 
 [[area]]
 id = "network"
@@ -1919,6 +1938,20 @@ reference = "package/ShengBattmgr.c"
 revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py"
 result = "On live sheng 8GB with keyboard cover attached, 0xda OVPGATE unlatch raised monitor VBUS from 0 mV to 4981 mV while UsbOnline remained 0 until cover 0xe4 toggled 0 -> 1 (after which charging stayed active at 4985 mV / 1109 mA with cover re-attached). Added proactive unplug 0xda unlatch and bounded 1-shot 0xe4 re-arm (0 -> 120 ms -> 1) when UCSI connected with VBUS>=3.5 V and UsbOnline==0; all host tests PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattmgr.c"
+revision = "c960029cff3c540494f0314815a907e40169d320"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Aligned SC8581 0xda OVPGATE unlatch and keyboard 0xe4 AUTO-MOS re-arm timing in ShengBattmgr/ShengBattery: added 1500 ms post-0xda settle window with fresh ADSP poll before evaluating 0xe4 re-arm, extended 0xe4=0 AUTO-MOS hold up to 2500 ms with 500 ms BmUsbOnline polling, and restored 0xe4=1 early as soon as BmUsbOnline==1 arrives. All host suites PASS (17858 battmgr + 25 contract + 227 charge-thermal + 8441/44 power-policy + 166 log-format checks)."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattmgr.c"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py && python3 scripts/check-charger-auth-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-log-formats.py"
+result = "Removed non-stock automatic 0xda (XM_PROP_DAM_OVPGATE) and 0xe4 toggle workarounds from ShengBattmgr and ShengBattery so keyboard cover attachment sends only OP_BOARD_SET(0xe4, 1/0) on real cover attach/detach, matching official sheng-u-oss nanosic_platform.c and main_charge.c 1:1. All host ASan/UBSan suites PASS."
 
 [[area]]
 id = "packaging"
@@ -2620,6 +2653,20 @@ reference = "package/tests/battmgr_host.c"
 revision = "1084014faab8c203d7e0c249ec79afd9c81867d5"
 command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
 result = "Expanded battmgr_host.c with one-shot keyboard 0xe4 re-arm and mid-wait detach regressions, and updated sheng_dp_core_host.c for pan rc= telemetry; all ASan/UBSan suites PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/battmgr_host.c"
+revision = "c960029cff3c540494f0314815a907e40169d320"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Expanded battmgr_host.c to verify normal refresh polling proceeds while holding keyboard 0xe4=0 (stage 5 AUTO-MOS wait) so BmUsbOnline==1 can restore 0xe4=1 early; 17858 battmgr + 25 ShengBattery contract checks PASS."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/battmgr_host.c"
+revision = "d00c73e6ce985b3b080162577f120ec33546fb52"
+command = "python3 scripts/check-battery-host.py && python3 scripts/check-sheng-dp-host.py && python3 scripts/check-log-formats.py"
+result = "Removed deleted non-stock 0xda/0xe4 pulse cases from battmgr_host.c after aligning ShengBattmgr/ShengBattery 1:1 with official sheng-u-oss keyboard plugin behavior; all host ASan/UBSan suites PASS."
 
 [[area]]
 id = "arm64e-os"
