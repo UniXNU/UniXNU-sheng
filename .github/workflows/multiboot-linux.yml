@@ -169,7 +169,7 @@ jobs:
           knew = (
               "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '27.0',\n"
               "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
-              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64e-apple-macos26.0',\n"
+              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64e-apple-ios27.0',\n"
               "            'CROSS_EXTRA_FLAGS': '-fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1',"
           )
           if kold in ksrc:
