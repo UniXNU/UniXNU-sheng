@@ -346,9 +346,10 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1280];
+  char text[1536];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -400,6 +401,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *t = native_charge_thermal_stats;
     int n = snprintf(text + at, sizeof text - at, f_ct,
                      t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_usb_stats) {
+    static const char f_usb[] BDE_DC =
+      "usb-ucsi: st=%d ver=%x stat=%x cci=%x chg=%x role=%x n=%u retimer=%x pcs=%x rev=%u vbus=%x xhci=%x dev=%u\n";
+    const volatile uint32_t *u = native_usb_stats;
+    int n = snprintf(text + at, sizeof text - at, f_usb,
+                     (int)(u[40] & 0xffffu), u[40] >> 16, u[41], u[42], u[43],
+                     u[44], u[45], u[32], u[33], u[34], u[35], u[46], u[52]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
 #pragma clang diagnostic pop
@@ -847,6 +857,22 @@ static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
 static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
+
+extern size_t qcom_dwc3_format_diag(char *out, size_t capacity) __attribute__((weak_import));
+static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&qcom_dwc3_format_diag) return ENOTSUP;
+  const size_t capacity = 4096u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = qcom_dwc3_format_diag(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_usb_diag[] BDE_DC = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)

@@ -791,7 +791,7 @@ int main(void)
         board_answers = 0;
     }
 
-    /* SharkyWoA bm_evaluate_sdp_cdp_icl() parity:
+    /* SDP/CDP ICL evaluation rules:
      * 1) BmUsbAdapter=6/7/8 (PD/DRP/PPS) never sends OP_USB_SET(5) even when BmRealType=1 (SDP) and ICL is low.
      * 2) BmRealType=3 (CDP) beats BmUsbAdapter=1 (SDP) and sets 1500 mA.
      * 3) BmRealType=6 (PD) beats BmUsbAdapter=1 (SDP) and never sends OP_USB_SET(5). */

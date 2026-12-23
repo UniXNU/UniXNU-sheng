@@ -924,6 +924,12 @@ bool native_adreno_dpu_ubwc_ready(void) {
     return native_dpu_ubwc_ready();
 }
 
+uint32_t native_dpu_ubwc_hbb(void) {
+    return __atomic_load_n(&gDpu9.ubwcReady, __ATOMIC_ACQUIRE)
+        ? gDpu9.ubwc.highestBankBit
+        : sm8550_dpu9::kUbwcDefaultHbb;
+}
+
 void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) {
     if (slot < kScanoutMaxSlots) __atomic_store_n(&gScanoutSlotPa[slot], physical, __ATOMIC_RELEASE);
 }
