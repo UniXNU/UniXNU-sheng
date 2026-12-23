@@ -13,6 +13,11 @@ name: multiboot (HyperOS + macOS + ESP)
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "GitHub macOS runner (macos-15 has much shorter queue than macos-26)"
+        type: choice
+        options: ["macos-15", "macos-26"]
+        default: "macos-15"
       os:
         description: "OS profile of the images"
         type: choice
@@ -66,7 +71,7 @@ concurrency:
 
 jobs:
   multiboot:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
