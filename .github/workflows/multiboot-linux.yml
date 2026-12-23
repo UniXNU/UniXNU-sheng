@@ -91,17 +91,16 @@ jobs:
             llvm clang lld bison flex m4 texinfo autopoint automake libtool \
             libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev zstd \
             uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
-            device-tree-compiler mtools dosfstools cpio meson glslang-tools \
-            rustup || true
-          sudo apt-get install -y --no-install-recommends cargo rustc || true
-          # Install blacktop/ipsw for Linux AEA decryption
-          IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if a['name'].startswith('ipsw_') and a['name'].endswith('_linux_x86_64.deb')))")
-          curl -fsSL "$IPSW_URL" -o /tmp/ipsw.deb
+            device-tree-compiler mtools dosfstools cpio meson glslang-tools
+          # Install pinned blacktop/ipsw directly (no GitHub API rate limit)
+          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb" -o /tmp/ipsw.deb
           sudo dpkg -i /tmp/ipsw.deb
           rm -f /tmp/ipsw.deb
           ipsw version
-          echo "USER_LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV"
+          LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")
+          echo "USER_LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          echo "CLANG_BIN=${LLVM_BIN}/" >> "$GITHUB_ENV"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: restore cached data.dbr seed
         id: data-cache
@@ -210,7 +209,7 @@ jobs:
         run: |
           sudo mkdir -p /opt/unixnu-linux
           sudo chown -R "$(id -u):$(id -g)" /opt/unixnu-linux
-          ./sheng-build setup-toolchain --workdir "$WORKDIR"
+          ./sheng-build setup-toolchain
 
       - name: save Linux cross-toolchain cache
         if: steps.tc-cache.outputs.cache-hit != 'true'
@@ -225,21 +224,27 @@ jobs:
         working-directory: sheng-linux
         env:
           MACOS_SDK: ${{ env.WORKDIR }}/sdk/MacOSX.sdk
-          PATH: /opt/unixnu-linux/CommandLineTools/usr/bin:${{ env.WORKDIR }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          PATH: /opt/unixnu-linux/CommandLineTools/usr/bin:${{ env.WORKDIR }}/bin:/home/runner/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         run: |
-          ./sheng-build doctor --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK" --scratch-data "$WORKDIR/inputs/scratch-data.img"
+          ./sheng-build doctor --toolchain "$UNIXNU_TOOLCHAIN" --macos-sdk "$MACOS_SDK" --scratch-data "$WORKDIR/inputs/scratch-data.img"
           ./sheng-build build gpu --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK"
           ./sheng-build build uefi --workdir "$WORKDIR"
           ./sheng-build build kernel --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK" --data-ramdisk "$WORKDIR/inputs/scratch-data.img"
           ./sheng-build build selector --workdir "$WORKDIR"
 
           mkdir -p "$WORKDIR/out/esp-bundle" "$WORKDIR/out/multiboot-uefi"
+          PAYLOADS_DIR=$(dirname "$(find "$WORKDIR" -type f -name 'kernel.macho' | head -n 1)")
           ./sheng-build stage-esp --esp-root "$WORKDIR/out/esp-bundle" \
-            --payloads-src "$WORKDIR/out/payloads"
+            --payloads-src "$PAYLOADS_DIR"
           cp firmware/selector/build/selector.bin "$WORKDIR/out/multiboot-uefi/"
           cp ../device/scripts/pack-multiboot.py "$WORKDIR/out/multiboot-uefi/"
-          find "$WORKDIR" -name "SILICIUM_UEFI.fd" -exec cp {} "$WORKDIR/out/multiboot-uefi/" \;
-          find "$WORKDIR" -name "uefi-payload.bin" -exec cp {} "$WORKDIR/out/multiboot-uefi/" \;
+          FD_PATH=$(find "$WORKDIR/src/uefi-sheng/Build/shengPkg" -name "SILICIUM_UEFI.fd" | head -n 1)
+          cp "$FD_PATH" "$WORKDIR/out/multiboot-uefi/SILICIUM_UEFI.fd"
+          "$USER_LLVM_BIN/clang" --target=aarch64-linux-gnu -c "$WORKDIR/src/uefi-sheng/BootShim/BootShim.S" \
+            -o /tmp/BootShim.elf -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000
+          "$USER_LLVM_BIN/llvm-objcopy" -O binary /tmp/BootShim.elf /tmp/BootShim.bin
+          cat /tmp/BootShim.bin "$FD_PATH" > "$WORKDIR/out/multiboot-uefi/uefi-payload.bin"
+          rm -f /tmp/BootShim.elf /tmp/BootShim.bin
 
       - name: upload ESP bundle
         uses: actions/upload-artifact@v4
