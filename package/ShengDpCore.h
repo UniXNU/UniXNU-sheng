@@ -844,6 +844,42 @@ static inline int sheng_dp_check_eq(const uint8_t st[6], uint8_t lanes)
     return 1;
 }
 
+// What to do about a short HPD pulse, from DPCD 0x200..0x207 read waited_ms after it. A dock whose HDMI output follows a new mode answers
+// "no display" or "link not locked" for a moment. Taken for an unplug, that made macOS lose the mode it had just set, so an answer has to
+// stay bad for SHENG_DP_IRQ_SETTLE_MS. A display that is there but has lost the link does not find it again without a training, so that is
+// given up after SHENG_DP_LINK_SETTLE_MS. A cable that is really pulled is told by the Alt-Mode event, without this wait.
+#define SHENG_DP_IRQ_POLL_MS 50u
+#define SHENG_DP_IRQ_SETTLE_MS 1500u
+#define SHENG_DP_LINK_SETTLE_MS 200u
+enum { SHENG_DP_IRQ_KEEP = 0, SHENG_DP_IRQ_WAIT = 1, SHENG_DP_IRQ_LOST = 2 };
+static inline int sheng_dp_irq_action(int read_ok, const uint8_t status[8], uint8_t lanes, uint32_t waited_ms)
+{
+    const int sink = read_ok && status && (status[0] & 0x3fu) != 0u;
+    if (sink && sheng_dp_check_cr(status + 2, lanes) && sheng_dp_check_eq(status + 2, lanes)) return SHENG_DP_IRQ_KEEP;
+    return waited_ms < (sink ? SHENG_DP_LINK_SETTLE_MS : SHENG_DP_IRQ_SETTLE_MS) ? SHENG_DP_IRQ_WAIT : SHENG_DP_IRQ_LOST;
+}
+
+// The place of a mode in what a display offers, or -1.
+static inline int sheng_dp_find_mode(const struct ShengDpTiming *modes, unsigned count, const struct ShengDpTiming *want)
+{
+    if (!modes || !want) return -1;
+    for (unsigned i = 0; i < count; ++i) {
+        if (modes[i].h_active == want->h_active && modes[i].v_active == want->v_active &&
+            modes[i].refresh_hz == want->refresh_hz && modes[i].pixel_clock_khz == want->pixel_clock_khz) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+// Whether a display that lost its link comes back in the mode it was showing. Not when that mode had just been brought back this way and
+// lost the link again within SHENG_DP_RESUME_GUARD_MS: then the display gets its preferred mode instead of going dark over and over.
+#define SHENG_DP_RESUME_GUARD_MS 10000u
+static inline int sheng_dp_resume_again(int resumed, uint32_t shown_ms)
+{
+    return !resumed || shown_ms >= SHENG_DP_RESUME_GUARD_MS;
+}
+
 static inline void sheng_dp_adjust_levels(const uint8_t st[6], uint8_t lanes, uint8_t *v, uint8_t *p)
 {
     if (!st || !v || !p || !lanes || lanes > 4u) return;
