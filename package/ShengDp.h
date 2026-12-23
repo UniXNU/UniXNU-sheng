@@ -33,6 +33,8 @@ bool sheng_dp_is_ready(void);
 unsigned sheng_dp_get_edid(uint8_t *out, unsigned max_bytes);
 unsigned sheng_dp_get_modes(struct ShengDpTiming *out, unsigned max_modes);
 bool sheng_dp_get_active_mode(struct ShengDpTiming *out);
+// The mode this same display showed before its link was lost, on a cable that stayed attached.
+bool sheng_dp_get_resume_mode(struct ShengDpTiming *out);
 bool sheng_dp_set_mode(const struct ShengDpTiming *mode, bool enable_tpg);
 void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_out,
                            uint8_t *h_cm_out, char name_out[16]);
