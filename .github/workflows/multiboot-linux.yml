@@ -138,19 +138,19 @@ jobs:
           from pathlib import Path
           p = Path("UniXNU/scripts/unixnu/ipsw.py")
           src = p.read_text(encoding="utf-8")
-          old = """    if platform.system() != 'Darwin':
-                  raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"""
           old = "    if platform.system() != 'Darwin':\n        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"
-          new = """    if platform.system() != 'Darwin':
-        ipsw = tool('ipsw', 'the ipsw tool decrypts AEA archives on Linux')
-        log(f'ipsw: decrypting {path.name} on Linux')
-        result = subprocess.run([ipsw, 'fw', 'aea', '--out', str(path.parent), str(path)], capture_output=True, text=True)
-        if result.returncode or not out.is_file():
-            raise Error(f'ipsw fw aea failed for {path.name}: {result.stderr.strip()[-300:]}')
-        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())
-        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),
-                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\n')
-        return out"""
+          new = (
+              "    if platform.system() != 'Darwin':\n"
+              "        ipsw = tool('ipsw', 'the ipsw tool decrypts AEA archives on Linux')\n"
+              "        log(f'ipsw: decrypting {path.name} on Linux')\n"
+              "        result = subprocess.run([ipsw, 'fw', 'aea', '--out', str(path.parent), str(path)], capture_output=True, text=True)\n"
+              "        if result.returncode or not out.is_file():\n"
+              "            raise Error(f'ipsw fw aea failed for {path.name}: {result.stderr.strip()[-300:]}')\n"
+              "        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())\n"
+              "        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),\n"
+              "                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\n')\n"
+              "        return out"
+          )
           if old in src:
               p.write_text(src.replace(old, new, 1), encoding="utf-8")
               print("Patched UniXNU/scripts/unixnu/ipsw.py for Linux ipsw fw aea")
