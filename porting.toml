@@ -196,6 +196,20 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "product-soc-name = Snapdragon 8 Gen 2 under adt.product.string. On sheng (12 GiB, macOS 27.3 26C5035r) the same change ran in a local image; this branch itself has not been built into an image. There, machdep.cpu.brand_string and the Chip line of system_profiler SPHardwareDataType read Snapdragon 8 Gen 2."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AksUsersExport.h"
+revision = "ac4851a66a577ce748a0d76a335e6c31b61ed3b4"
+command = "python3 scripts/check-aks-users-export-host.py && python3 scripts/check-aks-diag-export-host.py"
+result = "kern.unixnu_aks_users answers root only, for reads and writes, refuses malformed requests before the keystore sees them, maps every keystore result to an errno and wipes the passcodes before it frees the buffer."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/AksUsersExport.h"
+revision = "ac4851a66a577ce748a0d76a335e6c31b61ed3b4"
+command = "sysctl -n kern.unixnu_aks_users"
+result = "On sheng (8 GB, macOS 27.3 26C5035r) the same change ran in a local image with other changes: v1=1 users=shared,501,502 after both users logged in, v1=0 after a restart and a login. Both users then changed their password with macos-local-user.sh and the shared passcode was removed."
+
 [[area]]
 id = "firmware"
 status = "implemented"
