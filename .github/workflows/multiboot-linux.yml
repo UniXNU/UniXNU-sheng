@@ -195,6 +195,13 @@ jobs:
             ${{ env.WORKDIR }}/bin
           key: unixnu-linux-tc-v2-${{ hashFiles('UniXNU/scripts/linux/setup-toolchain.py') }}
 
+      - name: install /usr/bin shims for cached toolchain
+        run: |
+          for name in xcrun plutil codesign; do
+            sudo install -m 755 "UniXNU/scripts/linux/$name" "/usr/bin/$name"
+          done
+          echo "XNU_TOOLCHAIN_BIN=/opt/unixnu-linux/CommandLineTools/usr/bin /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_ENV"
+
       - name: restore cached data.dbr seed
         uses: actions/cache/restore@v4
         with:
