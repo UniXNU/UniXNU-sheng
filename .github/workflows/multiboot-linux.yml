@@ -91,7 +91,7 @@ jobs:
             llvm clang lld bison flex m4 texinfo autopoint automake libtool \
             libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev zstd \
             uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
-            device-tree-compiler mtools dosfstools cpio meson glslang-tools
+            device-tree-compiler mtools dosfstools cpio meson glslang-tools lzfse
           # Install pinned blacktop/ipsw directly (no GitHub API rate limit)
           curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb" -o /tmp/ipsw.deb
           sudo dpkg -i /tmp/ipsw.deb
