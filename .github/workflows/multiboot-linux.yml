@@ -109,6 +109,8 @@ jobs:
           submodules: false
 
       - name: install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -118,7 +120,7 @@ jobs:
             autopoint automake libtool libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
             zstd libbsd-dev uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
             device-tree-compiler mtools dosfstools cpio meson glslang-tools lzfse unifdef
-          curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb" -o /tmp/ipsw.deb
+          curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb" -o /tmp/ipsw.deb
           sudo dpkg -i /tmp/ipsw.deb
           rm -f /tmp/ipsw.deb
           ipsw version
@@ -134,7 +136,7 @@ jobs:
           # Pre-install Linux UEFIExtract into both UniXNU and work_dir/tree so import-sheng-uefi.py uses the Linux x64 binary
           WORK_TREE="${{ steps.refs.outputs.work_dir }}/tree"
           mkdir -p UniXNU/build/tools/uefiextract "$WORK_TREE/build/tools/uefiextract"
-          curl -fsSL "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip" -o /tmp/uefiextract.zip
+          curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip" -o /tmp/uefiextract.zip
           unzip -oq /tmp/uefiextract.zip -d /tmp/uefiextract
           UEFI_BIN=$(find /tmp/uefiextract -type f -iname "uefiextract" | head -n 1)
           test -f "$UEFI_BIN" || { echo "UEFIExtract binary not found in zip" >&2; exit 1; }
