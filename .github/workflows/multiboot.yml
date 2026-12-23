@@ -297,7 +297,7 @@ jobs:
             -fno-jump-tables -mgeneral-regs-only -mstrict-align -mcmodel=tiny -mbranch-protection=none \
             -fno-zero-initialized-in-bss -Wall -Wextra -Werror \
             -c device/firmware/selector/selector.c -o multiboot-uefi/selector.o
-          "$TOOLCHAIN_DIR/ld.lld" -nostdlib -static -Ttext=0x0 -e 0x0 \
+          "$TOOLCHAIN_DIR/ld.lld" -nostdlib -static --image-base=0x0 -Ttext=0x0 -e 0x0 \
             multiboot-uefi/selector.o -o multiboot-uefi/selector.elf
           "$TOOLCHAIN_DIR/llvm-objcopy" -O binary -j .text \
             multiboot-uefi/selector.elf multiboot-uefi/selector.bin
