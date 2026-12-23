@@ -163,7 +163,7 @@ jobs:
               "    if platform.system() != 'Darwin':\n"
               "        ipsw = tool('ipsw', 'the ipsw tool decrypts AEA archives on Linux')\n"
               "        log(f'ipsw: decrypting {path.name} on Linux')\n"
-              "        result = subprocess.run([ipsw, 'fw', 'aea', '--out', str(path.parent), str(path)], capture_output=True, text=True)\n"
+              "        result = subprocess.run([ipsw, 'fw', 'aea', '--output', str(path.parent), str(path)], capture_output=True, text=True)\n"
               "        if result.returncode or not out.is_file():\n"
               "            raise Error(f'ipsw fw aea failed for {path.name}: {result.stderr.strip()[-300:]}')\n"
               "        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())\n"
