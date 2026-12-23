@@ -164,13 +164,15 @@ jobs:
               "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',\n"
               "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
               "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',\n"
-              "            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',"
+              "            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',\n"
+              "            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}"
           )
           knew = (
               "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '27.0',\n"
               "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
               "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64e-apple-ios27.0',\n"
-              "            'CROSS_EXTRA_FLAGS': '-fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1',"
+              "            'CROSS_EXTRA_FLAGS': '-mcpu=apple-m1 -fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1',\n"
+              "            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global +-Wno-overriding-option'}"
           )
           if kold in ksrc:
               kp.write_text(ksrc.replace(kold, knew, 1), encoding="utf-8")
@@ -302,7 +304,7 @@ jobs:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
           MENU_TIMEOUT: ${{ inputs.menu_timeout }}
-          PATH: /opt/unixnu-linux/CommandLineTools/usr/bin:${{ env.WORKDIR }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          PATH: ${{ env.WORKDIR }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
         run: |
           # Stage board firmware inputs and Ath12kWifi sources
           if [ ! -d device/drivers/Ath12kWifi/deps/linux ]; then
