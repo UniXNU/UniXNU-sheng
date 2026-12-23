@@ -69,7 +69,8 @@ struct StandbyState {
     uint32_t state;         // sheng_disp_standby_state
     bool wantOff;
     bool inSystemSleep;
-    bool clocksGated;
+    volatile uint32_t clocksGated;
+    volatile uint32_t mmioUsers;
     uint64_t offRequestedAt;
     uint32_t workEvent;
     uint32_t awakeEvent;
@@ -109,6 +110,24 @@ bool mapRegion(Region &r, uint64_t base, uint64_t size, IOOptionBits cache = kIO
     if (mem) mem->release();
     r.va = r.map ? static_cast<uintptr_t>(r.map->getVirtualAddress()) : 0;
     return r.va != 0;
+}
+
+static inline bool isClocksGated(const StandbyState *st) {
+    return __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE) != 0u;
+}
+
+static inline bool mmioEnter(StandbyState *st) {
+    if (!st || isClocksGated(st)) return false;
+    __atomic_fetch_add(&st->mmioUsers, 1u, __ATOMIC_ACQ_REL);
+    if (isClocksGated(st)) {
+        __atomic_fetch_sub(&st->mmioUsers, 1u, __ATOMIC_RELEASE);
+        return false;
+    }
+    return true;
+}
+
+static inline void mmioExit(StandbyState *st) {
+    if (st) __atomic_fetch_sub(&st->mmioUsers, 1u, __ATOMIC_RELEASE);
 }
 
 uint32_t rd32(uintptr_t base, uint32_t off) {
@@ -178,7 +197,7 @@ void sampleAuditLocked(StandbyState *st) {
     const uintptr_t cc = st->dispCc.va;
     a.active_mode = st->mode;
     a.fsm_state = st->state;
-    a.clocks_gated = st->clocksGated ? 1u : 0u;
+    a.clocks_gated = isClocksGated(st) ? 1u : 0u;
     a.mdss_gdsc = rd32(cc, SHENG_DISP_CC_MDSS_GDSC);
     a.ahb = rd32(cc, SHENG_DISP_CC_AHB_CBCR);
     a.non_gdsc_ahb = rd32(cc, SHENG_DISP_CC_NON_GDSC_AHB_CBCR);
@@ -197,7 +216,7 @@ void sampleAuditLocked(StandbyState *st) {
     const bool mmioOk = sheng_disp_mmio_clocks_ready(a.mdss_gdsc, a.ahb) != 0;
     a.mmio_ready = mmioOk ? 1u : 0u;
     // Never touch MDP or DSI registers while Stage 1D has gated branch clocks or during active transitions.
-    const bool blocksClocked = mmioOk && !st->clocksGated &&
+    const bool blocksClocked = mmioOk && !isClocksGated(st) &&
                                st->state != SHENG_DISP_STATE_SLEEPING &&
                                st->state != SHENG_DISP_STATE_WAKING &&
                                sheng_disp_cbcr_is_running(a.mdp);
@@ -377,72 +396,121 @@ void dsiSwReset(StandbyState *st, unsigned i) {
 
 bool gateDispCcClocks(StandbyState *st) {
     const uintptr_t cc = st->dispCc.va;
+    const uint32_t mask = st->savedCbcrMask;
+    if (mask == 0u) return true;
+    // Publish clocksGated BEFORE clearing any CBCR and drain all active MMIO readers
+    // (NativeLegacyDisplay flip/latchTick/scanReach, mdssVblankIrq, vblankApplyHw) before MDP_CBCR turns off.
+    __atomic_store_n(&st->clocksGated, 1u, __ATOMIC_RELEASE);
+    bool drained = false;
+    for (unsigned wait = 0; wait < 5000; ++wait) {
+        if (__atomic_load_n(&st->mmioUsers, __ATOMIC_ACQUIRE) == 0u) {
+            drained = true;
+            break;
+        }
+        IODelay(10);
+    }
+    if (!drained) {
+        __atomic_store_n(&st->clocksGated, 0u, __ATOMIC_RELEASE);
+        ++st->audit.clk_fail;
+        st->audit.last_err = -0x3ff;
+        IOLog("sheng disp standby: DISP_CC gate aborted, mmioUsers=%u still active\n",
+              __atomic_load_n(&st->mmioUsers, __ATOMIC_ACQUIRE));
+        return false;
+    }
     unsigned gatedCount = 0;
     for (unsigned idx = 0; idx < SHENG_DISP_CC_GATE_COUNT; ++idx) {
-        if ((st->savedCbcrMask & (1u << idx)) == 0u) continue;
+        if ((mask & (1u << idx)) == 0u) continue;
         const uint32_t reg = sheng_disp_cc_gate_reg(idx);
         wr32(cc, reg, rd32(cc, reg) & ~SHENG_DISP_CC_CBCR_ENABLE);
         bool off = false;
+        uint32_t curVal = 0u;
         for (unsigned poll = 0; poll < 500; ++poll) {
-            if (rd32(cc, reg) & SHENG_DISP_CC_CBCR_CLK_OFF) { off = true; break; }
+            curVal = rd32(cc, reg);
+            if (curVal & SHENG_DISP_CC_CBCR_CLK_OFF) { off = true; break; }
             IODelay(10);
         }
         if (!off) {
             ++st->audit.clk_fail;
             st->audit.last_err = -(int32_t)(0x300 + idx);
+            IOLog("sheng disp standby: DISP_CC CBCR gate failed idx=%u reg=0x%x val=0x%x\n", idx, reg, curVal);
             // Roll back already-gated branches immediately in reverse order.
+            bool rolledBack = true;
             for (int r = (int)idx; r >= 0; --r) {
-                if ((st->savedCbcrMask & (1u << (unsigned)r)) == 0u) continue;
+                if ((mask & (1u << (unsigned)r)) == 0u) continue;
                 const uint32_t rreg = sheng_disp_cc_gate_reg((unsigned)r);
                 wr32(cc, rreg, rd32(cc, rreg) | SHENG_DISP_CC_CBCR_ENABLE);
-                for (unsigned p = 0; p < 500 && (rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF); ++p) IODelay(20);
+                bool on = false;
+                for (unsigned p = 0; p < 500; ++p) {
+                    if ((rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u) { on = true; break; }
+                    IODelay(20);
+                }
+                if (!on) rolledBack = false;
+            }
+            if (rolledBack) {
+                IODelay(100);
+                __atomic_store_n(&st->clocksGated, 0u, __ATOMIC_RELEASE);
             }
             return false;
         }
         ++gatedCount;
     }
-    st->clocksGated = true;
     st->audit.clk_gates += gatedCount;
     return true;
 }
 
 bool ungateDispCcClocks(StandbyState *st) {
-    if (!st->clocksGated) return true;
+    if (!isClocksGated(st)) return true;
     const uintptr_t cc = st->dispCc.va;
+    const uint32_t mask = st->savedCbcrMask;
+    const uint32_t gdsc = rd32(cc, SHENG_DISP_CC_MDSS_GDSC);
+    const uint32_t ahb = rd32(cc, SHENG_DISP_CC_AHB_CBCR);
+    if (!sheng_disp_mmio_clocks_ready(gdsc, ahb)) {
+        ++st->audit.clk_fail;
+        st->audit.last_err = -0x4ff;
+        IOLog("sheng disp standby: DISP_CC MMIO clocks not ready on wake gdsc=0x%x ahb=0x%x\n", gdsc, ahb);
+        return false;
+    }
     bool allOk = true;
     unsigned ungatedCount = 0;
     for (unsigned step = 0; step < SHENG_DISP_CC_GATE_COUNT; ++step) {
         const unsigned origIdx = (SHENG_DISP_CC_GATE_COUNT - 1u) - step;
-        if ((st->savedCbcrMask & (1u << origIdx)) == 0u) continue;
+        if ((mask & (1u << origIdx)) == 0u) continue;
         const uint32_t reg = sheng_disp_cc_ungate_reg(step);
         wr32(cc, reg, rd32(cc, reg) | SHENG_DISP_CC_CBCR_ENABLE);
         bool on = false;
-        for (unsigned poll = 0; poll < 500; ++poll) {
-            if ((rd32(cc, reg) & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u) { on = true; break; }
+        uint32_t curVal = 0u;
+        for (unsigned poll = 0; poll < 1000; ++poll) {
+            curVal = rd32(cc, reg);
+            if ((curVal & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u) { on = true; break; }
             IODelay(20);
         }
         if (!on) {
             allOk = false;
             ++st->audit.clk_fail;
             st->audit.last_err = -(int32_t)(0x400 + origIdx);
+            IOLog("sheng disp standby: DISP_CC CBCR ungate failed idx=%u reg=0x%x val=0x%x\n", origIdx, reg, curVal);
         } else {
             ++ungatedCount;
         }
     }
-    st->clocksGated = false;
     st->audit.clk_ungates += ungatedCount;
+    if (allOk) {
+        IODelay(100);
+        __atomic_store_n(&st->clocksGated, 0u, __ATOMIC_RELEASE);
+    }
     return allOk;
 }
 
 void mdssVblankIrq(void *ctx) {
     StandbyState *st = static_cast<StandbyState *>(ctx);
-    if (!st || !st->mdss.va || !st->mdp.va || st->clocksGated ||
+    if (!st || !st->mdss.va || !st->mdp.va ||
         __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
     const bool intSusp = __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u;
     const bool extOn = __atomic_load_n(&st->extVblankWanted, __ATOMIC_ACQUIRE) != 0u;
     if (intSusp && !extOn) return;
+    if (!mmioEnter(st)) return;
 
     const uint32_t mdssSt = rd32(st->mdss.va, SHENG_DISP_MDSS_HW_INTR_STATUS);
     if ((mdssSt & SHENG_DISP_MDSS_INTR_MDP) == 0u) {
@@ -452,28 +520,32 @@ void mdssVblankIrq(void *ctx) {
                  rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) &
                  ~(SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN));
         }
+        mmioExit(st);
         return;
     }
     const uint32_t mdpSt = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_STATUS);
     bool handled = false;
+    void (*intCb)(void *) = nullptr;
+    void *intCtx = nullptr;
+    void (*extCb)(uint64_t, uint64_t, void *) = nullptr;
+    void *extCtx = nullptr;
+    uint64_t extAbs = 0, extCont = 0;
     if (!intSusp && (mdpSt & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
         __atomic_store_n(&st->lastVblankAbs, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->vblankIrqs, 1ull, __ATOMIC_RELAXED);
-        void (*cb)(void *) = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
-        void *cbCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
-        if (cb) cb(cbCtx);
+        intCb = __atomic_load_n(&st->vblankCb, __ATOMIC_ACQUIRE);
+        intCtx = __atomic_load_n(&st->vblankCtx, __ATOMIC_ACQUIRE);
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_VSYNC) != 0u) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF0_VSYNC);
-        const uint64_t tAbs = mach_absolute_time();
-        const uint64_t tCont = mach_continuous_time();
-        __atomic_store_n(&st->lastExtVblankAbs, tAbs, __ATOMIC_RELEASE);
+        extAbs = mach_absolute_time();
+        extCont = mach_continuous_time();
+        __atomic_store_n(&st->lastExtVblankAbs, extAbs, __ATOMIC_RELEASE);
         __atomic_fetch_add(&st->extVblankCount, 1u, __ATOMIC_RELAXED);
-        void (*ecb)(uint64_t, uint64_t, void *) = __atomic_load_n(&st->extVblankCb, __ATOMIC_ACQUIRE);
-        void *eCtx = __atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE);
-        if (ecb) ecb(tAbs, tCont, eCtx);
+        extCb = __atomic_load_n(&st->extVblankCb, __ATOMIC_ACQUIRE);
+        extCtx = __atomic_load_n(&st->extVblankCtx, __ATOMIC_ACQUIRE);
         handled = true;
     }
     if ((mdpSt & SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN) != 0u) {
@@ -490,11 +562,15 @@ void mdssVblankIrq(void *ctx) {
              rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) &
              ~(SHENG_DISP_MDP_IRQ_INTF1_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN));
     }
+    mmioExit(st);
+    if (intCb) intCb(intCtx);
+    if (extCb) extCb(extAbs, extCont, extCtx);
 }
 
 void vblankApplyHw(StandbyState *st, bool enable) {
     if (!st || !st->vblankEnabled || !st->mdp.va) return;
     if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!mmioEnter(st)) return;
     const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
     if (enable) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
@@ -503,12 +579,13 @@ void vblankApplyHw(StandbyState *st, bool enable) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, SHENG_DISP_MDP_IRQ_INTF1_VSYNC);
     }
+    mmioExit(st);
 }
 
 void vblankSuspend(StandbyState *st) {
     if (!st || !st->vblankEnabled) return;
     __atomic_store_n(&st->vblankSuspended, 1u, __ATOMIC_RELEASE);
-    if (!st->clocksGated && st->mdp.va) {
+    if (!isClocksGated(st) && st->mdp.va) {
         vblankApplyHw(st, false);
     }
 }
@@ -516,7 +593,7 @@ void vblankSuspend(StandbyState *st) {
 void vblankResume(StandbyState *st) {
     if (!st || !st->vblankEnabled) return;
     __atomic_store_n(&st->vblankSuspended, 0u, __ATOMIC_RELEASE);
-    if (!st->clocksGated && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
+    if (!isClocksGated(st) && st->mdp.va && __atomic_load_n(&st->vblankWanted, __ATOMIC_ACQUIRE) != 0u) {
         vblankApplyHw(st, true);
     }
 }
@@ -632,8 +709,9 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
     bool ok = true;
 
     // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order if gated.
+    //    Never touch DSI or MDP MMIO if DISP_CC ungating failed (prevents hard AXI bus hang).
     if (!ungateDispCcClocks(st)) {
-        ok = false;
+        return false;
     }
 
     // 2. Restore DSI clock/DMA/lane config and enable LP command mode (VID_MODE_EN=0).
@@ -806,10 +884,10 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             const bool ok = executeExitStandby(st, actionFinalRestore);
             IOLockLock(st->lock);
             const struct sheng_disp_exit_result er = sheng_disp_standby_after_exit(
-                action, ok ? 1 : 0, sheng_panel_power_needs_init(), st->audit.consec_timeouts);
+                action, ok ? 1 : 0, (sheng_panel_power_needs_init() || isClocksGated(st)) ? 1 : 0, st->audit.consec_timeouts);
             st->audit.consec_timeouts = er.next_consec_timeouts;
             st->state = er.next_state;
-            if (er.clear_wait_needed) {
+            if (er.clear_wait_needed && !isClocksGated(st)) {
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
             }
             sampleAuditLocked(st);
@@ -861,7 +939,7 @@ bool standbyWaitAwakeSlow() {
         thread_block(THREAD_CONTINUE_NULL);
         IOLockLock(st->lock);
     }
-    const bool canFlip = !st->inSystemSleep && !st->clocksGated &&
+    const bool canFlip = !st->inSystemSleep && !isClocksGated(st) &&
         (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED);
     IOLockUnlock(st->lock);
     return canFlip;
@@ -1017,6 +1095,22 @@ extern "C" bool sheng_display_standby_wait_awake(void) {
     return standbyWaitAwakeSlow();
 }
 
+extern "C" bool sheng_display_standby_clocks_gated(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return st != nullptr && isClocksGated(st);
+}
+
+extern "C" bool sheng_display_standby_mmio_enter(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st) return true;
+    return mmioEnter(st);
+}
+
+extern "C" void sheng_display_standby_mmio_exit(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (st) mmioExit(st);
+}
+
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return;
@@ -1046,7 +1140,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     // If display standby ran earlier while external DP (INTF_0) was active, DISP_CC gating was deferred;
     // now that sheng_dp_sleep_quiesce() has stopped INTF_0, gate DISP_CC before deep sleep.
     if (st->state == SHENG_DISP_STATE_ASLEEP && st->mode >= SHENG_DISP_MODE_CLKGATE &&
-        !st->clocksGated && !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active())) {
+        !isClocksGated(st) && !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active())) {
         (void)gateDispCcClocks(st);
     }
     IOLockUnlock(st->lock);
@@ -1079,7 +1173,7 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
     const uint32_t want = enable ? 1u : 0u;
     const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
     if (prev == want) return;
-    if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
+    if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !isClocksGated(st)) {
         vblankApplyHw(st, enable);
     }
 }
@@ -1101,7 +1195,8 @@ extern "C" void sheng_ext_vblank_enable(bool on) {
     if (!st || !st->extIrqReady || !st->mdp.va) return;
     const uint32_t bits = SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
     __atomic_store_n(&st->extVblankWanted, on ? 1u : 0u, __ATOMIC_RELEASE);
-    if (st->clocksGated || __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+    if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!mmioEnter(st)) return;
     const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
     if (on) {
         __atomic_store_n(&st->extUnderrunCount, 0u, __ATOMIC_RELAXED);
@@ -1111,6 +1206,7 @@ extern "C" void sheng_ext_vblank_enable(bool on) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~bits);
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, bits);
     }
+    mmioExit(st);
 }
 
 extern "C" uint32_t sheng_ext_vblank_count(void) {
