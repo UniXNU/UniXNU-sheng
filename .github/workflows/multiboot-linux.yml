@@ -96,12 +96,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends cargo rustc || true
           # Install blacktop/ipsw for Linux AEA decryption
           IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if a['name'].endswith('linux_x86_64.tar.gz') and 'extras' not in a['name']))")
-          mkdir -p /tmp/ipsw-extract
-          curl -fsSL "$IPSW_URL" | tar -xz -C /tmp/ipsw-extract
-          IPSW_BIN=$(find /tmp/ipsw-extract -type f -name ipsw | head -n 1)
-          sudo install -m 755 "$IPSW_BIN" /usr/local/bin/ipsw
-          rm -rf /tmp/ipsw-extract
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if a['name'].startswith('ipsw_') and a['name'].endswith('_linux_x86_64.deb')))")
+          curl -fsSL "$IPSW_URL" -o /tmp/ipsw.deb
+          sudo dpkg -i /tmp/ipsw.deb
+          rm -f /tmp/ipsw.deb
           ipsw --version
           echo "USER_LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")" >> "$GITHUB_ENV"
 
