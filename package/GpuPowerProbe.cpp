@@ -1877,8 +1877,24 @@ void publishMetal() {
     gMetalStage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // System Information lists the GPU that is the first child of a service named "sgx", by these two properties. The node carries no
+    // device_type "sgx": with it the report names Apple as the vendor and the chip as the GPU.
+    accelerator->setProperty("model", "Adreno 740");
+    accelerator->setProperty("gpu-core-count", 6, 32);   // shader processors
+    IOService *gpuNode = new IOService;
+    if (gpuNode && gpuNode->init()) {
+        gpuNode->setName("sgx");
+        if (gpuNode->attach(attachParent)) attachParent = gpuNode;
+    }
+    const bool gpuNodeUp = attachParent == gpuNode;
+    OSSafeReleaseNULL(gpuNode);   // the registry holds it
+#endif
     if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (gpuNodeUp) attachParent->registerService();
+#endif
     gMetalRegistered = 1;
     gMetalStage = 5;
 }

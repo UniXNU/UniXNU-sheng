@@ -100,7 +100,8 @@ volatile uint32_t gPanReenablePending = 0;
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kRefreshChgLowSocMs = 8000,
                    kRefreshChgOffMs = 20000, kSlowEvery = 10, kRing = 16, kMessage = 560,
                    kDefaultUcsiDelayMs = 100, kPanInitialDelayMs = 20, kPanRetryDelayMs = 1000,
-                   kPanMaxAttempts = 5;
+                   kPanMaxAttempts = 5, kDpRoleSwapDelayMs = 1500, kDpRoleSwapRetryMs = 500,
+                   kDpRoleSwapMaxRetries = 16;
 constexpr uint64_t kSpmiCore = 0xc400000, kSpmiObs = 0xc440000, kSpmiChn = 0xc500000, kSpmiCnfg = 0xc42d000;
 void adc5DelayUs(void *, uint32_t us) { IODelay(us); }
 uint64_t chargeNowMs() {uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000000;}
@@ -156,6 +157,7 @@ class ShengBattery : public IOPMPowerSource {
     ShengAdspChannel *channel = nullptr;
     IOTimerEventSource *ucsiTimer = nullptr;
     IOTimerEventSource *panTimer = nullptr;
+    IOTimerEventSource *dpSwapTimer = nullptr;
     uint8_t ucsiOut[kMessage];
     // Brief delay before UCSI start (default 100 ms, overridable via ucsi-delay in seconds) so
     // ALTMODE_PAN_EN (20 ms, matching altmode-glink.c) goes out ahead of UCSI PPM_RESET.
@@ -163,6 +165,11 @@ class ShengBattery : public IOPMPowerSource {
     bool ucsiPending = false;
     bool panAcked = false;
     uint32_t panAttempts = 0;
+    // PD-Source single-cable USB-C DP monitors attach as Power Sink + Data UFP (partner=DFP).
+    // Without DR_Swap (SET_UOR DFP, leaving power role as Sink), some monitors never enter DP
+    // Alt Mode. Enabled by default when DP PAN is active; override with dp-uor=0.
+    bool dpSwapEnabled = true, dpSwapArmed = false;
+    uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
@@ -203,7 +210,93 @@ class ShengBattery : public IOPMPowerSource {
         const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
                           real_type >= 6 && real_type <= 8;
         sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
+        scheduleDpRoleSwap(generation, status);
         return true;
+    }
+
+    bool isUsbDeviceEnumerated() {
+        OSDictionary *match = IOService::serviceMatching("QcomDwc3Xdci");
+        OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
+        bool enumerated = false;
+        while (!enumerated && it) {
+            OSObject *obj = it->getNextObject();
+            if (!obj) break;
+            IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, obj);
+            OSObject *prop = entry ? entry->copyProperty("CurrentState") : nullptr;
+            OSDictionary *st = OSDynamicCast(OSDictionary, prop);
+            if (st) {
+                OSNumber *addr = OSDynamicCast(OSNumber, st->getObject("DeviceAddress"));
+                OSBoolean *onBus = OSDynamicCast(OSBoolean, st->getObject("OnBus"));
+                OSString *devState = OSDynamicCast(OSString, st->getObject("DeviceState"));
+                if ((addr && addr->unsigned32BitValue() != 0u) ||
+                    (onBus && onBus->isTrue()) ||
+                    (devState && !devState->isEqualTo("Disconnected"))) {
+                    enumerated = true;
+                }
+            }
+            OSSafeReleaseNULL(prop);
+        }
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(match);
+        return enumerated;
+    }
+    void scheduleDpRoleSwap(uint32_t gen, uint32_t status) {
+        if (!dpSwapEnabled || !dpSwapTimer || !qcom_ucsi_request_data_host || !panAcked) return;
+        const bool connected = ((status >> 19) & 1u) != 0u;
+        const uint32_t opmode = (status >> 16) & 7u;
+        const bool altmode = ((status >> 22) & 1u) != 0u;
+        const uint32_t partner = (status >> 29) & 7u;
+        const bool dpActive = (&sheng_dp_is_active && sheng_dp_is_active());
+        if (!connected || opmode != 3u || altmode || partner != 1u || dpActive) {
+            if (dpSwapArmed) {
+                dpSwapTimer->cancelTimeout();
+                dpSwapArmed = false;
+            }
+            return;
+        }
+        if (gen == dpSwapSentGen || dpSwapArmed) return;
+        dpSwapArmed = true;
+        dpSwapRetries = 0;
+        dpSwapTimer->setTimeoutMS(kDpRoleSwapDelayMs);
+    }
+    static void dpSwapAction(OSObject *owner, IOTimerEventSource *sender) {
+        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
+        if (!self) return;
+        self->dpSwapArmed = false;
+        if (!self->dpSwapEnabled || !self->wasUp || !self->panAcked ||
+            !qcom_ucsi_connection || !qcom_ucsi_request_data_host) return;
+        if (&sheng_dp_is_active && sheng_dp_is_active()) return;
+        uint32_t gen = 0, status = 0;
+        if (!qcom_ucsi_connection(&gen, &status)) return;
+        const bool connected = ((status >> 19) & 1u) != 0u;
+        const uint32_t opmode = (status >> 16) & 7u;
+        const bool altmode = ((status >> 22) & 1u) != 0u;
+        const uint32_t partner = (status >> 29) & 7u;
+        if (!connected || opmode != 3u || altmode || partner != 1u || gen == self->dpSwapSentGen) return;
+        if (self->isUsbDeviceEnumerated()) {
+            self->dpSwapSentGen = gen;
+            return;
+        }
+        // Let MiPPS charger auth run first so it owns SET_UOR(DFP) for Xiaomi adapters.
+        if (self->auth.online && self->auth.enabled &&
+            self->auth.state != ChargeIdle && self->auth.state != ChargeDone && self->auth.state != ChargeFailed) {
+            if (self->dpSwapRetries < kDpRoleSwapMaxRetries) {
+                self->dpSwapRetries++;
+                self->dpSwapArmed = true;
+                sender->setTimeoutMS(kDpRoleSwapRetryMs);
+            }
+            return;
+        }
+        const uint32_t n = qcom_ucsi_request_data_host(self->ucsiOut);
+        if (n) {
+            self->dpSwapSentGen = gen;
+            self->ucsiSend(n);
+            IOLog("sheng battery: pd partner=dfp with no usb host -> UCSI SET_UOR(DFP) for DP (gen=%u)\n", gen);
+        } else if (self->dpSwapRetries < kDpRoleSwapMaxRetries) {
+            self->dpSwapRetries++;
+            self->dpSwapArmed = true;
+            sender->setTimeoutMS(kDpRoleSwapRetryMs);
+        }
     }
 
     void ucsiSend(uint32_t n) {
@@ -224,6 +317,8 @@ class ShengBattery : public IOPMPowerSource {
         if (!self || !self->wasUp || !self->channel || !sheng_dp_altmode_start) return;
         if (self->panAttempts > 0 && sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
             self->panAcked = true;
+            uint32_t gen = 0, status = 0;
+            if (qcom_ucsi_connection && qcom_ucsi_connection(&gen, &status)) self->scheduleDpRoleSwap(gen, status);
             return;
         }
         if (self->panAttempts >= kPanMaxAttempts) return;
@@ -825,9 +920,13 @@ class ShengBattery : public IOPMPowerSource {
                 self->authTimer->cancelTimeout();
                 if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
                 if (self->panTimer) self->panTimer->cancelTimeout();
+                if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
                 self->ucsiPending = false;
                 self->panAcked = false;
                 self->panAttempts = 0;
+                self->dpSwapArmed = false;
+                self->dpSwapSentGen = 0;
+                self->dpSwapRetries = 0;
                 if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
@@ -871,9 +970,13 @@ class ShengBattery : public IOPMPowerSource {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
                 if (self->ucsiTimer) self->ucsiTimer->cancelTimeout();
                 if (self->panTimer) self->panTimer->cancelTimeout();
+                if (self->dpSwapTimer) self->dpSwapTimer->cancelTimeout();
                 self->ucsiPending = false;
                 self->panAcked = false;
                 self->panAttempts = 0;
+                self->dpSwapArmed = false;
+                self->dpSwapSentGen = 0;
+                self->dpSwapRetries = 0;
                 if (sheng_dp_altmode_reset_link) sheng_dp_altmode_reset_link();
                 if (self->acDebounceTimer) self->acDebounceTimer->cancelTimeout();
                 self->acDebounceArmed = false;
@@ -917,6 +1020,8 @@ class ShengBattery : public IOPMPowerSource {
             if (self->wasUp && sheng_dp_altmode_start && self->panTimer) {
                 self->panAcked = false;
                 self->panAttempts = 0;
+                self->dpSwapSentGen = 0;
+                self->dpSwapRetries = 0;
                 self->panTimer->setTimeoutMS(20);
             }
         }
@@ -951,6 +1056,8 @@ class ShengBattery : public IOPMPowerSource {
                 if (sheng_dp_altmode_is_acked && sheng_dp_altmode_is_acked()) {
                     self->panAcked = true;
                     if (self->panTimer) self->panTimer->cancelTimeout();
+                    uint32_t gen = 0, status = 0;
+                    if (qcom_ucsi_connection && qcom_ucsi_connection(&gen, &status)) self->scheduleDpRoleSwap(gen, status);
                 }
                 if (reply && reply <= kMessage && self->channel)
                     sheng_adsp_send(self->channel, self->ucsiOut, reply);
@@ -1021,6 +1128,10 @@ public:
         sdpLimit = bm.sdp_limit_ua;
         uint32_t delay = 0;
         if (PE_parse_boot_argn("ucsi-delay", &delay, sizeof delay)) ucsiDelayMs = delay > 600 ? 600000u : delay * 1000u;
+        static const char kArgDpUor[] SHENG_BAT_DC = "dp-uor";
+        uint32_t dpUor = 1;
+        PE_parse_boot_argn(kArgDpUor, &dpUor, sizeof dpUor);
+        dpSwapEnabled = dpUor != 0;
         loop = IOWorkLoop::workLoop();
         ringLock = IOSimpleLockAlloc();
         inbox = IOInterruptEventSource::interruptEventSource(this, &ShengBattery::inboxAction);
@@ -1028,14 +1139,16 @@ public:
         refresh = IOTimerEventSource::timerEventSource(this, &ShengBattery::refreshAction);
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
         panTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::panAction);
+        dpSwapTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::dpSwapAction);
         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
         acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
         chargeThermalTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::chargeThermalAction);
-        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !panTimer || !authTimer ||
+        if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !panTimer || !dpSwapTimer || !authTimer ||
             !acDebounceTimer || !chargeThermalTimer ||
             loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
             loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(panTimer) != kIOReturnSuccess ||
+            loop->addEventSource(dpSwapTimer) != kIOReturnSuccess ||
             loop->addEventSource(authTimer) != kIOReturnSuccess ||
             loop->addEventSource(acDebounceTimer) != kIOReturnSuccess ||
             loop->addEventSource(chargeThermalTimer) != kIOReturnSuccess)
