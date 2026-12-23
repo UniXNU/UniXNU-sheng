@@ -20,8 +20,6 @@ DEVICE_ROOT = Path(__file__).resolve().parents[1]
 
 SPMI_HELPER_C = r'''
 #include "ShengBootFlag.h"
-#include <Library/IoLib.h>
-#include <Library/TimerLib.h>
 
 #define SHENG_SPMI_CORE    0x0C400000ULL
 #define SHENG_SPMI_CNFG    0x0C42D000ULL
@@ -37,6 +35,25 @@ SPMI_HELPER_C = r'''
 #define SHENG_OP_READL     1U
 
 STATIC
+UINT32
+ShengRd32 (
+  IN UINT64  Addr
+  )
+{
+  return *(volatile UINT32 *)(UINTN)Addr;
+}
+
+STATIC
+VOID
+ShengWr32 (
+  IN UINT64  Addr,
+  IN UINT32  Val
+  )
+{
+  *(volatile UINT32 *)(UINTN)Addr = Val;
+}
+
+STATIC
 BOOLEAN
 ShengSpmiFindSdam (
   OUT INT32   *OutApid,
@@ -49,8 +66,8 @@ ShengSpmiFindSdam (
   INT32   BestApid;
   UINT32  BestOwner;
 
-  Ver   = MmioRead32 (SHENG_SPMI_CORE);
-  Count = MmioRead32 (SHENG_SPMI_CORE + 4) & 0x7FFU;
+  Ver   = ShengRd32 (SHENG_SPMI_CORE);
+  Count = ShengRd32 (SHENG_SPMI_CORE + 4) & 0x7FFU;
   if (((Ver >> 28) != 7U) || (Count == 0U) || (Count > 1024U)) {
     return FALSE;
   }
@@ -61,11 +78,11 @@ ShengSpmiFindSdam (
     UINT32  Map;
     UINT32  Owner;
 
-    Map = MmioRead32 (SHENG_SPMI_CORE + 0x2000ULL + 4ULL * Idx);
+    Map = ShengRd32 (SHENG_SPMI_CORE + 0x2000ULL + 4ULL * Idx);
     if ((Map == 0U) || (((Map >> 8) & 0xFFFU) != PIANO_BOOTFLAG_PPID)) {
       continue;
     }
-    Owner = MmioRead32 (SHENG_SPMI_CNFG + 4ULL * Idx) & 7U;
+    Owner = ShengRd32 (SHENG_SPMI_CNFG + 4ULL * Idx) & 7U;
     if ((BestApid < 0) || ((Owner == 0U) && (BestOwner != 0U))) {
       BestApid  = (INT32)Idx;
       BestOwner = Owner;
@@ -90,11 +107,11 @@ ShengSpmiPoll (
   UINT32  Idx;
 
   for (Idx = 0; Idx < 1000; Idx++) {
-    UINT32  St = MmioRead32 (Ch + SHENG_CH_STATUS);
+    UINT32  St = ShengRd32 (Ch + SHENG_CH_STATUS);
     if ((St & SHENG_ST_DONE) != 0U) {
       return (St & SHENG_ST_ERRORS) == 0U;
     }
-    MicroSecondDelay (1);
+    gBS->Stall (1);
   }
   return FALSE;
 }
@@ -115,13 +132,13 @@ ShengSpmiRead8 (
   }
   Ch = SHENG_SPMI_OBSV + 0x20ULL * (UINT32)Apid;
   for (Try = 0; Try < 5; Try++) {
-    MmioWrite32 (Ch + SHENG_CH_CMD, (SHENG_OP_READL << 27) | ((UINT32)Reg << 4));
+    ShengWr32 (Ch + SHENG_CH_CMD, (SHENG_OP_READL << 27) | ((UINT32)Reg << 4));
     MemoryFence ();
     if (ShengSpmiPoll (Ch)) {
-      *Val = (UINT8)MmioRead32 (Ch + SHENG_CH_RDATA0);
+      *Val = (UINT8)ShengRd32 (Ch + SHENG_CH_RDATA0);
       return TRUE;
     }
-    MicroSecondDelay (500);
+    gBS->Stall (500);
   }
   return FALSE;
 }
@@ -141,8 +158,8 @@ ShengSpmiWrite8 (
     return FALSE;
   }
   Ch = SHENG_SPMI_CHNL + 0x1000ULL * (UINT32)Apid;
-  MmioWrite32 (Ch + SHENG_CH_WDATA0, Val);
-  MmioWrite32 (Ch + SHENG_CH_CMD, (SHENG_OP_WRITEL << 27) | ((UINT32)Reg << 4));
+  ShengWr32 (Ch + SHENG_CH_WDATA0, Val);
+  ShengWr32 (Ch + SHENG_CH_CMD, (SHENG_OP_WRITEL << 27) | ((UINT32)Reg << 4));
   MemoryFence ();
   return ShengSpmiPoll (Ch);
 }
@@ -263,13 +280,6 @@ def patch_uefi_sheng(uefi: Path) -> None:
 def patch_unixnu_lib(unixnu: Path) -> None:
     unilib = unixnu / "package/UniXNUPkg/Library/UniXNULib"
     shutil.copyfile(DEVICE_ROOT / "firmware/selector/bootflag.h", unilib / "ShengBootFlag.h")
-
-    inf = unilib / "UniXNULib.inf"
-    inf_text = inf.read_text(encoding="utf-8")
-    for lib in ("IoLib", "TimerLib"):
-        if f"\n  {lib}\n" not in inf_text:
-            replace_once(inf, "  BaseLib\n", f"  BaseLib\n  {lib}\n", f"UniXNULib.inf {lib}")
-            inf_text = inf.read_text(encoding="utf-8")
 
     internal_h = unilib / "Internal.h"
     replace_once(
