@@ -220,6 +220,33 @@ jobs:
               if '"--fuzz=0", ' in pt:
                   pf.write_text(pt.replace('"--fuzz=0", ', ''), encoding="utf-8")
                   print(f"Removed --fuzz=0 from {pf}")
+
+          # Build libcc_kext.a for arm64e-apple-ios27.0 and include udivti3/udivmodti4 builtins (needed by AudioProbe.o)
+          px = Path("UniXNU/scripts/linux/prepare-xnu.py")
+          pxs = px.read_text(encoding="utf-8")
+          old_fetch = "'compiler-rt/lib/profile', 'compiler-rt/include/profile')"
+          new_fetch = "'compiler-rt/lib/profile', 'compiler-rt/include/profile', 'compiler-rt/lib/builtins')"
+          assert old_fetch in pxs, "prepare-xnu.py fetch pattern not found"
+          pxs = pxs.replace(old_fetch, new_fetch, 1)
+          old_cc = "'-target', 'arm64-apple-ios17.0', '-arch', 'arm64'"
+          new_cc = "'-target', 'arm64e-apple-ios27.0', '-arch', 'arm64e'"
+          assert old_cc in pxs, "prepare-xnu.py target pattern not found"
+          pxs = pxs.replace(old_cc, new_cc, 1)
+          old_lt = "    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in PROFILE_SOURCES)],"
+          new_lt = (
+              "    BUILTIN_SOURCES = ('udivmodti4', 'udivti3', 'umodti3', 'divti3', 'modti3')\n"
+              "    for name in BUILTIN_SOURCES:\n"
+              "        subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-arch', 'arm64e', '-isysroot', FAKEROOT,\n"
+              "                        '-mkernel', '-O3', '-fPIC', '-w', '-I', rt / 'lib/builtins',\n"
+              "                        '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',\n"
+              "                        '-idirafter', src / 'Libc/include',\n"
+              "                        '-c', rt / f'lib/builtins/{name}.c', '-o', objects / f'{name}.o'], check=True)\n"
+              "    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in (*PROFILE_SOURCES, *BUILTIN_SOURCES))],"
+          )
+          assert old_lt in pxs, "prepare-xnu.py libtool pattern not found"
+          pxs = pxs.replace(old_lt, new_lt, 1)
+          px.write_text(pxs, encoding="utf-8")
+          print("Patched UniXNU/scripts/linux/prepare-xnu.py for arm64e libcc_kext.a + int128 builtins")
           PY
 
       - name: restore Linux cross-toolchain cache
