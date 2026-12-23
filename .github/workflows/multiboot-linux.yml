@@ -177,7 +177,20 @@ jobs:
 
       - name: fetch pinned upstream sources
         working-directory: sheng-linux
-        run: ./sheng-build fetch --workdir "$WORKDIR"
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tooling/sheng_build.py")
+          src = p.read_text(encoding="utf-8")
+          old = '        subprocess.run(["git", "-C", str(dst), "checkout", commit], check=True)'
+          new = (
+              '        subprocess.run(["git", "-C", str(dst), "fetch", "origin", commit], check=False)\n'
+              '        subprocess.run(["git", "-C", str(dst), "checkout", commit], check=True)'
+          )
+          assert old in src, "cmd_fetch checkout line not found"
+          p.write_text(src.replace(old, new, 1), encoding="utf-8")
+          PY
+          ./sheng-build fetch --workdir "$WORKDIR"
 
       - name: restore Linux cross-toolchain cache
         id: tc-cache
