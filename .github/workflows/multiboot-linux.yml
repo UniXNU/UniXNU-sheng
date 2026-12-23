@@ -1,0 +1,240 @@
+name: multiboot (Linux ubuntu-latest, zero macOS queue)
+
+# Builds persistent multiboot artifacts (HyperOS + macOS + ESP) on GitHub's
+# ubuntu-latest runner (no macos-26 queue) using the open-source Linux
+# cross-toolchain pipeline from mccding/UniXNU-xiaomipad6spro (BSD-2-Clause-Patent).
+#
+# Required repository secret:
+#   MACOS_SDK_URL   - HTTPS URL to MacOSX.sdk.tar.zst (or .tar.xz / .tar.gz)
+# Optional repository secret (for private GitHub Release assets):
+#   MACOS_SDK_TOKEN - Personal Access Token with read access to the private release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram_gb:
+        description: "Tablet RAM SKU in GiB"
+        type: choice
+        options: ["8", "12", "16"]
+        default: "8"
+      storage_mode:
+        description: "Storage mode (dualboot: HyperOS + macOS, triboot: + Debian, single: full userdata)"
+        type: choice
+        options: ["dualboot", "triboot", "single"]
+        default: "dualboot"
+      macos_part_label:
+        description: "GPT partition label holding macOS root + Data"
+        type: string
+        default: "unixnu"
+      macos_first_lba:
+        description: "4096-byte first LBA of macOS partition (from parted unit s print)"
+        type: string
+        default: "7495168"
+      macos_last_lba:
+        description: "4096-byte last LBA of macOS partition (from parted unit s print)"
+        type: string
+        default: "64006911"
+      data_gib:
+        description: "Persistent APFS Data size in GiB (must fit inside partition after 1 GiB log + 18 GiB root)"
+        type: string
+        default: "192"
+      data_cache_key:
+        description: "Existing Actions cache key containing data.dbr"
+        type: string
+        default: "data-seed-v3-ae5ce162888ee3eb-macos-16k-multiboot-192g"
+      show_install_entry:
+        description: "Include 'Initialize macOS Data and boot' entry in ESP unixnu.toml"
+        type: boolean
+        default: true
+      menu_timeout:
+        description: "UEFI boot menu timeout in seconds"
+        type: string
+        default: "8"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multiboot-linux-${{ github.ref }}-${{ inputs.ram_gb }}-${{ inputs.storage_mode }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      WORKDIR: ${{ github.workspace }}/unixnu-sheng-build
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+    steps:
+      - name: free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: checkout mccding Linux build pipeline
+        uses: actions/checkout@v4
+        with:
+          repository: mccding/UniXNU-xiaomipad6spro
+          path: sheng-linux
+
+      - name: install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git curl wget ca-certificates \
+            python3 python3-pip gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            llvm clang lld bison flex m4 texinfo autopoint automake libtool \
+            libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev zstd \
+            uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
+            device-tree-compiler mtools dosfstools cpio meson glslang-tools \
+            rustup || true
+          sudo apt-get install -y --no-install-recommends cargo rustc || true
+          # Install blacktop/ipsw for Linux AEA decryption
+          IPSW_URL=$(curl -fsSL https://api.github.com/repos/blacktop/ipsw/releases/latest \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d['assets'] if 'linux_x86_64.tar.gz' in a['name']))")
+          curl -fsSL "$IPSW_URL" | sudo tar -xz -C /usr/local/bin ipsw
+          ipsw --version
+
+      - name: restore cached data.dbr seed
+        id: data-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/inputs.json
+          key: ${{ inputs.data_cache_key }}
+
+      - name: stage data.dbr and download MacOSX.sdk
+        env:
+          MACOS_SDK_URL: ${{ secrets.MACOS_SDK_URL }}
+          MACOS_SDK_TOKEN: ${{ secrets.MACOS_SDK_TOKEN }}
+        run: |
+          mkdir -p "$WORKDIR/inputs" "$WORKDIR/sdk"
+          SEED_SRC="UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr"
+          if [ ! -f "$SEED_SRC" ]; then
+            echo "::error::data.dbr not found in cache key '${{ inputs.data_cache_key }}'" >&2
+            exit 1
+          fi
+          cp "$SEED_SRC" "$WORKDIR/inputs/scratch-data.img"
+          ls -lh "$WORKDIR/inputs/scratch-data.img"
+
+          if [ -z "$MACOS_SDK_URL" ]; then
+            echo "::error::Repository secret MACOS_SDK_URL is required (HTTPS URL to MacOSX.sdk.tar.zst)" >&2
+            exit 1
+          fi
+          AUTH_ARGS=()
+          if [ -n "$MACOS_SDK_TOKEN" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer $MACOS_SDK_TOKEN" -H "Accept: application/octet-stream")
+          fi
+          curl -fSL "${AUTH_ARGS[@]}" "$MACOS_SDK_URL" -o /tmp/macosx-sdk.archive
+          case "$MACOS_SDK_URL" in
+            *.zst) tar --zstd -xf /tmp/macosx-sdk.archive -C "$WORKDIR/sdk" ;;
+            *.xz)  tar -xJf /tmp/macosx-sdk.archive -C "$WORKDIR/sdk" ;;
+            *)     tar -xf /tmp/macosx-sdk.archive -C "$WORKDIR/sdk" ;;
+          esac
+          rm -f /tmp/macosx-sdk.archive
+          if [ ! -d "$WORKDIR/sdk/MacOSX.sdk" ]; then
+            FOUND=$(find "$WORKDIR/sdk" -maxdepth 3 -type d -name "MacOSX*.sdk" | head -n 1)
+            [ -n "$FOUND" ] && mv "$FOUND" "$WORKDIR/sdk/MacOSX.sdk"
+          fi
+          test -f "$WORKDIR/sdk/MacOSX.sdk/SDKSettings.json"
+          ls -la "$WORKDIR/sdk/MacOSX.sdk"
+
+      - name: configure device.local.toml
+        working-directory: sheng-linux
+        run: |
+          ./sheng-build config init \
+            --random-identity \
+            --ram-gb "${{ inputs.ram_gb }}" \
+            --storage-mode "${{ inputs.storage_mode }}"
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("configs/device.local.toml")
+          txt = p.read_text(encoding="utf-8")
+          updates = {
+              "macos_part_label": '"${{ inputs.macos_part_label }}"',
+              "macos_first_lba": "${{ inputs.macos_first_lba }}",
+              "macos_last_lba": "${{ inputs.macos_last_lba }}",
+              "data_gib": "${{ inputs.data_gib }}",
+              "timeout": "${{ inputs.menu_timeout }}",
+              "show_install_entry": "${{ inputs.show_install_entry }}",
+          }
+          for k, v in updates.items():
+              txt = re.sub(rf'(?m)^{k}\s*=.*$', f'{k} = {v}', txt, count=1)
+          p.write_text(txt, encoding="utf-8")
+          PY
+          ./sheng-build config validate
+
+      - name: fetch pinned upstream sources
+        working-directory: sheng-linux
+        run: ./sheng-build fetch --workdir "$WORKDIR"
+
+      - name: restore Linux cross-toolchain cache
+        id: tc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /opt/unixnu-linux
+            ${{ env.WORKDIR }}/bin
+          key: unixnu-linux-tc-v1-${{ hashFiles('sheng-linux/pins.toml', 'sheng-linux/tooling/linux/setup_toolchain.sh') }}
+
+      - name: build Linux cross-toolchain (cached after first run)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        working-directory: sheng-linux
+        env:
+          JOBS: "4"
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
+        run: |
+          sudo mkdir -p /opt/unixnu-linux
+          sudo chown -R "$(id -u):$(id -g)" /opt/unixnu-linux
+          ./sheng-build setup-toolchain --workdir "$WORKDIR"
+
+      - name: save Linux cross-toolchain cache
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /opt/unixnu-linux
+            ${{ env.WORKDIR }}/bin
+          key: unixnu-linux-tc-v1-${{ hashFiles('sheng-linux/pins.toml', 'sheng-linux/tooling/linux/setup_toolchain.sh') }}
+
+      - name: build GPU addon, UEFI FD, XNU kernel, selector, and stage ESP
+        working-directory: sheng-linux
+        env:
+          MACOS_SDK: ${{ env.WORKDIR }}/sdk/MacOSX.sdk
+          PATH: /opt/unixnu-linux/CommandLineTools/usr/bin:${{ env.WORKDIR }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        run: |
+          ./sheng-build doctor --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK" --scratch-data "$WORKDIR/inputs/scratch-data.img"
+          ./sheng-build build gpu --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK"
+          ./sheng-build build uefi --workdir "$WORKDIR"
+          ./sheng-build build kernel --workdir "$WORKDIR" --macos-sdk "$MACOS_SDK" --data-ramdisk "$WORKDIR/inputs/scratch-data.img"
+          ./sheng-build build selector --workdir "$WORKDIR"
+
+          mkdir -p "$WORKDIR/out/esp-bundle" "$WORKDIR/out/multiboot-uefi"
+          ./sheng-build stage-esp --esp-root "$WORKDIR/out/esp-bundle" \
+            --payloads-src "$WORKDIR/out/payloads"
+          cp firmware/selector/build/selector.bin "$WORKDIR/out/multiboot-uefi/"
+          cp ../device/scripts/pack-multiboot.py "$WORKDIR/out/multiboot-uefi/"
+          find "$WORKDIR" -name "SILICIUM_UEFI.fd" -exec cp {} "$WORKDIR/out/multiboot-uefi/" \;
+          find "$WORKDIR" -name "uefi-payload.bin" -exec cp {} "$WORKDIR/out/multiboot-uefi/" \;
+
+      - name: upload ESP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-bundle-linux-${{ inputs.storage_mode }}-${{ inputs.ram_gb }}gb
+          retention-days: 1
+          path: ${{ env.WORKDIR }}/out/esp-bundle/
+
+      - name: upload multiboot UEFI and selector
+        uses: actions/upload-artifact@v4
+        with:
+          name: multiboot-uefi-linux-${{ inputs.storage_mode }}-${{ inputs.ram_gb }}gb
+          retention-days: 1
+          path: ${{ env.WORKDIR }}/out/multiboot-uefi/
