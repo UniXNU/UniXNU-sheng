@@ -156,6 +156,46 @@ jobs:
               print("Patched UniXNU/scripts/unixnu/ipsw.py for Linux ipsw fw aea")
           else:
               print("ipsw.py already Linux-capable or pattern changed; continuing")
+
+          # Fix linux_env() in UniXNU/scripts/unixnu/kernel.py for arm64e macOS 27.3
+          kp = Path("UniXNU/scripts/unixnu/kernel.py")
+          ksrc = kp.read_text(encoding="utf-8")
+          kold = (
+              "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',\n"
+              "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
+              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',\n"
+              "            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',"
+          )
+          knew = (
+              "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '27.0',\n"
+              "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
+              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64e-apple-macos26.0',\n"
+              "            'CROSS_EXTRA_FLAGS': '-fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1',"
+          )
+          if kold in ksrc:
+              kp.write_text(ksrc.replace(kold, knew, 1), encoding="utf-8")
+              print("Patched UniXNU/scripts/unixnu/kernel.py linux_env for arm64e macOS 27.3")
+
+          # Strip Apple-private 4th __ptrauth argument ("authenticates-null-values") for upstream LLVM
+          bp = Path("UniXNU/scripts/build-xnu-4k-baseline.sh")
+          bsrc = bp.read_text(encoding="utf-8")
+          bhook = 'make -C .cache/xnu-work installhdrs'
+          bpatch = (
+              'python3 -c \'from pathlib import Path\n'
+              'for f in Path(".cache/xnu-work").rglob("*.h"):\n'
+              '    try:\n'
+              '        t = f.read_text(encoding="utf-8", errors="ignore")\n'
+              '    except OSError:\n'
+              '        continue\n'
+              '    if "authenticates-null-values" in t:\n'
+              '        f.write_text(t.replace(\', "authenticates-null-values"\', ""), encoding="utf-8")\n'
+              '        print("Patched 4-arg __ptrauth in", f)\n'
+              '\'\n'
+              'make -C .cache/xnu-work installhdrs'
+          )
+          if bhook in bsrc and 'authenticates-null-values' not in bsrc:
+              bp.write_text(bsrc.replace(bhook, bpatch, 1), encoding="utf-8")
+              print("Patched build-xnu-4k-baseline.sh to strip 4-arg __ptrauth before installhdrs")
           PY
 
       - name: restore Linux cross-toolchain cache
