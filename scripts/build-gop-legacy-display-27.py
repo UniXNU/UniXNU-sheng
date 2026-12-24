@@ -273,26 +273,7 @@ require(pure <= set(owned), 'Every original abstract slot is implemented by the 
 undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' in n}
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
-asm = OUT / 'original-bindings.S'
-# Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
-# an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
-# symbols are reached through GOT entries, which keep their absolute value.
-DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
-text, addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(bindings.items()):
-    target = f'{va:#x}'
-    if name in DATA:
-        # Reached through GOT entries: plain pointers that the emitter does not move.
-        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
-        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
-        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-asm.write_text(text)
-(OUT / 'original-addresses.S').write_text(addresses)
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
-run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
@@ -1131,8 +1112,8 @@ if MACOS:
             ext_owned.append(i)
         elif '25IOMobileFramebufferLegacy' in name:
             require(i not in pure, f'{ext_vt}: unresolved abstract target at slot {i}')
-            require(bindings.get(name) == slots[i][0] + slide,
-                    f'{ext_vt} slot {i} ({name}) bound in original-bindings.S')
+            require(bindings.setdefault(name, slots[i][0] + slide) == slots[i][0] + slide,
+                    f'{ext_vt} slot {i} ({name}) one original address per name')
         else:
             require(i < BASE and slots[i][0] not in legacy_family,
                     f'{ext_vt} slot {i} ({name}) inherited unchanged by original family')
@@ -1145,6 +1126,27 @@ if MACOS:
          '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
     input_objects.append(ext_late)
     print(f'ExternalDisplay: {len(ext_owned)} owned, {ext_vt} matches all {len(slots)} original diversities')
+# Emit shared IOMobileFramebufferLegacy stubs after scanning all subclasses (NativeLegacyDisplay and ShengExternalDisplay)
+# so any non-pure base slot overridden by one subclass and inherited by another (e.g. setProperties) is bound.
+asm = OUT / 'original-bindings.S'
+# Absolute symbols get no fixup: a pointer to one is neither signed nor moved. Every original function is therefore reached through
+# an owned stub in kernel text (the vtable signs and moves it like any native code), whose branch lands on the original. Data
+# symbols are reached through GOT entries, which keep their absolute value.
+DATA = {'__ZN25IOMobileFramebufferLegacy10gMetaClassE', '__ZTV25IOMobileFramebufferLegacy'}
+text, addresses = '.text\n.p2align 2\n', ''
+for name, va in sorted(bindings.items()):
+    target = f'{va:#x}'
+    if name in DATA:
+        # Reached through GOT entries: plain pointers that the emitter does not move.
+        addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+    else:
+        # The absolute target lives in the other object, so the branch stays a relocation the linker resolves.
+        addresses += f'.globl {name}.original\n.set {name}.original, {target}\n'
+        text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+asm.write_text(text)
+(OUT / 'original-addresses.S').write_text(addresses)
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', asm, '-o', OUT / 'original-bindings.o'])
+run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', OUT / 'original-addresses.S', '-o', OUT / 'original-addresses.o'])
 print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
