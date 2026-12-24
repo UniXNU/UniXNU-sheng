@@ -262,6 +262,8 @@ owned, native = [], []
 for i, (name, _) in enumerate(compiled):
     if name.startswith(('__ZN19NativeLegacyDisplay', '__ZNK19NativeLegacyDisplay')):
         owned.append(i)
+        if slots[i][0] in family:   # ShengExternalDisplay may inherit what this class overrides
+            bindings.setdefault(name.replace('19NativeLegacyDisplay', '25IOMobileFramebufferLegacy'), slots[i][0] + slide)
     elif '25IOMobileFramebufferLegacy' in name:
         require(i not in pure, f'No unresolved original abstract target at slot {i}')
         require(bindings.get(name, slots[i][0] + slide) == slots[i][0] + slide, 'One original address per name')
