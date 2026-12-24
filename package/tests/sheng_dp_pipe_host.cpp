@@ -53,7 +53,6 @@ static int qcom_qmp_set_dp_mode(bool, bool, bool) {return 0;}
 static void sheng_ext_vblank_enable(bool) {}
 static bool native_dpu_ubwc_ready() {return true;}
 static uint32_t native_dpu_ubwc_hbb() {return SHENG_DPU_UBWC_DEFAULT_HBB;}
-static void sheng_dpu9_release_dma45() {}
 static void IODelay(unsigned) {}
 static void IOLockLock(IOLock *l) {CHECK(!l->depth++);}
 static void IOLockUnlock(IOLock *l) {CHECK(!--l->depth);}
