@@ -58,12 +58,13 @@ Both the root image and the diagnostic log reserve live inside the target partit
 - End-of-partition log reserve (`log-reserve`): 1 GiB
 - Minimum overhead: **17.4 GiB** (leave 4–6 GiB extra margin so future root image growth does not collide with Data)
 
-| `unixnu` Partition Size (`--size-gib`) | Recommended `data_size_gib` | Max Safe `data_size_gib` |
+| `unixnu` Partition Size | Recommended `data_size_gib` | Max Safe `data_size_gib` |
 | --- | --- | --- |
 | 64 GiB | `42` | `45` |
 | 100 GiB | `78` | `81` |
 | 128 GiB | `106` | `109` |
 | 200 GiB | `178` | `181` |
+| 215 GiB *(16 GB Android + 2 GB ESP)* | `192` | `196` |
 | 224 GiB | `200` | `204` |
 
 ---
@@ -268,25 +269,52 @@ All large OS payloads live on a shared **FAT32 `esp` partition** (1–2 GiB). Ho
 
 ### 1. Partition Layout for Multiboot
 
-| Partition | Filesystem | Purpose |
-| --- | --- | --- |
-| `userdata` | F2FS | Stock **HyperOS (Android)** (shrunken) |
-| `esp` | FAT32 (1–2 GiB) | Shared EFI: `/EFI/UniXNU/` (menu + macOS payloads), optional `/EFI/Debian/` (Linux) and `/EFI/Microsoft/Boot/bootmgfw.efi` (Windows 11 ARM64) |
-| `unixnu` (or `macos`) | Raw `SHNGROOT` + APFS | **macOS 27.3** root image + persistent Data volume |
-| *(Optional)* `linux` | ext4 / btrfs | Linux rootfs |
-| *(Optional)* `win` | NTFS | Windows 11 ARM64 (requires WOA SM8550 ACPI + drivers) |
+| Partition | Device Node (256 GB UFS) | Example LBA Range (4096 B/sector) | Size | Filesystem / Purpose |
+| --- | --- | --- | --- | --- |
+| `userdata` | `/dev/block/sda29` | `3094592..7006835` | ~14.9 GiB (~16 GB) | Stock **HyperOS (Android)** (F2FS) |
+| `esp` | `/dev/block/sda30` | `7006976..7495167` | ~1.86 GiB | Shared **FAT32** (`boot, esp`): `/EFI/UniXNU/`, optional `/EFI/Debian/`, `/EFI/Microsoft/Boot/bootmgfw.efi` |
+| `unixnu` | `/dev/block/sda31` | `7495168..64006911` | ~215.58 GiB | **macOS 27.3** root image + persistent Data volume (`data_size_gib=192`) |
+| *(Optional)* `linux` | — | — | — | Linux rootfs (ext4 / btrfs) |
+| *(Optional)* `win` | — | — | — | Windows 11 ARM64 (NTFS; requires WOA SM8550 ACPI + drivers) |
 
-Create `esp` (FAT32) and `unixnu` (e.g. via TWRP `sgdisk` / `parted` after shrinking `userdata`), then format `esp` as FAT32 (`mkfs.vfat -F 32 -n SHENGESP /dev/block/by-name/esp`).
+#### Manual partitioning in TWRP (`parted`)
+
+If starting from a fresh wipe (no existing Android data to preserve), remove `sda29` (`userdata`) and recreate `userdata`, `esp`, and `unixnu` with 4K-aligned sectors:
+
+```sh
+adb shell /sdcard/parted /dev/block/sda
+# Inside parted:
+unit s
+rm 29
+mkpart userdata ext4  3094592s  7006835s
+mkpart esp      fat32 7006976s  7495167s
+set 30 esp on
+mkpart unixnu   ext4  7495168s  64006911s
+print
+quit
+```
+
+> **TWRP `parted` notes:**
+> - Older TWRP `parted` (3.2) rejects `f2fs` as a token; pass `ext4` to `mkpart` (this only sets the GPT type GUID), then format `userdata` via TWRP **Wipe → Format Data** or HyperOS fastboot.
+> - Format `esp` with `mkfs.fat` (`mkfs.vfat` is usually absent in TWRP):
+>   ```sh
+>   adb shell mkfs.fat -F32 -s1 -n SHENGESP /dev/block/sda30
+>   adb shell 'mkdir -p /mnt/esp && mount -t vfat /dev/block/sda30 /mnt/esp && df -h /mnt/esp && umount /mnt/esp'
+>   ```
+> - If you reflash stock HyperOS afterward and `fastboot flash userdata` fails with `Image is too large for the partition` (because `userdata` was shrunk), format `userdata` (`fastboot format:f2fs userdata` or TWRP Format Data) and boot HyperOS once. This leaves `esp` and `unixnu` intact.
 
 ### 2. Build Multiboot Artifacts via GitHub Actions
 
+Use **`multiboot.yml`** on **`macos-26`** (Xcode 26 / Apple Clang is required for macOS 27.3 `arm64e` PAC ABI compatibility with Apple's prelinked kexts):
+
 ```sh
 gh workflow run multiboot.yml \
+  -f runner=macos-26 \
   -f os=macos \
   -f page_size=16k \
   -f ram=8gb \
   -f macos_part_label=unixnu \
-  -f data_size_gib=200 \
+  -f data_size_gib=192 \
   -f menu_timeout=8 \
   -f build_root_storage=false \
   -f init_data=true
@@ -294,48 +322,75 @@ gh workflow run multiboot.yml \
 
 Set `build_root_storage=true` if you also need `userdata-root.img.zst`.
 
-Download both artifacts:
-- `esp-bundle-macos-16k-8gb` (contains `EFI/UniXNU/...`)
-- `multiboot-uefi-macos-16k-8gb` (contains `uefi-payload.bin`, `selector.bin`, `pack-multiboot.py`, `boot-8gb.img`)
+Download both artifacts from the completed run:
+
+```sh
+mkdir -p ~/Downloads/multiboot-macos
+gh run download <RUN_ID> -D ~/Downloads/multiboot-macos
+```
+
+This downloads:
+- `esp-bundle-macos-16k-8gb` (contains `EFI/UniXNU/unixnu.toml` and `EFI/UniXNU/Payloads/...`)
+- `multiboot-uefi-macos-16k-8gb` (contains `uefi-payload.bin`, `SILICIUM_UEFI.fd`, `selector.bin`, `pack-multiboot.py`, and `boot-8gb.img`)
 
 ### 3. Stage the `esp` Partition and Flash `unixnu`
 
-In TWRP:
+In TWRP, push `EFI/` to `/tmp/EFI` first and copy it onto the FAT32 `esp` partition with `cp -r` (pushing directly to `/mnt/esp/` fails on FAT32 with `remote secure_mkdirs failed: Operation not permitted`):
+
 ```sh
-# Mount the FAT32 esp partition and copy EFI/UniXNU/ onto it
-adb shell 'mkdir -p /mnt/esp && mount -t vfat /dev/block/by-name/esp /mnt/esp'
-adb push esp-bundle/EFI /mnt/esp/
-adb shell 'sync && umount /mnt/esp'
+adb shell 'rm -rf /tmp/EFI'
+adb push ~/Downloads/multiboot-macos/esp-bundle-macos-16k-8gb/EFI /tmp/EFI
+adb shell 'mkdir -p /mnt/esp && (mountpoint -q /mnt/esp || mount -t vfat /dev/block/sda30 /mnt/esp) && rm -rf /mnt/esp/EFI && cp -r /tmp/EFI /mnt/esp/ && rm -rf /tmp/EFI && sync && ls -lh /mnt/esp/EFI/UniXNU /mnt/esp/EFI/UniXNU/Payloads && umount /mnt/esp'
 ```
 
-In Fastboot (if `userdata-root.img` is not yet flashed to `unixnu`):
+Reboot to Fastboot and flash `userdata-root.img` to **`unixnu`** (NEVER `userdata`) if it is not already flashed:
+
 ```sh
+adb reboot bootloader
 fastboot flash unixnu userdata-root.img
 ```
 
-### 4. Pack `boot_a.img` with Your Stock HyperOS `boot.img`
+### 4. Pack `multiboot-boot_a.img` with Your Stock HyperOS `boot.img`
 
-Extract your tablet's stock HyperOS `boot.img` (from your firmware package or `adb exec-out 'dd if=/dev/block/by-name/boot_a bs=1048576 2>/dev/null' > stock-boot.img` before modifying `boot_a`), then pack:
+Use the stock `images/boot.img` from your HyperOS fastboot ROM package (or dump it beforehand with `adb exec-out 'dd if=/dev/block/by-name/boot_a bs=1048576 2>/dev/null' > stock-boot.img`), then pack and verify:
 
 ```sh
-python3 multiboot-uefi/pack-multiboot.py pack \
-  --stock-boot stock-boot.img \
-  --selector multiboot-uefi/selector.bin \
-  --uefi multiboot-uefi/uefi-payload.bin \
+cd ~/Downloads/multiboot-macos/multiboot-uefi-macos-16k-8gb
+
+python3 pack-multiboot.py pack \
+  --stock-boot /path/to/stock-hyperos/images/boot.img \
+  --uefi uefi-payload.bin \
+  --selector selector.bin \
   -o multiboot-boot_a.img
 
 # Verify the packed image (< 96 MiB, lossless round-trip check)
-python3 multiboot-uefi/pack-multiboot.py verify multiboot-boot_a.img
+python3 pack-multiboot.py verify multiboot-boot_a.img
 ```
 
-Test temporarily first, then flash permanently to `boot_a`:
+### 5. RAM-Test First, Then Flash Permanently
+
+Always RAM-test before writing to `boot_a`:
+
 ```sh
-# 1. Safe RAM test boot first
 fastboot boot multiboot-boot_a.img
-
-# 2. Once the UEFI menu boots macOS and HyperOS cleanly, flash permanently to boot_a
-fastboot flash boot_a multiboot-boot_a.img
 ```
+
+1. In the UEFI menu (Vol Up / Vol Down to navigate, Power to select):
+   - On the first macOS boot, select **Initialize macOS Data and boot** → confirm **Initialize Data and boot** to create the persistent Data volume inside `unixnu`.
+   - After macOS reaches the desktop, reboot and also test **HyperOS (Android)** from the UEFI menu.
+2. Once both macOS and HyperOS boot cleanly, check your active slot and flash permanently:
+
+```sh
+fastboot getvar current-slot
+# If current-slot is a:
+fastboot flash boot_a multiboot-boot_a.img
+# (If current-slot is b, flash boot_b instead)
+fastboot reboot
+```
+
+### 6. Updating macOS Later (ESP-Only Update)
+
+After `multiboot-boot_a.img` is installed, future kernel/driver updates only require replacing `/EFI/` on `/dev/block/sda30` (step 3) unless `uefi-sheng` or `selector` changed.
 
 To recover the exact original stock HyperOS `boot.img` from a packed image at any time:
 ```sh
