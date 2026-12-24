@@ -895,3 +895,9 @@ extern "C" void sheng_backlight_start(void) {
     }
     backlight->release();
 }
+
+// GopFramebuffer hands IOMFBBrightnessLevel to these. A static kernel has no missing weak imports, so all three must exist. On this
+// board the brightness comes through the AppleARMBacklight service above, not through the frame buffer.
+extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
