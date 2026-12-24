@@ -655,6 +655,8 @@ extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute_
 extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
+extern int sheng_panel_rate_control(int set, int value) __attribute__((weak_import));
+extern unsigned sheng_panel_rate_diag_row(char *row, unsigned size) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
 extern int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));
 extern int native_ufs_ah8_control(int set, int value) __attribute__((weak_import));
@@ -746,6 +748,21 @@ static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+static int unixnu_panel_hz SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_rate_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_rate_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_panel_rate_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_hz[] BDE_DC = "Confirmed panel refresh rate; set 60 or 120 (needs boot argument panel-hz)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_hz, "I", d_panel_hz);
 
 static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -1585,6 +1602,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }
+  }
+  if (&sheng_panel_rate_diag_row) {
+    char prow[256];
+    static const char f_prow[] BL_DC_STR = "%s\n";
+    if (sheng_panel_rate_diag_row(prow, sizeof prow)) DD_PUT(f_prow, prow);
   }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];

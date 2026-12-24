@@ -820,6 +820,8 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             IOLockUnlock(st->lock);
             if (er.need_retry) {
                 IOSleep(50);
+            } else {
+                sheng_panel_rate_recheck();
             }
         }
     }
@@ -956,6 +958,7 @@ extern "C" void sheng_display_standby_probe(void) {
     }
 
     __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
+    sheng_panel_rate_probe();
 }
 
 extern "C" int sheng_display_standby_control(int set, int value) {
@@ -1063,6 +1066,33 @@ extern "C" void sheng_display_standby_wake_async(void) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
+    sheng_panel_rate_recheck();
+}
+
+extern "C" int sheng_display_live_enter(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->active) return 0;
+    IOLockLock(st->lock);
+    if (st->state == SHENG_DISP_STATE_AWAKE && !st->clocksGated && !st->inSystemSleep &&
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u &&
+        sheng_disp_mmio_clocks_ready(rd32(st->dispCc.va, SHENG_DISP_CC_MDSS_GDSC), rd32(st->dispCc.va, SHENG_DISP_CC_AHB_CBCR)) &&
+        sheng_disp_cbcr_is_running(rd32(st->dispCc.va, SHENG_DISP_CC_MDP_CBCR))) return 1;
+    IOLockUnlock(st->lock);
+    return 0;
+}
+
+extern "C" void sheng_display_live_leave(void) {
+    IOLockUnlock(__atomic_load_n(&gState, __ATOMIC_ACQUIRE)->lock);
+}
+
+extern "C" uint32_t sheng_display_live_read(unsigned block, uint32_t offset) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return rd32(block ? st->dsi[(block - 1u) & 1u].va : st->mdp.va, offset);
+}
+
+extern "C" void sheng_display_live_write(unsigned block, uint32_t offset, uint32_t value) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    wr32(block ? st->dsi[(block - 1u) & 1u].va : st->mdp.va, offset, value);
 }
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
@@ -1111,6 +1141,7 @@ extern "C" void sheng_ext_vblank_enable(bool on) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~bits);
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, bits);
     }
+    sheng_panel_rate_recheck();
 }
 
 extern "C" uint32_t sheng_ext_vblank_count(void) {

@@ -529,6 +529,14 @@ void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
+// ShengPanelRate.cpp's way to the internal display's registers (block 0 MDP, 1 and 2 the DSI controllers): between a successful enter and
+// its leave the display is awake with its clocks on, and no standby transition starts.
+int sheng_display_live_enter(void);
+void sheng_display_live_leave(void);
+uint32_t sheng_display_live_read(unsigned block, uint32_t offset);
+void sheng_display_live_write(unsigned block, uint32_t offset, uint32_t value);
+void sheng_panel_rate_probe(void);
+void sheng_panel_rate_recheck(void);
 void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
 

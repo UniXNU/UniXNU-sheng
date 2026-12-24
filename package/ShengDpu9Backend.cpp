@@ -46,6 +46,7 @@ void native_adreno_scanout_released(void) __attribute__((weak_import));
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+extern "C" IOLock *sheng_panel_rate_flip_lock(void);   // ShengPanelRate.cpp; null without panel-hz
 #endif
 
 namespace {
@@ -314,6 +315,19 @@ uint32_t kFdtHbb(void *) {
 inline void hwLock() {}
 inline void hwUnlock() {}
 #endif
+
+// ShengPanelRate.cpp changes the interface timing with its own CTL 0 flush, which no other CTL 0 flush must cross. Taken before hwLock.
+class FlipHold {
+#ifndef SHENG_DPU9_HOST_TEST
+    IOLock *const lock = sheng_panel_rate_flip_lock();
+public:
+    FlipHold() {if (lock) IOLockLock(lock);}
+    ~FlipHold() {if (lock) IOLockUnlock(lock);}
+#else
+public:
+    FlipHold() {}
+#endif
+};
 
 struct Vig0QosSnapshot {
     uint32_t fetchCfg;
@@ -1151,6 +1165,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
                                       bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
+    FlipHold hold;
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
 
@@ -1254,6 +1269,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers,
 static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
+    FlipHold hold;
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
     st->blanked = blankOn;
@@ -1514,6 +1530,7 @@ void syncUbwcDiag(void) {
 // Called by ShengDp.cpp before external DP takes over DMA4/DMA5 on CTL_1.
 // Synchronously detaches DMA4/DMA5 from CTL_0 (LM0/LM1) and waits for CTL_FLUSH clear.
 void sheng_dpu9_release_dma45(void) {
+    FlipHold hold;
     hwLock();
     if (!gDpu9.started) { hwUnlock(); return; }
     constexpr uint32_t kDma45PipeMask = (1u << 8) | (1u << 9);
