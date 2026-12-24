@@ -353,7 +353,7 @@ struct ScanoutBusyTracker {
         return n;
     }
 
-    static void storeSet(volatile uint64_t dst[kCap], volatile uint32_t &dstCount,
+    static void storeSet(volatile uint64_t *dst, volatile uint32_t &dstCount,
                          const uint64_t src[kCap], uint32_t n) {
         for (uint32_t i = 0; i < n && i < kCap; ++i) {
             __atomic_store_n(&dst[i], src[i], __ATOMIC_RELAXED);
@@ -412,7 +412,7 @@ struct ScanoutBusyTracker {
 
     bool isBusy(uint64_t pa) const {
         if (!pa) return false;
-        auto scan = [pa](const volatile uint64_t arr[kCap], const volatile uint32_t &cnt) -> bool {
+        auto scan = [pa](const volatile uint64_t *arr, const volatile uint32_t &cnt) -> bool {
             const uint32_t n = __atomic_load_n(&cnt, __ATOMIC_ACQUIRE);
             for (uint32_t i = 0; i < n && i < kCap; ++i) {
                 if (__atomic_load_n(&arr[i], __ATOMIC_RELAXED) == pa) return true;
