@@ -402,6 +402,10 @@ extern "C" int boot_progress_prepare_scanout(void) {return 1;}
 extern "C" void boot_progress_cancel_scanout(void) {}
 extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
+// Backlight is owned by AppleARMBacklight on sheng; satisfy GopFramebuffer weak_import hooks on static arm64e kernel links.
+extern "C" __attribute__((weak)) IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak)) IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
+extern "C" __attribute__((weak)) IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
