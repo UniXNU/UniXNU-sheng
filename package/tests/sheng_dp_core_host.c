@@ -611,8 +611,64 @@ static void test_irq_settle_and_resume(void)
     CHECK(SHENG_DP_RESUME_GUARD_MS > 2u * SHENG_DP_IRQ_SETTLE_MS);
 }
 
+static void test_dp_ext_and_two_lane_uhd(void)
+{
+    uint8_t base[16] = {0x12, 0x14, 0xc2, 0x80};
+    uint8_t ext[16] = {0x14, 0x1e, 0xc2, 0x80};
+    CHECK(!sheng_dp_has_ext_caps(base) && !sheng_dp_use_ext_caps(base, ext));
+    base[14] = 0x81; // Extended caps present, nonzero AUX interval.
+    CHECK(sheng_dp_has_ext_caps(base) && !sheng_dp_use_ext_caps(base, NULL));
+    CHECK(sheng_dp_use_ext_caps(base, ext));
+    const struct InvalidCap { unsigned offset; uint8_t value; } invalid[] = {
+        {0, 0x11}, {0, 0xff}, {1, 0x19}, {1, 0xff}, {2, 0}, {2, 3}, {2, 5},
+        {3, 0}, // HBR3 without TPS4
+        {14, 0xff}
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        uint8_t bad[16];
+        memcpy(bad, ext, sizeof(bad));
+        bad[invalid[i].offset] = invalid[i].value;
+        CHECK(!sheng_dp_use_ext_caps(base, bad));
+    }
+    base[0] = 0x20;
+    CHECK(!sheng_dp_use_ext_caps(base, ext)); // valid revision, older than base
+    base[0] = 0x12;
+    ext[1] = 0x14; ext[3] = 0;
+    CHECK(sheng_dp_use_ext_caps(base, ext)); // HBR2 without TPS4
+    CHECK(sheng_dp_usable_rate(270000u, 1u) == 270000u);
+    CHECK(sheng_dp_usable_rate(810000u, 1u) == 540000u);
+    CHECK(sheng_dp_usable_rate(810000u, 0u) == 810000u);
+    CHECK(sheng_dp_max_pclk_for_link(540000u, 2u) == 342857u);
+    CHECK(sheng_dp_max_pclk_for_link(810000u, 2u) == 527850u);
+    // Preferred reduced-blanking timing followed by the two QHD modes.
+    struct ShengDpTiming uhd = {527850u, 3840, 70, 32, 16, 2160, 90, 8, 10, 60, 0, 0, 1};
+    struct ShengDpTiming qhd = {241700u, 2560, 160, 48, 32, 1440, 41, 3, 5, 60, 0, 0, 0};
+    struct ShengDpTiming fast = {497750u, 2560, 160, 48, 32, 1440, 85, 3, 5, 120, 0, 0, 0};
+    struct ShengDpEdidInfo edid;
+    memset(&edid, 0, sizeof(edid));
+    edid.valid = 1; edid.mode_count = 3;
+    edid.modes[0] = uhd; edid.modes[1] = qhd; edid.modes[2] = fast;
+    struct ShengDpTiming out;
+    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 527850u);
+    CHECK(sheng_dp_pick_best_mode(&edid, 2, 540000u, &out) && out.pixel_clock_khz == 241700u);
+    CHECK(sheng_dp_pick_best_mode(&edid, 4, 540000u, &out) && out.pixel_clock_khz == 527850u);
+    CHECK(sheng_dp_choose_link_rate(&uhd, 2, 810000u) == 810000u);
+    edid.modes[0].pixel_clock_khz = 527851u;
+    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
+    edid.modes[0].pixel_clock_khz = 594000u;
+    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
+    edid.modes[0].pixel_clock_khz = 533250u;
+    CHECK(sheng_dp_pick_best_mode(&edid, 2, 810000u, &out) && out.pixel_clock_khz == 497750u);
+    struct ShengDpTuParams tu;
+    CHECK(sheng_dp_calc_tu(&uhd, 810000u, 2u, &tu) && tu.valid_upper <= tu.tu_size && tu.valid_upper > 0);
+    CHECK(!sheng_dp_calc_tu(&uhd, 540000u, 2u, &tu));
+    struct ShengDpDpuPlan plan;
+    CHECK(sheng_dp_dpu_plan_mode(&uhd, &plan) && plan.dual_lm && plan.slice_left == 1920u);
+}
+
 int main(void)
 {
+    test_dp_ext_and_two_lane_uhd();
     test_altmode_wire();
     test_mux_planners();
     test_dpcd_and_edid();
