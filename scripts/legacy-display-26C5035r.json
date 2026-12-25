@@ -1956,7 +1956,6 @@
   "collectCompletionReports": 462,
   "applyStateRequest": 479,
   "create_default_fb_surface": 420,
-  "cancelSwapsAfterTimeout": 470,
   "setNotifyTagMaskGated": 318,
   "factoryPortal": 361,
   "executeFactoryConfigurations": 362,
@@ -1970,7 +1969,10 @@
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343,
   "finfoSupportIOSharedQueue": 461,
-  "protectionBits": 367
+  "protectionBits": 367,
+  "are_timings_enabled": 470,
+  "clear_up_swap_queue_gated": 471,
+  "getDigitalModeBlock": 333
  },
  "leaves": [],
  "prototypes": {
@@ -1985,7 +1987,6 @@
   "getRefreshAttributes": "bool getRefreshAttributes(uint64_t *,bool)",
   "collectCompletionReports": "IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0",
   "applyStateRequest": "int applyStateRequest(OriginalLegacyStateRequest *,bool)",
-  "cancelSwapsAfterTimeout": "bool cancelSwapsAfterTimeout()",
   "create_default_fb_surface": "void create_default_fb_surface()",
   "setNotifyTagMaskGated": "IOReturn setNotifyTagMaskGated(uint32_t,void *,uint32_t)=0",
   "factoryPortal": "IOReturn factoryPortal(void *,task_t)=0",
@@ -2000,7 +2001,10 @@
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)",
   "finfoSupportIOSharedQueue": "bool finfoSupportIOSharedQueue()",
-  "protectionBits": "uint64_t protectionBits()"
+  "protectionBits": "uint64_t protectionBits()",
+  "are_timings_enabled": "bool are_timings_enabled() const",
+  "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
+  "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2013,6 +2017,13 @@
   "_native_legacy_surface_stride": "0xfffffe000aee2780",
   "_native_legacy_surface_format": "0xfffffe000aee2744",
   "_native_legacy_surface_planes": "0xfffffe000aee27b0",
+  "_native_legacy_surface_plane_offset": "0xfffffe000aee28dc",
+  "_native_legacy_surface_plane_size": "0xfffffe000aee29a8",
+  "_native_legacy_surface_plane_width": "0xfffffe000aee2a74",
+  "_native_legacy_surface_plane_height": "0xfffffe000aee2b40",
+  "_native_legacy_surface_plane_stride": "0xfffffe000aee2da4",
+  "_native_legacy_surface_plane_element": "0xfffffe000aee2e70",
+  "_native_legacy_surface_copy_value": "0xfffffe000aee8898",
   "_native_legacy_surface_create": "0xfffffe000aef4218",
   "_native_legacy_surface_allocate": "0xfffffe000aede790",
   "_native_legacy_vsync_notify": "0xfffffe000ac2e678",
@@ -2022,7 +2033,8 @@
   "_native_legacy_ioav_timing": "0xfffffe000a7e8d68",
   "_native_legacy_ioav_timing_colors": "0xfffffe000a7ea2ac",
   "_native_legacy_ioav_color": "0xfffffe000a7e80c0",
-  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954"
+  "_native_legacy_hotplug_notify": "0xfffffe000ac2e954",
+  "__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv": "0xfffffe000ac26dbc"
  },
  "checks": [
   [
@@ -2303,10 +2315,6 @@
   ],
   "opaque332": [
    "opaque332_156573",
-   "Ev"
-  ],
-  "opaque333": [
-   "opaque333_112619",
    "Ev"
   ],
   "opaque334": [
@@ -2849,14 +2857,6 @@
    "opaque469_114276",
    "Ev"
   ],
-  "cancelSwapsAfterTimeout": [
-   "opaque470_169538",
-   "Ev"
-  ],
-  "opaque471": [
-   "opaque471_150913",
-   "Ev"
-  ],
   "opaque472": [
    "opaque472_150163",
    "Ev"
@@ -2924,6 +2924,18 @@
   "swapSetColorMatrix": [
    "opaque343_100630",
    "EPvjj"
+  ],
+  "are_timings_enabled": [
+   "are_timings_enabled",
+   "Ev"
+  ],
+  "clear_up_swap_queue_gated": [
+   "clear_up_swap_queue_gated",
+   "Ev"
+  ],
+  "getDigitalModeBlock": [
+   "opaque333_35712",
+   "EP4taskjjPKyjPhm"
   ]
  },
  "caller_diversity": {},

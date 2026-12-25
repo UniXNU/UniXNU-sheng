@@ -1297,6 +1297,19 @@ public:
         return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
     }
 
+#if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
+    IOReturn getDigitalModeBlock(task_t, uint32_t block, uint32_t offset,
+                                 const uint64_t *, uint32_t parameterCount,
+                                 uint8_t *output, size_t length) const override {
+        if (block != 65) return kIOReturnUnsupported;
+        if (offset != 0 || parameterCount != 0 || !output || length != 44) return kIOReturnBadArgument;
+        if (!connected) return kIOReturnNotReady;
+        const uint32_t mode[11] = {0, static_cast<uint32_t>(kExtColorID), activeTimingID};
+        memcpy(output, mode, sizeof(mode));
+        return kIOReturnSuccess;
+    }
+#endif
+
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
         if (colorID != kExtColorID) return kIOReturnBadArgument;
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
@@ -1453,6 +1466,23 @@ public:
         kicking = false;
     }
 
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    bool are_timings_enabled() const override { return false; }
+
+    void clear_up_swap_queue_gated() override {
+        if (fenceTimer) fenceTimer->cancelTimeout();
+        if (latchTimer) latchTimer->cancelTimeout();
+        fenceFor = nullptr;
+        fenceTarget = 0;
+        fenceSince = 0;
+        fenceCaptured = false;
+        latchRequest = nullptr;
+        pendingSlot = -1;
+        clearValidated();
+        transferred = false;
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
+    }
+#else
     bool cancelSwapsAfterTimeout() override {
         if (fenceTimer) fenceTimer->cancelTimeout();
         if (latchTimer) latchTimer->cancelTimeout();
@@ -1469,6 +1499,7 @@ public:
         // reprogram an unplugged external display with a dummy swap.
         return false;
     }
+#endif
 
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
         auto self = reinterpret_cast<unsigned char *>(this);
