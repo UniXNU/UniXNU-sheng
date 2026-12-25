@@ -1,6 +1,11 @@
 name: Recovery helper compatibility checks
 
 on:
+  push:
+    branches: ['install/ipados27-12gb']
+    paths:
+      - '.github/workflows/dualboot-preflight.yml'
+      - 'scripts/dualboot/f2fs-version-padding.patch'
   workflow_dispatch:
 
 permissions:
