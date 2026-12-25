@@ -36,9 +36,9 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 
 ### 1. Fork and Pin Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from the latest Release tag or `main`. Exact commits for `UniXNU`, `NativeMetal`, and `uefi-sheng` are pinned in [configs/companion-pins.toml](configs/companion-pins.toml) (alongside `sm8550` in [feeds.toml](feeds.toml) and driver submodules), so every release tag reproduces its exact build with default inputs.
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must** run CI from the **`v1.0.0`** Release tag (`main` is still a work in progress and is not ready to flash).
 
-> Note: legacy `v1.0.0` predates `configs/companion-pins.toml`. Prefer the latest release / `main`; if rebuilding `v1.0.0` specifically, pass `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`.
+> **Required for `v1.0.0`**: When running CI on `v1.0.0`, you **must** set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009` (`v1.0.0` predates [configs/companion-pins.toml](configs/companion-pins.toml); future releases pin `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically).
 
 ### 2. Account, Seed, and Data Size
 
@@ -55,7 +55,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from 
 
 1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
 2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
-3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` and build `userdata-root.img`:
+3. Check out `UniXNU` at `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009` for `v1.0.0` (or the commit pinned in `configs/companion-pins.toml` for later releases) and build `userdata-root.img`:
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -64,7 +64,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from 
 
 ### 5. Run CI
 
-In your fork: **Actions -> `package` -> Run workflow**, pick the **Release tag** (or `main`), leave `unixnu_ref` and `nativemetal_ref` empty (CI resolves the pinned commits in `configs/companion-pins.toml` automatically), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
+In your fork: **Actions -> `package` -> Run workflow**, pick tag **`v1.0.0`** (do not use `main`, which is still a work in progress and not ready to flash), **set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`** (leave empty on future releases that include `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
 
 ### 6. Flash (Match RAM SKU)
 
