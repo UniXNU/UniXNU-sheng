@@ -551,9 +551,15 @@ class ShengBattery : public IOPMPowerSource {
                 lastCtProfile = out.profile;
                 lastCtLevel = out.thermal_level;
                 lastCtFccMa = fccMa;
-                IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
-                      (unsigned)out.profile, (int)out.virtual_mc, (unsigned)out.thermal_level,
-                      (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                if (out.virtual_mc == SHENG_CT_TEMP_NONE) {
+                    IOLog("sheng battery: charge-thermal prof=%u v=none lvl=%u fcc=%umA jeita=%u fb=%u\n",
+                          (unsigned)out.profile, (unsigned)out.thermal_level,
+                          (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                } else {
+                    IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
+                          (unsigned)out.profile, (int)out.virtual_mc, (unsigned)out.thermal_level,
+                          (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                }
             }
         }
         recordChargeThermalStats();
