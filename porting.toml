@@ -1571,6 +1571,13 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "board.toml changed only in adt.product.string (product-soc-name); the USB settings are untouched."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengBattery.cpp"
+revision = "24782415113d0cd690a10f93a8486c8001e4a348"
+command = "python3 scripts/check-log-formats.py && python3 scripts/check-battery-host.py && python3 scripts/check-charge-thermal-host.py"
+result = "Formatted SHENG_CT_TEMP_NONE (-2147483648) as v=none in the charge-thermal IOLog line; USB behavior is unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
