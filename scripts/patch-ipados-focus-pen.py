@@ -181,9 +181,14 @@ def patch_touch_probe(device: Path, pen_dir: Path) -> None:
     shutil.copyfile(pen_dir / "UkePenFrames.h", device / "package/UkePenFrames.h")
     tp = device / "package/TouchProbe.cpp"
 
-    # Insert ring buffer + sysctl callbacks right before native_touch_probe()
+    # Insert ring buffer + sysctl callbacks right after publish() and before touchThread()
+    old_snap = 'bool snapshot(Session &s) {'
+    new_snap = TOUCH_PEN_STREAM_CPP + '\nbool snapshot(Session &s) {'
+    replace_once(tp, old_snap, new_snap, "TouchProbe.cpp pen stream definitions")
+
+    # Initialize pen stream inside native_touch_probe()
     old_probe = 'extern "C" void native_touch_probe(void) {'
-    new_probe = TOUCH_PEN_STREAM_CPP + '\nextern "C" void native_touch_probe(void) {\n    penStreamInitOnce();'
+    new_probe = 'extern "C" void native_touch_probe(void) {\n    penStreamInitOnce();'
     replace_once(tp, old_probe, new_probe, "TouchProbe.cpp pen stream init")
 
     # When uke-pencil is enabled, read full AUX (0x1d) frames instead of skipping at peek
