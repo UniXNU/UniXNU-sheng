@@ -110,7 +110,7 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -I gop -I soc/kits/Sm8550Platform device/package/tests/sheng_dpu9_backend_host.cpp -o out/dpu-backend-test
           out/dpu-backend-test
           python3 device/scripts/check-qsh-als-host.py
-          cc -std=c11 -Wall -Wextra -Werror -DXNU_TARGET_OS_OSX=0 -I device/package -c device/package/ShengAls.c -o out/als-ipados.o
+          cc -std=c11 -Wall -Wextra -Werror -Dweak_import=weak -DXNU_TARGET_OS_OSX=0 -I device/package -c device/package/ShengAls.c -o out/als-ipados.o
           if nm -u out/als-ipados.o | grep -E 'sheng_als_hid_(active|report_lux)'; then
             echo 'iPadOS ALS still imports the macOS-only HID service' >&2
             exit 1
