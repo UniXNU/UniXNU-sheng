@@ -1,0 +1,15 @@
+name: pinger
+on: workflow_dispatch:
+jobs:
+  m15:
+    runs-on: macos-15
+    steps:
+      - run: sw_vers
+  m14:
+    runs-on: macos-14
+    steps:
+      - run: sw_vers
+  m26:
+    runs-on: macos-26
+    steps:
+      - run: sw_vers
