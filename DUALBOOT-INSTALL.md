@@ -34,3 +34,10 @@ succeeded. Download and retain the installation seed together with its boot
 image. Do not replace that seed after Data has been initialized. Do not flash
 this branch's root image to `userdata`, rename Android's partition, or treat
 Android boot slot B as a separate operating-system data partition.
+
+The package workflow accepts an ARM or Intel macOS 26 host. Their concurrency
+groups are independent so an ARM capacity retry does not cancel an Intel build
+already installing dependencies. Homebrew's current LLVM and LLD formulae
+publish ARM macOS bottles but no Intel macOS bottles; Intel installation can
+therefore spend substantial time compiling these tools. Neither host option
+changes the device architecture, partition target or installation identity.

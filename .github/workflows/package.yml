@@ -8,6 +8,11 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: "Build host (ARM has Homebrew bottles; Intel may compile LLVM from source)"
+        type: choice
+        options: ["macos-26", "macos-26-intel"]
+        default: "macos-26"
       os:
         description: "OS profile of the images"
         type: choice
@@ -52,7 +57,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}-${{ inputs.runner }}
   cancel-in-progress: true
 
 jobs:
@@ -108,7 +113,7 @@ jobs:
 
   package:
     needs: storage
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
