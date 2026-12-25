@@ -32,8 +32,10 @@ extern int sheng_qrtr_send_data(uint32_t from_port, uint32_t node, uint32_t port
 extern void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context);
 extern void sheng_backlight_set_als(int32_t nits_16_16) __attribute__((weak_import));
 extern uint64_t sheng_als_now_ms(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern int sheng_als_hid_active(void) __attribute__((weak_import));
 extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import));
+#endif
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
@@ -246,12 +248,18 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         native_als_stats[6]++;
         native_als_stats[8] = (int32_t)mlux;
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (&sheng_als_hid_report_lux) sheng_als_hid_report_lux(mlux);
+#endif
 
         int32_t target_16_16 = 0;
         const int update = sheng_als_ctrl_sample(&gAls.ctrl, mlux, now_ms(), &target_16_16);
         native_als_stats[9] = (int32_t)gAls.ctrl.smoothed_mnits;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const int hid_owned = (&sheng_als_hid_active && sheng_als_hid_active());
+#else
+        const int hid_owned = 0; // iPadOS uses the existing board ALS policy.
+#endif
         if (update) {
             native_als_stats[10] = (int32_t)((uint32_t)target_16_16 >> 16);
             if (gAls.mode == 2u && !hid_owned && &sheng_backlight_set_als && gAls.ctrl.display_active) {

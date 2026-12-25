@@ -12,6 +12,7 @@ SOURCES = ['tests/qsh_als_host.c', 'ShengAls.c', 'QcomQrtr.c']
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'qsh-als-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+                    '-DXNU_TARGET_OS_OSX=1',
                     '-I', str(PACKAGE), *[str(PACKAGE / s) for s in SOURCES], '-o', str(exe)], check=True)
     out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
 print(out)

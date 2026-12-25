@@ -46,3 +46,10 @@ Intel tool setup reuses the image's preinstalled LLVM 22 and a matching
 Homebrew lld@22 bottle. It validates compiler/linker release equality before
 building, stages firmware tools separately from Xcode clang, and installs
 missing host utilities without upgrading the working preinstalled toolchain.
+
+The first full iPadOS build reached final kernel linkage and exposed stale
+optional display imports. This branch backports upstream display fixes
+#305, #306, #310 and the UBWC registry query from #311. macOS-only external
+display and ALS HID callers follow the same platform guards as their builders.
+The storage gate includes the DPU sanitizer suite and ALS platform checks.
+These changes require a successful full rebuild before any device install.

@@ -179,11 +179,18 @@ int main() {
 
     int dummyComp = 0;
     assert(native_adreno_note_ubwc_companion(0x931000000ull, &dummyComp, 25067520u, 98304u, 12288u, 192u));
+    assert(!native_dpu_query_ubwc_surface(0, nullptr, nullptr, nullptr, nullptr));
+    assert(!native_dpu_query_ubwc_surface(0xdead00000ull, nullptr, nullptr, nullptr, nullptr));
+    assert(native_dpu_query_ubwc_surface(0x931000000ull, nullptr, nullptr, nullptr, nullptr));
+    uint32_t queryTotal = 0, queryOffset = 0, queryPitch = 0, queryFlag = 0;
+    assert(native_dpu_query_ubwc_surface(0x931000000ull, &queryTotal, &queryOffset, &queryPitch, &queryFlag));
+    assert(queryTotal == 25067520u && queryOffset == 98304u && queryPitch == 12288u && queryFlag == 192u);
     assert(native_dpu_retain_ubwc_companion(0x931000000ull, &compOut, &uTotal, &uOff, &uPitch, &uFlag));
     assert(compOut == &dummyComp);
     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, true));
     assert(!native_dpu_ubwc_companion_matches(0x931000000ull, nullptr, true));
     native_adreno_clear_ubwc_by_companion(&dummyComp);
+    assert(!native_dpu_query_ubwc_surface(0x931000000ull, nullptr, nullptr, nullptr, nullptr));
     assert(native_dpu_ubwc_companion_matches(0x931000000ull, &dummyComp, false));
     native_dpu_set_scanout_slot(0u, 0u);
     native_dpu_set_scanout_slot(4u, 0u);

@@ -431,7 +431,9 @@ extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
 extern char native_fastrpc_misses[192] __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+#endif
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   const size_t cap = 2304u;
@@ -499,6 +501,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, cap - at, f_fmiss, native_fastrpc_misses);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   if (&native_als_hid_stats) {
     static const char f_alshid[] BDE_DC =
       "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
@@ -507,6 +510,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
                      h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
+#endif
 #pragma clang diagnostic pop
   int error = ENOTSUP;
   if (at) {
