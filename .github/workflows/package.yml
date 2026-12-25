@@ -76,7 +76,7 @@ jobs:
       - name: Install host and recovery compilers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-user libssl-dev
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross qemu-user libssl-dev
       - name: Apply and test unixnu-only partition selection
         run: |
           git -C storage apply --check ../device/scripts/dualboot/sheng-ufs-unixnu.patch
