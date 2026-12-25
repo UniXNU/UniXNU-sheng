@@ -1,0 +1,63 @@
+--- a/scripts/dual_sys/f2fs-shrink.c
++++ b/scripts/dual_sys/f2fs-shrink.c
+@@ -38,6 +38,43 @@
+     exit(1);
+ }
+ 
++/* The packed F2FS superblock puts version[256] at 1668. Some vendor
++ * kernels leave different bytes after its NUL terminator in the two copies.
++ * Compare the actual strings and every other byte, including the checksum.
++ * Unbounded/different strings and all structural differences still fail. */
++static int super_copies_match(const unsigned char *a, const unsigned char *b)
++{
++    const size_t start = 1668, length = 256, bytes = 3072;
++    size_t end = start;
++    if (memcmp(a, b, start))
++        return 0;
++    while (end < start + length && a[end] && a[end] == b[end])
++        end++;
++    if (end == start + length || a[end] || b[end])
++        return 0;
++    return !memcmp(a + start + length, b + start + length,
++                   bytes - start - length);
++}
++
++static void super_padding_self_test(void)
++{
++    unsigned char a[3072] = {0}, b[3072] = {0};
++    memcpy(a + 1668, "5.15.vendor", 12);
++    memcpy(b, a, sizeof(a));
++    assert(super_copies_match(a, b));
++    b[1920] = 17;
++    assert(super_copies_match(a, b));
++    for (size_t i = 0; i < sizeof(a); i++) {
++        memcpy(b, a, sizeof(a));
++        b[i] ^= 1;
++        int padding = i > 1668 + strlen((const char *)a + 1668) && i < 1668 + 256;
++        assert(super_copies_match(a, b) == padding);
++    }
++    memset(a + 1668, 'A', 256);
++    memcpy(b, a, sizeof(a));
++    assert(!super_copies_match(a, b));
++}
++
+ static uint64_t request_blocks(uint64_t before, uint64_t limit)
+ {
+     uint64_t remainder = before % SEG_BLOCKS;
+@@ -77,7 +114,7 @@
+     const unsigned char *s = copies[0] + 1024;
+     const unsigned char *t = copies[1] + 1024;
+     /* shortcut: single-device, one segment per section; review other layouts before extending. */
+-    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
++    if (!super_copies_match(s, t) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||
+         le32(s + 20) != 9 || le32(s + 24) != 1 ||
+         le32(s + 8) + le32(s + 12) != 12 ||
+         le32(s + 8) < 9 || le32(s + 8) > 12)
+@@ -176,6 +213,7 @@
+ int main(int argc, char **argv)
+ {
+     if (argc == 2 && !strcmp(argv[1], "self-test")) {
++        super_padding_self_test();
+         assert(request_blocks(57685263, 40907796) == 40907264);
+         assert(57685263 - (57685263 - request_blocks(57685263, 40907796)) / 512 * 512 == 40907535);
+         for (uint64_t remainder = 0; remainder < 512; remainder++) {

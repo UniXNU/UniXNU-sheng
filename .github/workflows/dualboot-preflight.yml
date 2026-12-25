@@ -1,0 +1,63 @@
+name: Recovery helper compatibility checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 4a9aab78c1f42c1819ad8e994da7743e4ad1e14a
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/ShengUfs
+          ref: d9cdb02ce0f9a601224612cbbc791dc71c101801
+          path: storage
+      - name: Install host and recovery compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-user libssl-dev
+      - name: Apply and test unixnu-only partition selection
+        run: |
+          git -C storage apply --check ../device/scripts/dualboot/sheng-ufs-unixnu.patch
+          git -C storage apply ../device/scripts/dualboot/sheng-ufs-unixnu.patch
+          mkdir -p out
+          g++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer storage/tests/RootLayout.cpp -lcrypto -o out/root-layout-test
+          out/root-layout-test
+      - name: Accept only unused version-string padding differences
+        run: |
+          git -C core apply --check ../device/scripts/dualboot/f2fs-version-padding.patch
+          git -C core apply ../device/scripts/dualboot/f2fs-version-padding.patch
+
+      - name: Test upstream GPT and F2FS planning
+        run: |
+          python3 core/scripts/dual_sys/test_dual_sys.py
+          gcc -O2 -Wall -Wextra -Werror core/scripts/dual_sys/f2fs-shrink.c -o out/f2fs-host-test
+          out/f2fs-host-test self-test
+          sh -n core/scripts/dual_sys/twrp.sh
+      - name: Build static AArch64 recovery helper
+        run: |
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror core/scripts/dual_sys/f2fs-shrink.c -o out/f2fs-shrink
+          file out/f2fs-shrink
+          qemu-aarch64 out/f2fs-shrink self-test
+          cp core/scripts/dual_sys/{partition.py,gpt.py,twrp.sh,test_dual_sys.py,f2fs-shrink.c} out/
+          cp device/scripts/dualboot/*.patch out/
+          cd out
+          sha256sum f2fs-shrink partition.py gpt.py twrp.sh f2fs-shrink.c *.patch > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dualboot-recovery-tools-padding
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
