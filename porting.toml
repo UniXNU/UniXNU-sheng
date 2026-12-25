@@ -446,6 +446,20 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "host"
+reference = "package/tests/sheng_dp_core_host.c"
+revision = "eb6bb8d1b1c6c12304cb34e8850743cdbb0cfa5b"
+command = "python3 scripts/check-sheng-dp-host.py"
+result = "C11 and C++17 each passed 331 checks with ASan and UBSan. Extended receiver capability validation, HBR3 fallback limits, reduced-blanking 4K60 mode selection, TU calculation and dual-LM planning passed with the pinned ShengUfs and QcomDwc3 submodules."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/ShengDp.cpp"
+revision = "eb6bb8d1b1c6c12304cb34e8850743cdbb0cfa5b"
+command = "sysctl -n kern.unixnu_dp_status"
+result = "The same ShengDp.cpp and ShengDpCore.h were tested by RAM boot on sheng 16 GB, macOS 27.3 26C5035r, dp=3. A USB-C HDMI dock advertised HBR2 x2 in the base block and HBR3 x2 at 0x2200 (AUX interval byte 0x81). The preferred 527850 kHz timing ran at 3840x2160 60 Hz SDR with USB 3 active. The link stayed at HBR3 through a manual 1440p60 to 2160p60 mode change, with zero underruns and UBWC errors."
+
+[[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
 result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
@@ -2341,6 +2355,13 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-sheng-dp-host.py"
+revision = "eb6bb8d1b1c6c12304cb34e8850743cdbb0cfa5b"
+command = "python3 scripts/check-sheng-dp-host.py"
+result = "The wiring check follows kDpuSlots to the 16-slot definition in the pinned ShengUfs SmmuTakeover.h. The host suite passed in C and C++ with both display-related submodules present."
 
 [[area.evidence]]
 kind = "source"
