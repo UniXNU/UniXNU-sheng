@@ -1,0 +1,27 @@
+Give launchd the board's list of jobs that may be disabled.
+
+launchd deletes the disabled state of Apple's own jobs unless /System/Library/Sandbox/com.apple.xpc.launchd.rootless.plist names
+them. package/BootWatchdogPolicy.c writes a copy of that list with the board's disabled jobs added; launchd's open of the list gets
+the copy. No other process sees it, and System Integrity Protection stays on.
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -5559,6 +5559,17 @@
+ open_nocancel(__unused proc_t p, struct open_nocancel_args *uap,
+     int32_t *retval)
+ {
++#if XNU_TARGET_OS_OSX
++	/* The board's copy of launchd's list of jobs that may be disabled, for pid 1 alone. When it cannot be opened, Apple's is. */
++	extern const char *sheng_launchd_open_view(user_addr_t) __attribute__((weak_import));
++	if (proc_getpid(p) == 1 && (uap->flags & O_ACCMODE) == O_RDONLY && sheng_launchd_open_view) {
++		const char *view = sheng_launchd_open_view(uap->path);
++		if (view && !openat_internal(vfs_context_current(), CAST_USER_ADDR_T(view), uap->flags, 0, AT_FDCWD,
++		    UIO_SYSSPACE, retval, NULL, NULL)) {
++			return 0;
++		}
++	}
++#endif
+ 	return openat_internal(vfs_context_current(), uap->path, uap->flags,
+ 	           uap->mode, AT_FDCWD, UIO_USERSPACE, retval, NULL, NULL);
+ }

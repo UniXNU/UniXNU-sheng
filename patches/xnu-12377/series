@@ -26,3 +26,4 @@ sheng-platform-sleep.patch
 sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 sheng-tmp-dyld-initial-page-workaround.patch
+sheng-launchd-removable-view.patch

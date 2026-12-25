@@ -8,6 +8,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+#include "LaunchdJobLists.h"
 
 extern void boot_log_startup_result(const char *, int) __attribute__((weak_import));
 static int policy_step(const char *stage, int result) {
@@ -141,20 +142,147 @@ static int job_in_list(const char *list,const char *start,size_t len) {
  return 0;
 }
 
+static int labels_valid(const char *labels) {
+ for(const char *c=labels;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return 0;
+ return 1;
+}
+
+// Replace a root-owned file of launchd's database. Symlinks are refused (O_NOFOLLOW) and the fstat check insists on a root-owned regular
+// file. The scratch page keeps the cache-mount environment slots at +0x400, +0x500 and +0x600, so the text goes out in pieces through
+// the 0x200 bytes at +0x200.
+static int policy_write_file(proc_t p,uint64_t scratch,const char *path,const char *text,int mode_bits) {
+ int fd=-1;int32_t result=0;
+ int error=copyout(path,scratch,strlen(path)+1);
+ if(error)return error;
+ struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=mode_bits};
+ if((error=POLICY_CALL("launch policy open", open(p,&op,&result))))return error;
+ fd=result;
+ for(size_t sent=0,total=strlen(text);sent<total;) {
+  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
+  if((error=copyout(text+sent,scratch+0x200,piece)))goto done;
+  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
+  user_ssize_t written=0;
+  if((error=POLICY_CALL("launch policy write", write(p,&wr,&written))))goto done;
+  if(written!=(user_ssize_t)piece){error=EIO;goto done;}
+  sent+=piece;
+ }
+ struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
+ if((error=POLICY_CALL("launch policy chown", fchown(p,&owner,&result))))goto done;
+ struct fchmod_args mode={.fd=fd,.mode=mode_bits};
+ if((error=POLICY_CALL("launch policy chmod", fchmod(p,&mode,&result))))goto done;
+ struct fsync_args sync={.fd=fd};
+ if((error=POLICY_CALL("launch policy fsync", fsync(p,&sync,&result))))goto done;
+ struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
+ if((error=POLICY_CALL("launch policy stat", sys_fstat64(p,&sa,&result))) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
+ if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=mode_bits || st.st_size!=(off_t)(strlen(text)))error=EINVAL;
+ done:;
+ struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));
+ return error?error:e;
+}
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// With System Integrity Protection on, launchd ignores the disabled state of Apple's own jobs and deletes it from its files, unless
+// RemovableServices in launchd_list names the job. So disable-jobs, and `launchctl disable` for a user's agents, had no effect on them.
+// launchd therefore gets a copy of that list with the labels of disable-jobs and disable-agents added; every other process, and every
+// other protection, keeps Apple's. SIP with CSR_ALLOW_UNRESTRICTED_FS would do it too, but it unprotects the whole system volume.
+// disable-agents=<label>[,...] also writes each label into the users' files, where `launchctl enable gui/<uid>/<label>` still wins;
+// disable-agents=0 drops a built-in list. launchd-removable=0 leaves launchd with Apple's list.
+static const char launchd_list[] __attribute__((section("__DATA_CONST,__const"))) = "/System/Library/Sandbox/com.apple.xpc.launchd.rootless.plist";
+static const char launchd_view[] __attribute__((section("__DATA_CONST,__const"))) = "/private/var/db/com.apple.xpc.launchd/removable.plist";
+static char agent_jobs[256],launchd_text[16384];
+static int launchd_view_pending;
+volatile int sheng_launchd_view_status=-1,sheng_launchd_view_served,sheng_launchd_view_labels,sheng_launchd_user_files;
+
+static int policy_read_file(proc_t p,uint64_t scratch,const char *path,char *text,size_t capacity) {
+ int32_t result=0;size_t length=0;
+ int error=copyout(path,scratch,strlen(path)+1);
+ if(error)return error;
+ struct open_args op={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW};
+ if((error=open(p,&op,&result)))return error;
+ const int fd=result;
+ for(;;) {
+  struct read_args rd={.fd=fd,.cbuf=scratch+0x200,.nbyte=0x200};
+  user_ssize_t got=0;
+  if((error=read(p,&rd,&got)) || got<=0)break;
+  if(length+(size_t)got>=capacity){error=EFBIG;break;}
+  if((error=copyin(rd.cbuf,text+length,(size_t)got)))break;
+  length+=(size_t)got;
+ }
+ struct close_args cl={.fd=fd};const int e=sys_close(p,&cl,&result);
+ if(!error)error=e;
+ text[error?0:length]=0;
+ return !error && strlen(text)!=length?EINVAL:error;
+}
+
+static void launchd_user_lists(proc_t p,uint64_t scratch) {
+ for(unsigned uid=501;uid<=516;++uid) {
+  char path[80];
+  snprintf(path,sizeof(path),"/private/var/db/com.apple.xpc.launchd/disabled.%u.plist",uid);
+  int error=policy_read_file(p,scratch,path,launchd_text,sizeof(launchd_text));
+  if(error==ENOENT) {
+   if(uid!=501)continue;
+   strlcpy(launchd_text,policy_head,sizeof(launchd_text));
+   strlcat(launchd_text,policy_tail,sizeof(launchd_text));
+   error=0;
+  }
+  const int added=error?-1:launchd_job_list_add(launchd_text,sizeof(launchd_text),NULL,agent_jobs);
+  if(added>0)error=policy_write_file(p,scratch,path,launchd_text,0644);
+  if(!error && added>=0)++sheng_launchd_user_files;
+  printf("sheng launchd list: uid %u added %d error %d\n",uid,added,error);
+ }
+}
+
+// Never fatal: without the view launchd opens Apple's list.
+static void launchd_lists_prepare(proc_t p,uint64_t scratch) {
+ int wanted=1,added=0,error;
+ launchd_view_pending=0;
+ sheng_launchd_view_labels=sheng_launchd_user_files=0;
+ PE_parse_boot_argn("launchd-removable",&wanted,sizeof(wanted));
+ if(!wanted)return;
+ if(!PE_parse_boot_argn("disable-agents",agent_jobs,sizeof(agent_jobs)))agent_jobs[0]=0;
+ agent_jobs[sizeof(agent_jobs)-1]=0;
+ if(!strcmp(agent_jobs,"0"))agent_jobs[0]=0;
+ error=labels_valid(agent_jobs)?policy_read_file(p,scratch,launchd_list,launchd_text,sizeof(launchd_text)):EINVAL;
+ const char *const lists[]={macos_disabled_jobs,jobs,agent_jobs};
+ for(unsigned i=0;!error && i<sizeof(lists)/sizeof(lists[0]);++i) {
+  const int more=launchd_job_list_add(launchd_text,sizeof(launchd_text),"<key>RemovableServices</key>",lists[i]);
+  if(more<0)error=more==-1?EINVAL:EFBIG;
+  added+=more;
+ }
+ if(!error)error=policy_write_file(p,scratch,launchd_view,launchd_text,0600);
+ sheng_launchd_view_status=error;
+ printf("sheng launchd list: view %d, %d labels added\n",error,added);
+ if(error)return;
+ sheng_launchd_view_labels=added;
+ if(agent_jobs[0])launchd_user_lists(p,scratch);
+ __atomic_store_n(&launchd_view_pending,1,__ATOMIC_RELEASE);
+}
+
+// The path to open in place of launchd_list, or NULL. Given once, at launchd's start: root could change the file later in the boot.
+const char *sheng_launchd_open_view(uint64_t user_path) {
+ char path[sizeof(launchd_list)];size_t length=0;
+ if(!__atomic_load_n(&launchd_view_pending,__ATOMIC_ACQUIRE))return NULL;
+ if(copyinstr(user_path,path,sizeof(path),&length) || strcmp(path,launchd_list))return NULL;
+ if(!__atomic_exchange_n(&launchd_view_pending,0,__ATOMIC_ACQ_REL))return NULL;
+ ++sheng_launchd_view_served;
+ return launchd_view;
+}
+#endif
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 #ifdef KERNEL
  extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
  if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
 #endif
  proc_t p=process;
- int enabled=0,error=0,fd=-1;int32_t result=0;
+ int enabled=0,error=0;int32_t result=0;
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  if(!PE_parse_boot_argn("enable-jobs",enable_jobs,sizeof(enable_jobs)))enable_jobs[0]=0;enable_jobs[sizeof(enable_jobs)-1]=0;
  int lite=0;PE_parse_boot_argn("lite",&lite,sizeof(lite));if(lite!=1 && lite!=2)lite=0;
  if(enabled!=1)enabled=0;
- for(const char *c=enable_jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
- for(const char *c=jobs;*c;++c)if(!((*c>='a'&&*c<='z')||(*c>='A'&&*c<='Z')||(*c>='0'&&*c<='9')||*c=='.'||*c=='-'||*c==','))return EINVAL;
+ if(!labels_valid(enable_jobs))return EINVAL;
+ if(!labels_valid(jobs))return EINVAL;
  int setup=0,reset=0;
  PE_parse_boot_argn("setup",&setup,sizeof(setup));
  PE_parse_boot_argn("data-reset",&reset,sizeof(reset));   // 2 = erase Data and show the Hello page; 1 = erase Data, Setup stays skipped
@@ -198,35 +326,10 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  struct mkdir_args md={.path=scratch,.mode=0755};
  error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
  if(error && error!=EEXIST)goto done;
- if((error=copyout(path,scratch,strlen(path)+1)))goto done;
  // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
- // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
- struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
- if((error=POLICY_CALL("launch policy open", open(p,&op,&result))))goto done;
- fd=result;
- // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
- // out in pieces through the 0x200 bytes at +0x200.
- for(size_t sent=0,total=strlen(policy);sent<total;) {
-  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
-  if((error=copyout(policy+sent,scratch+0x200,piece)))goto done;
-  struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
-  user_ssize_t written=0;
-  if((error=POLICY_CALL("launch policy write", write(p,&wr,&written))))goto done;
-  if(written!=(user_ssize_t)piece){error=EIO;goto done;}
-  sent+=piece;
- }
- struct fchown_args owner={.fd=fd,.uid=0,.gid=0};
- if((error=POLICY_CALL("launch policy chown", fchown(p,&owner,&result))))goto done;
- struct fchmod_args mode={.fd=fd,.mode=0644};
- if((error=POLICY_CALL("launch policy chmod", fchmod(p,&mode,&result))))goto done;
- struct fsync_args sync={.fd=fd};
- if((error=POLICY_CALL("launch policy fsync", fsync(p,&sync,&result))))goto done;
- // Preserve the cache-mount environment slots at +0x400, +0x500, +0x600.
- struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
- if((error=POLICY_CALL("launch policy stat", sys_fstat64(p,&sa,&result))) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
- if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)(strlen(policy)))error=EINVAL;
+ // boot arguments).
+ error=policy_write_file(p,scratch,path,policy,0644);
  done:
- if(fd>=0){struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));if(!error)error=e;}
  // A real empty migration marker selects the qualified modern override loader.
  if(!error) {
   const char *marker="/private/var/db/com.apple.xpc.launchd/disabled.migrated";
@@ -238,6 +341,9 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
    else if(error==EEXIST)error=0;
   }
  }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ if(!error)launchd_lists_prepare(p,scratch);
+#endif
  sheng_watchdog_policy_status=error;
  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);

@@ -3,7 +3,7 @@
 import hashlib,json,subprocess
 from pathlib import Path
 root=Path(__file__).resolve().parents[1];out=root/'build/cpu-desktop/watchdog-policy';out.mkdir(parents=True,exist_ok=True)
-s=(root/'package/BootWatchdogPolicy.c').read_text();body=s[s.index('static const char policy'):]
+s=(root/'package/BootWatchdogPolicy.c').read_text();body=f'#include "{root/"package/LaunchdJobLists.h"}"\n'+s[s.index('static const char policy'):]
 prefix=r'''
 #include <assert.h>
 #include <stdint.h>
@@ -17,6 +17,7 @@ static size_t k_strlcat(char *d,const char *s,size_t n){size_t dl=strnlen(d,n),s
 #include <fcntl.h>
 #define open k_open
 #define write k_write
+#define read k_read
 #define mkdir k_mkdir
 #define fchown k_fchown
 #define fchmod k_fchmod
@@ -31,14 +32,17 @@ static int policy_step(const char *stage,int result){(void)stage;return result;}
 typedef void *proc_t;
 struct mkdir_args {user_addr_t path;int mode;};
 struct open_args {user_addr_t path;int flags,mode;};
-struct write_args {int fd;user_addr_t cbuf;size_t nbyte;};
+struct write_args {int fd;user_addr_t cbuf;size_t nbyte;};struct read_args {int fd;user_addr_t cbuf;size_t nbyte;};
 struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
 static unsigned char written_data[8192];static size_t written_size;
 static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];static char enable_arg[200];
-static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
+// The job lists of macOS have their own check, check-launchd-job-lists-host.py.
+static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"launchd-removable")){assert(n==4);memset(out,0,4);return 1;}if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
+__attribute__((unused)) static int copyinstr(uintptr_t s,void *d,size_t n,size_t *l){(void)s;(void)d;(void)n;(void)l;return EFAULT;}
+__attribute__((unused)) static int k_read(proc_t p,struct read_args *a,user_ssize_t *r){(void)p;(void)a;(void)r;return EIO;}
 static int copyin(uintptr_t s,void *d,size_t n){++calls;memcpy(d,(void *)s,n);return 0;}
 static int k_unlink(proc_t p,struct unlink_args *a,int32_t *r){(void)p;(void)r;++calls;assert(unlinks<2);strcpy(unlinked[unlinks++],(char*)a->path);return unlink_error;}
 static int k_mkdir(proc_t p,struct mkdir_args *a,int32_t *r){(void)p;(void)r;++calls;assert(!strcmp((char*)a->path,"/private/var/db/com.apple.xpc.launchd")&&a->mode==0755);return md_error;}
