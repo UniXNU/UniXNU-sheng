@@ -2,8 +2,12 @@
 #include "ShengChargeAuth.h"
 #include <string.h>
 
-enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
-      PdVerified = 0x18, FastchgMode = 0x2b, VdmState = 0x1a};
+/* OS3.0 ADSP firmware: the OP_BOARD_GET/SET (0x50/0x51) property table shifted left by one slot.
+ * SlaveAuthentic moved 0xa5 -> 0xa0, PdVerified 0x18 -> 0x17, VdmState 0x1a -> 0x19, and the
+ * charge-pump unlock registers are VerifyProcess 0x0b, FgFast 0x8e, ThermalClear 0x28, ConstantCurrent 0x29. */
+enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa0,
+      PdVerified = 0x17, FastchgMode = 0x2a, VdmState = 0x19, GaugeSelect = 0x05,
+      VerifyProcess = 0x0b, FgFast = 0x8e, ThermalClear = 0x28, ConstantCurrent = 0x29};
 enum {
     FgRetryMs = 200,
     FgSettleMs = 1400,
@@ -23,8 +27,8 @@ enum {
     MippsRetryMs = 1000
 };
 static const uint8_t diagnostic_properties[ChargeDiagnosticCount] = {
-    0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23,
-    0x8f, 0x0d, 0x0e, 0x0f
+    0x16, 0x18, 0x15, 0x31, 0x32, 0x2a, 0x30, 0xe6, 0x1a, 0x1b, 0x1c, 0x1d, 0x1f, 0x22,
+    0x8e, 0x0c, 0x0d, 0x0e
 };
 /* Public protocol constants from xiaomi-mipps-auth / SharkyWoA qcom_battmgr_mipps.c. */
 static const char *const gauge_keys[] = {
@@ -102,7 +106,8 @@ static void gauge_done(ShengChargeAuth *a, uint64_t now) {
     a->tries = 0;
     if (!a->slave) {
         a->slave = 1;
-        a->state = ChargeGaugeCheck;
+        /* OS3.0: select the slave fuel gauge via ChargeGaugeSelect (0x05) before reading 0xa0. */
+        a->state = ChargeGaugeSelect;
         a->due_ms = now + FgPostSettleMs;
         return;
     }
@@ -143,7 +148,7 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
         a->state = ChargeVdmWrite;
         a->due_ms = now + (a->vdm_command == 5 ? VdmReadDigestDelayMs : 5);
     } else {
-        /* SharkyWoA: wait 500 ms after VDM5 confirms before reading VDM5 digest (0x11). */
+        /* SharkyWoA: wait 500 ms after VDM5 confirms before reading VDM5 digest (0x10). */
         a->state = ChargeVdmDigest;
         a->due_ms = now + VdmReadDigestDelayMs;
     }
@@ -176,6 +181,13 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
                a->fg1_late_due_ms > now) {
         /* SharkyWoA: allow immediate late FG1 retry upon charger attach. */
         a->fg1_late_due_ms = now;
+    } else if (usb_type == 8 && (a->state == ChargeDone || a->state == ChargeFailed)) {
+        /* PPS contract upgrade (usb_type 8): re-probe the adapter so the APDO/PPS handshake can run again. */
+        a->tries = 0;
+        a->diagnostic_valid &= ~(1u << ChargePdo2);
+        a->result = 0;
+        a->state = ChargeAdapterCheck;
+        a->due_ms = now;
     } else if (a->state == ChargeDone || a->state == ChargeFailed) {
         a->diagnostic_due = 1;
     }
@@ -204,6 +216,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     if (now < a->due_ms) return 0;
     if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
     switch (a->state) {
+    case ChargeGaugeSelect:
+        return scalar(a, out, Set, GaugeSelect, a->slave);
     case ChargeGaugeCheck:
         return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
     case ChargeGaugeChallenge:
@@ -218,26 +232,23 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeCheckFastchg:
         return scalar(a, out, Get, FastchgMode, 0);
     case ChargeAdapterCheck:
-        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
+        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x16 : 0x18, 0);
     case ChargeHostRole:
-        if (a->host_ready > 0) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + HostRoleSettleMs;
-            return 0;
-        }
         /* Active DP Alt-Mode guard (-16): abort cleanly without disrupting display output. */
         if (a->host_ready == -16) {
             diagnostics(a, -16);
             return sheng_charge_auth_next(a, now, out);
         }
-        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, fall back to probing SVID (0x17). */
-        if (a->host_ready < 0 || now >= a->deadline_ms) {
-            a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now;
-            return sheng_charge_auth_next(a, now, out);
+        if (a->host_ready > 0 || a->host_ready < 0 || now >= a->deadline_ms) {
+            a->adapter_step = 0; a->tries = 0;
+            a->state = ChargeAdapterCheck;
+            a->due_ms = now + (a->host_ready > 0 ? 350 : 50);
+            return 0;
         }
-        a->due_ms = now + 50; return 0;
+        a->due_ms = now + 100; return 0;
     case ChargeVdmWrite:
-        if (a->vdm_command <= 3) return scalar(a, out, Set, 0x0c + a->vdm_command, 0);
-        request(a, out, Set, 0x0c + a->vdm_command, 32);
+        if (a->vdm_command <= 3) return scalar(a, out, Set, 0x0b + a->vdm_command, 0);
+        request(a, out, Set, 0x0b + a->vdm_command, 32);
         if (a->vdm_command == 4) {
             uint8_t seed[16]; unhex(seed, session_seeds[a->seed_index], 16); vdm_words(out + 16, seed);
         } else {
@@ -247,17 +258,27 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeVdmState:
         return scalar(a, out, Get, VdmState, 0);
     case ChargeVdmDigest:
-        return request(a, out, Get, 0x11, 32);
+        return request(a, out, Get, 0x10, 32);
     case ChargeAdapterId:
-        return scalar(a, out, Get, 0x16, 0);
+        return scalar(a, out, Get, 0x15, 0);
     case ChargeVerified:
-        return scalar(a, out, Set, 0x12, a->adapter_verified);
+        return scalar(a, out, Set, 0x11, a->adapter_verified);
     case ChargeReverse:
-        request(a, out, Set, 0x14, 32); vdm_words(out + 16, a->expected + 16); return 32;
+        request(a, out, Set, 0x13, 32); vdm_words(out + 16, a->expected + 16); return 32;
     case ChargeCompensation:
-        return scalar(a, out, Set, 0x13, a->adapter_verified);
+        return scalar(a, out, Set, 0x12, a->adapter_verified);
     case ChargePdMark:
         return scalar(a, out, Set, PdVerified, a->adapter_verified);
+    /* OS3.0 charge-pump unlock sequence after a verified adapter: release the auth-period
+     * suspend, enable fuel-gauge fast-charge mode, clear thermal bypass and input suspend. */
+    case ChargeVerifyProcess:
+        return scalar(a, out, Set, VerifyProcess, 0);
+    case ChargeFgFast:
+        return scalar(a, out, Set, FgFast, 1);
+    case ChargeThermalClear:
+        return scalar(a, out, Set, ThermalClear, 0);
+    case ChargeConstantCurrent:
+        return scalar(a, out, Set, ConstantCurrent, 0);
     case ChargeDiagnostics:
         if (a->diagnostic_cursor < ChargeDiagnosticCount)
             return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
@@ -299,6 +320,9 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         a->due_ms = now;
     }
     switch (a->state) {
+    case ChargeGaugeSelect:
+        a->state = ChargeGaugeCheck; a->due_ms = now + 50;
+        break;
     case ChargeGaugeCheck:
         if (value == 1) {a->gauge_verified |= 1u << a->slave; gauge_done(a, now);}
         else a->state = ChargeGaugeChallenge;
@@ -336,7 +360,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         }
         break;
     case ChargeAdapterCheck:
-        if (a->property == 0x19) {
+        if (a->property == 0x18) {
             if (!value && a->tries < 5) {
                 a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
                 break;
@@ -416,6 +440,20 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
             retry_mipps_or_diag(a, a->result ? a->result : -74, now);
             break;
         }
+        /* Verified: run the 4-step charge-pump unlock before final diagnostics. */
+        a->state = ChargeVerifyProcess;
+        a->due_ms = now;
+        break;
+    case ChargeVerifyProcess:
+        a->state = ChargeFgFast; a->due_ms = now + 50;
+        break;
+    case ChargeFgFast:
+        a->state = ChargeThermalClear; a->due_ms = now + 50;
+        break;
+    case ChargeThermalClear:
+        a->state = ChargeConstantCurrent; a->due_ms = now + 50;
+        break;
+    case ChargeConstantCurrent:
         diagnostics(a, a->result);
         break;
     case ChargeDiagnostics:
