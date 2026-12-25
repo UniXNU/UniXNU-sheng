@@ -32,7 +32,7 @@ extern "C" {volatile uint32_t native_dpu_more[40];}
 namespace {
 constexpr uint64_t kMdp = 0xae01000, kMdpBytes = 0x8f000;
 constexpr uint32_t kIntf[2] = {0x35000, 0x36000};
-constexpr uint32_t kTimingEnable = 0x6c, kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
+constexpr uint32_t kTimingEnable = 0x00, kConfig = 0x04, kCountEnable = 0xa8, kFrameCount = 0xac, kLineCount = 0xb0,
                    kVsyncPeriod = 0x0c, kStatus = 0x26c, kHsyncControl = 0x08;
 constexpr uint32_t kPipes[10] = {0x4000, 0x6000, 0x8000, 0xa000, 0x24000, 0x26000, 0x28000, 0x2a000, 0x2c000, 0x2e000};
 constexpr uint32_t kSrcSize = 0x00, kSrc0 = 0x14, kStride0 = 0x24, kFormat = 0x30;

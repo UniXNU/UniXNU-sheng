@@ -42,11 +42,14 @@ int main() {
     mock.mdss[kMdssUbwcCtrl2Reg] = 0u;
     mock.mdss[kMdssUbwcPredModeReg] = 0u;
     // Live bootloader dual-LM DPU_MIXER_SOURCESPLIT state on VIG0/VIG1 & LM1 + VIG0 QoS snapshot.
+    // Deliberately seed UEFI VIG0 with BGRX (0x236ff, ALPHA_ENABLE=0) + extra VIG opMode bit (0x100) + FLIP_LR (1<<13)
+    // to prove dpu9Start() enforces ALPHA_ENABLE (0x237ff) for DMA overlays and isolates VIG opModeBase from DMA pipes!
     const uint32_t v0 = sm8550_dpu9::vigBase(0u);
     const uint32_t v1 = sm8550_dpu9::vigBase(1u);
-    mock.mdp[v0 + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
+    mock.mdp[v0 + sm8550_dpu9::kSsppSrcFormat] = 0x236ffu;
     mock.mdp[v0 + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
-    mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] = 0x87u;
+    mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] = 0x80002100u; // PE_OVERRIDE | FLIP_LR | bit8
+    mock.mdp[v0 + sm8550_dpu9::kSsppFetchConfig] = 0x000c0087u; // HBB bits in [20:18] must be masked for linear
     mock.mdp[v0 + kSsppDangerLut] = 0x000fffffu;
     mock.mdp[v0 + kSsppSafeLut] = 0x0000fff0u;
     mock.mdp[v0 + kSsppQosCtrl] = 0x00000003u;
@@ -56,9 +59,17 @@ int main() {
     mock.mdp[v0 + kSsppClkCtrl] = 0x00000001u;
     mock.mdp[v1 + sm8550_dpu9::kSsppOutXy] = 1524u;
     mock.mdp[sm8550_dpu9::lmBase(1u) + sm8550_dpu9::kLmOpMode] = 1u << 31;
-    // Live INTF_1 timing enabled + frame counter.
-    mock.mdp[sm8550_dpu9::kIntf1Base + kIntfTimingEn] = 1u;
+    // Live INTF_1 & INTF_2 timing enabled at REAL SM8550 offset 0x0000 + frame counters (dual-DSI lagging counter).
+    static_assert(kIntfTimingEn == 0x0000u, "SM8550 INTF_TIMING_ENGINE_EN must be 0x0000");
+    static_assert(kDsiDmaSchedCtrl == 0x0390u, "SM8550 DSI_DMA_SCHEDULE_CTRL must be 0x0390");
+    mock.mdp[sm8550_dpu9::kIntf1Base + 0x0000u] = 1u;
+    mock.mdp[sm8550_dpu9::kIntf2Base + 0x0000u] = 1u;
     mock.mdp[sm8550_dpu9::kIntf1Base + kIntfFrameCount] = 42u;
+    mock.mdp[sm8550_dpu9::kIntf2Base + kIntfFrameCount] = 41u;
+    // Pre-dirty DMA0 YSTRIDE1 & UBWC_STATIC_CTRL to verify initPipeFromVig0Qos() zeroes them.
+    const uint32_t d0Pre = sm8550_dpu9::dmaBase(0u);
+    mock.mdp[d0Pre + sm8550_dpu9::kSsppSrcYstride1] = 0xdeadbeefu;
+    mock.mdp[d0Pre + sm8550_dpu9::kSsppUbwcStaticCtrl] = 0x40000000u;
 
     gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar};
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
@@ -73,10 +84,20 @@ int main() {
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
     assert(gDpu9.topo.mixers == 2u && gDpu9.topo.sliceWidth() == 1524u);
     assert(gDpu9.srcSplit);
+    assert(gDpu9.defaultBgraFmt == 0x000237ffu); // ALPHA_ENABLE forced despite UEFI 0x236ff BGRX!
+    assert(gDpu9.vig0Qos.fetchCfg == 0x87u);    // HBB bits masked off linear fetchCfg!
+    assert(gDpu9.vig0Qos.opModeBase == 0x100u); // FLIP_LR and PE_OVERRIDE masked off!
+    assert(native_dpu9_live_diag[14] == 0x236ffu && native_dpu9_live_diag[15] == 0x80002100u);
     assert(gDpu9.ubwc.highestBankBit == 15u);
     assert(native_dpu_ubwc_ready() && native_adreno_dpu_ubwc_ready());
     assert(native_dpu_ubwc_hbb() == 15u);
+    // Dual-DSI frameCounter returns lagging INTF until both advance, and 0 if INTF_2 timing is off!
+    assert(ops->frameCounter(ops->context) == 41u);
+    mock.mdp[sm8550_dpu9::kIntf2Base + kIntfFrameCount] = 42u;
     assert(ops->frameCounter(ops->context) == 42u);
+    mock.mdp[sm8550_dpu9::kIntf2Base + 0x0000u] = 0u;
+    assert(ops->frameCounter(ops->context) == 0u);
+    mock.mdp[sm8550_dpu9::kIntf2Base + 0x0000u] = 1u;
     // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
     assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
     assert(mock.mdss[kMdssUbwcCtrl2Reg] == 2u);
@@ -109,9 +130,11 @@ int main() {
     uint64_t hint = 0u;
     assert(ops->presentWithBackground(ops->context, layers, 2u, 0xff112233u, false, &hint));
     assert(hint > 1000u && gDpu9.fullPrograms == 1u && gDpu9.fastFlips == 0u);
+    // Companion UBWC layer 0 (first != anchorPa) MUST be marked scanoutBusy;
+    // unscaled linear/in-place layer 1 (first == anchorPa) MUST NOT be marked scanoutBusy (caihong v404)!
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
     assert(ops->scanoutBusy(ops->context, layers[0].surface.anchorPa));
-    assert(ops->scanoutBusy(ops->context, layers[1].surface.first));
+    assert(!ops->scanoutBusy(ops->context, layers[1].surface.first));
 
     // Verify LM0 and LM1 blend stages 0..3 (CTL stages 2..5, incl. base layer 0) are explicitly programmed
     // opaque (0x0400, fg=0xff), while overlay stages 4..10 (CTL stages 6..12) are premultiplied alpha-over (0x0600).
@@ -134,13 +157,18 @@ int main() {
     assert((mock.mdp[ctl0 + sm8550_dpu9::kCtlLayer0] & kCtlBorderEn) != 0u);
     assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayer0] == mock.mdp[ctl0 + sm8550_dpu9::kCtlLayer0 + 4u]);
     assert(mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt0] == mock.mdp[ctl0 + sm8550_dpu9::kCtlLayerExt0 + 4u]);
-    // Verify DMA0 inherited VIG0 QoS snapshot.
+    // Verify DMA0 inherited VIG0 QoS snapshot, zeroed dirty YSTRIDE1/UBWC_STATIC_CTRL,
+    // and did NOT inherit VIG0 opModeBase (0x100)!
     const uint32_t d0 = sm8550_dpu9::dmaBase(0u);
     assert(mock.mdp[d0 + kSsppDangerLut] == 0x000fffffu);
     assert(mock.mdp[d0 + kSsppSafeLut] == 0x0000fff0u);
     assert(mock.mdp[d0 + kSsppQosCtrl] == 0x00000003u);
     assert(mock.mdp[d0 + kSsppCreqLut0] == 0x11223344u);
     assert(mock.mdp[d0 + kSsppClkCtrl] == 0x00000001u);
+    assert(mock.mdp[d0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
+    assert(mock.mdp[d0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u);
+    assert(mock.mdp[d0 + sm8550_dpu9::kSsppSrcOpMode] == kMdpOpPeOverride);
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrcOpMode] == (0x100u | kMdpOpPeOverride));
 
     // Pending flush prevents early latch; clearing CTL_FLUSH latches and promotes armed -> shown.
     uint64_t confirm = 0u;
@@ -149,7 +177,11 @@ int main() {
     assert(ops->pollLatched(ops->context, &confirm));
     assert(confirm > hint && gDpu9.latches == 1u);
     native_dpu::SurfaceKey live[4]{};
-    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 2u);
+    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 1u);
+    // Second pollLatched() with pendingFlushMask == 0 MUST NOT wipe shownKeys!
+    assert(ops->pollLatched(ops->context, &confirm));
+    assert(ops->activeScanoutKeys(ops->context, live, 4u) == 1u);
+    assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
 
     // 2. Same-layout fast flip updates addresses without full program.
     layers[0].iova = 0x14000000u;
@@ -359,8 +391,11 @@ int main() {
     assert(!native_adreno_is_dpu_scanout_surface(0x970000000ull));
 
     assert(ops->blank(ops->context, true));
+    assert(native_dpu9_live_diag[10] == 0u && native_dpu9_live_diag[11] == 0u); // lastPlan reset on blank!
     assert(ops->frameCounter(ops->context) == 0u);
     assert(!ops->scanoutBusy(ops->context, layers[0].surface.first));
+    assert(ops->blank(ops->context, false));
+    assert(!gDpu9.hasLayout);
     ops->stop(ops->context);
     assert(!gDpu9.started && !native_dpu_ubwc_ready());
 
