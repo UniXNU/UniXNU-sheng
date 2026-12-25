@@ -34,14 +34,16 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 
 ## 构建、CI 与刷入教程
 
-### 1. Fork 并选择 Release Commit
+### 1. Fork 并选择 Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。务必从最新 Release 固定的 Tag/Commit (如 `v1.0.0`) 运行 CI。
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。建议从最新 Release Tag 或 `main` 运行 CI。`UniXNU`、`NativeMetal` 与 `uefi-sheng` 的精确提交已固定在 [configs/companion-pins.toml](configs/companion-pins.toml)（配合 [feeds.toml](feeds.toml) 的 `sm8550` 与子模块），每个 Release Tag 使用默认参数即可完整复现当时的构建。
+
+> 注意：早期 `v1.0.0` 发布早于 `configs/companion-pins.toml`。请优先使用最新 Release 或 `main`；若确需重编 `v1.0.0`，运行 CI 时需手动填入 `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`。
 
 ### 2. 账号、Seed 与 Data 大小
 
 - **用户名 / 密码**：默认管理员 `unixnu` (自动登录、跳过 OOBE)。在仓库 Secret 添加 `UNIXNU_LAB_PASSWORD` (未设置则默认 `password`，首次登录后请修改)。本地构建可用 `make-macos-data-seed.py --user NAME:PASSWORD`。
-- **Seed (可选)**：输入 `unique_chip_id` 或 Secret `UNIXNU_UNIQUE_CHIP_ID` (8 位十六进制，默认 `00000001`)。`aks-data-identity=2` 首次启动自动生成独立 AKS 身份；自定义 Seed 同时分配独立 Wi-Fi/蓝牙 MAC。
+- **Seed (可选)**：输入 `unique_chip_id` 或 Secret `UNIXNU_UNIQUE_CHIP_ID` (8 位十六进制，默认 `00000001`)。首次初始化 Data (`aks-data-identity=2`) 会为每台设备生成独立 AKS 身份，日常启动/升级默认 `aks-data-identity=1` 以保留现有钥匙串与 Apple ID 登录；自定义 Seed 同时分配独立 Wi-Fi/蓝牙 MAC。
 - **Data 大小 (`data_size_gib`)**：默认 `210` GiB (iPadOS 27 为 `215` GiB)。双系统或分区小于 210 GiB 时按需填写 (仅 `init_data=true` 时生效)。
 
 ### 3. 可选专有文件 (指纹 / Apple Music)
@@ -53,7 +55,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。务必从�
 
 1. 下载官方 `UniversalMac_27.3_26C5035r_Restore.ipsw` (链接见 `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`)。
 2. 按 [双系统分区指南](https://unixnu.com/porting/dual-system-partition) 分区 (或独占 `userdata`)。
-3. 在 `UniXNU` 中生成 `userdata-root.img`：
+3. 将 `UniXNU` 检出到 `configs/companion-pins.toml` 中固定的提交，并生成 `userdata-root.img`：
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -62,7 +64,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。务必从�
 
 ### 5. 运行 CI
 
-在 Fork 中进入 **Actions -> `package` -> Run workflow**，选择 **Release 固定的 Tag/Commit** (如 `v1.0.0`)，设置 `os=macos`、`page_size=16k`、`ram` (`8gb`/`12gb`/`16gb`/`all`)、`init_data=true` 及 `data_size_gib` (按需)。下载 `images-macos-16k-*` (建议备份 `installation-seed-macos-16k`)。
+在 Fork 中进入 **Actions -> `package` -> Run workflow**，选择 **Release Tag** (或 `main`)，保持 `unixnu_ref` 和 `nativemetal_ref` 留空 (CI 会自动检出 `configs/companion-pins.toml` 固定的提交)，设置 `os=macos`、`page_size=16k`、`ram` (`8gb`/`12gb`/`16gb`/`all`)、`init_data=true` 及 `data_size_gib` (按需)。下载 `images-macos-16k-*` (建议备份 `installation-seed-macos-16k`)。
 
 ### 6. 刷入 (按内存 SKU 匹配 Boot)
 
