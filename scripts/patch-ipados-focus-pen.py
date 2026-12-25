@@ -231,7 +231,10 @@ def patch_display_builder(device: Path, pen_dir: Path) -> None:
         "if not MACOS and PEN is not None:\n"
         "    compile_c(PEN / 'UkePenFrameSysctl.c', board_dir / 'UkePenFrameSysctl.o', 'bsd/DEVELOPMENT/kern_exec.o.json')\n"
         "    board_objects.append(board_dir / 'UkePenFrameSysctl.o')\n"
-        "    compile_cpp(PEN / 'UkePenBleBridge.cpp', board_dir / 'UkePenBleBridge.o', ('-I', str(ROOT / 'build/sheng-source-drivers/headers/include')))\n"
+        "    pen_macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()\n"
+        "    compile_cpp(PEN / 'UkePenBleBridge.cpp', board_dir / 'UkePenBleBridge.o',\n"
+        "                ('-I', str(ROOT / 'build/sheng-source-drivers/headers/include'),\n"
+        "                 '-idirafter', f'{pen_macsdk}/System/Library/Frameworks/Kernel.framework/Versions/A/Headers'))\n"
         "    board_objects.append(board_dir / 'UkePenBleBridge.o')\n"
         "    print('FocusPenPro: compiled UkePenFrameSysctl.o and UkePenBleBridge.o for iPadOS 27')"
     )
