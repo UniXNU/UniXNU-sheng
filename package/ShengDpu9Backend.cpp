@@ -454,13 +454,21 @@ struct ScanoutBusyTracker {
             }
             return false;
         };
-        for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+        for (unsigned attempt = 0; attempt < 64u; ++attempt) {
             const uint32_t s0 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
-            if (s0 & 1u) continue;
+            if (s0 & 1u) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+                continue;
+            }
             // Reverse lifecycle scan (prep -> armed -> shown) + seqlock consistency check.
             const bool hit = scan(prep, prepCount) || scan(armed, armedCount) || scan(shown, shownCount);
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&seq, __ATOMIC_ACQUIRE) == s0) return hit;
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
         }
         return scan(prep, prepCount) || scan(armed, armedCount) || scan(shown, shownCount);
     }
@@ -1403,7 +1411,9 @@ static uint32_t dpu9FrameCounter(void *ctx) {
 static void dpu9ReserveScanout(void *ctx, const native_dpu::SurfaceKey *keys, uint32_t count) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return;
+    hwLock();
     st->busy.setPreparing(keys, count);
+    hwUnlock();
 }
 
 static bool dpu9ScanoutBusy(void *ctx, uint64_t surfaceKey) {

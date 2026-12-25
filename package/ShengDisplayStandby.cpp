@@ -382,10 +382,10 @@ bool gateDispCcClocks(StandbyState *st) {
     // sheng_dpu_vblank_arm()/sheng_ext_vblank_enable() never touch unclocked MDP_INTR_EN.
     if (st->vblankLock) {
         const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-        st->clocksGated = true;
+        __atomic_store_n(&st->clocksGated, true, __ATOMIC_RELEASE);
         IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
     } else {
-        st->clocksGated = true;
+        __atomic_store_n(&st->clocksGated, true, __ATOMIC_RELEASE);
     }
     unsigned gatedCount = 0;
     for (unsigned idx = 0; idx < SHENG_DISP_CC_GATE_COUNT; ++idx) {
@@ -409,10 +409,10 @@ bool gateDispCcClocks(StandbyState *st) {
             }
             if (st->vblankLock) {
                 const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-                st->clocksGated = false;
+                __atomic_store_n(&st->clocksGated, false, __ATOMIC_RELEASE);
                 IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
             } else {
-                st->clocksGated = false;
+                __atomic_store_n(&st->clocksGated, false, __ATOMIC_RELEASE);
             }
             return false;
         }
@@ -447,23 +447,23 @@ bool ungateDispCcClocks(StandbyState *st) {
     }
     if (st->vblankLock) {
         const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-        st->clocksGated = false;
+        __atomic_store_n(&st->clocksGated, false, __ATOMIC_RELEASE);
         IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
     } else {
-        st->clocksGated = false;
+        __atomic_store_n(&st->clocksGated, false, __ATOMIC_RELEASE);
     }
     st->audit.clk_ungates += ungatedCount;
     return allOk;
 }
 
 void mdpIntrMaskClearLocked(StandbyState *st, uint32_t maskBits) {
-    if (!st || !st->mdp.va || st->clocksGated) return;
+    if (!st || !st->mdp.va || __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)) return;
     wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & ~maskBits);
 }
 
 void mdssVblankIrq(void *ctx) {
     StandbyState *st = static_cast<StandbyState *>(ctx);
-    if (!st || !st->mdss.va || !st->mdp.va || st->clocksGated ||
+    if (!st || !st->mdss.va || !st->mdp.va || __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) {
         return;
     }
@@ -535,7 +535,7 @@ void mdssVblankIrq(void *ctx) {
 }
 
 void vblankApplyHwLocked(StandbyState *st, bool enable) {
-    if (!st || !st->vblankEnabled || !st->mdp.va || st->clocksGated) return;
+    if (!st || !st->vblankEnabled || !st->mdp.va || __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)) return;
     if (__atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
     const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
     if (enable) {
@@ -1134,18 +1134,27 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->vblankEnabled) return;
     const uint32_t want = enable ? 1u : 0u;
+    auto applyArm = [&]() {
+        const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) != 0u ||
+            __atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        if (prev != want) {
+            vblankApplyHwLocked(st, enable);
+        } else if (enable && st->mdp.va &&
+                   __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) == 0u &&
+                   (rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN) & SHENG_DISP_MDP_IRQ_INTF1_VSYNC) == 0u) {
+            // Self-heal if MDP_INTR_EN lost the INTF1 VSYNC enable bit while vblankWanted remained 1.
+            vblankApplyHwLocked(st, true);
+        }
+    };
     if (st->vblankLock) {
         const IOInterruptState is = IOSimpleLockLockDisableInterrupt(st->vblankLock);
-        const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
-        if (prev != want && __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
-            vblankApplyHwLocked(st, enable);
-        }
+        applyArm();
         IOSimpleLockUnlockEnableInterrupt(st->vblankLock, is);
     } else {
-        const uint32_t prev = __atomic_exchange_n(&st->vblankWanted, want, __ATOMIC_ACQ_REL);
-        if (prev != want && __atomic_load_n(&st->vblankSuspended, __ATOMIC_ACQUIRE) == 0u && !st->clocksGated) {
-            vblankApplyHwLocked(st, enable);
-        }
+        applyArm();
     }
 }
 
@@ -1167,7 +1176,7 @@ extern "C" void sheng_ext_vblank_enable(bool on) {
     const uint32_t bits = SHENG_DISP_MDP_IRQ_INTF0_VSYNC | SHENG_DISP_MDP_IRQ_INTF0_UNDERRUN;
     auto apply = [&]() {
         __atomic_store_n(&st->extVblankWanted, on ? 1u : 0u, __ATOMIC_RELEASE);
-        if (st->clocksGated || __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
+        if (__atomic_load_n(&st->clocksGated, __ATOMIC_ACQUIRE) || __atomic_load_n(&st->vblankFaulted, __ATOMIC_ACQUIRE) != 0u) return;
         const uint32_t cur = rd32(st->mdp.va, SHENG_DISP_MDP_INTR_EN);
         if (on) {
             __atomic_store_n(&st->extUnderrunCount, 0u, __ATOMIC_RELAXED);
