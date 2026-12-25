@@ -101,15 +101,12 @@ int native_aks_soft_screen_lock(void) {
     }
     return cached;
 }
-// Selector 43 (aks_ref_key_*) support: enabled by default on iPadOS, opt-in on macOS via aks-refkey=1.
+// Selector 43 (aks_ref_key_*) support: enabled by default on all platforms (aligned with iPadOS);
+// opt-out via aks-refkey=0.
 int native_aks_ref_key_enabled(void) {
     static int cached = -2;
     if (cached == -2) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        int mode = 0;
-#else
         int mode = 1;
-#endif
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-refkey", &value, sizeof(value)))
             mode = (value != 0) ? 1 : 0;
