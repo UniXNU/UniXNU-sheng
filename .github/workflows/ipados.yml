@@ -1,0 +1,504 @@
+name: iPadOS (single / dual / multiboot + Focus Pen Pro)
+
+# Dedicated iPadOS build workflow for Xiaomi Pad 6S Pro (sheng):
+#   - Supports iPadOS 27.0.1 (24A446, default), iPadOS 26 (23F84), and iPadOS 17 (21H461)
+#   - Supports boot_mode = multiboot (ESP + HyperOS + iPadOS), dual (unixnu), or single (userdata)
+#   - Optionally integrates NativeFocusPenPro (Xiaomi Focus Pen Pro P81c, 0022:5081) on iPadOS 27:
+#       * Runs NativeFocusPenPro host tests (radio + stroke)
+#       * Patches board.toml (ApplePencilDriver + AppleInputDeviceSupport + uke-pencil=4),
+#         TouchProbe.cpp (NT36532 0x1d stylus frame ring buffer), and build-gop-legacy-display-27.py
+#         (UkePenFrameSysctl.c + UkePenBleBridge.cpp)
+#       * Builds and ad-hoc signs uke-pencild + org.unixnu.uke.pencild.plist as an artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS runner (macos-26 recommended for Xcode 26 / iPadOS 27)"
+        type: choice
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
+      os:
+        description: "iPadOS profile"
+        type: choice
+        options: ["27", "26", "17"]
+        default: "27"
+      boot_mode:
+        description: "Boot layout (multiboot: ESP + HyperOS; dual: unixnu; single: userdata)"
+        type: choice
+        options: ["multiboot", "dual", "single"]
+        default: "multiboot"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default for iPadOS 27; 4k for 26/17)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      ram:
+        description: "UEFI RAM memory-map target"
+        type: choice
+        options: ["8gb", "12gb", "16gb"]
+        default: "8gb"
+      part_label:
+        description: "GPT partition label holding iPadOS root + Data in dual/multiboot mode"
+        type: string
+        default: "unixnu"
+      data_size_gib:
+        description: "Data partition size in GiB (e.g. 192 for 215 GiB unixnu; empty: board.toml default)"
+        type: string
+        default: "192"
+      menu_timeout:
+        description: "UEFI boot menu timeout in seconds"
+        type: string
+        default: "8"
+      enable_focus_pen_pro:
+        description: "Integrate Xiaomi Focus Pen Pro (NativeFocusPenPro) on iPadOS 27"
+        type: boolean
+        default: true
+      focus_pen_repo:
+        description: "NativeFocusPenPro GitHub repository (owner/repo)"
+        type: string
+        default: "alghiffaryfa19/NativeFocusPenPro"
+      focus_pen_ref:
+        description: "NativeFocusPenPro branch or commit"
+        type: string
+        default: "main"
+      build_root_storage:
+        description: "Also build userdata-root.img.zst root image (iPadOS 27)"
+        type: boolean
+        default: false
+      init_data:
+        description: "Create a NEW installation seed if no saved seed exists (iPadOS 27)"
+        type: boolean
+        default: true
+      unixnu_ref:
+        description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else 00000001)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipados-${{ github.ref }}-${{ inputs.os }}-${{ inputs.boot_mode }}-${{ inputs.page_size }}-${{ inputs.ram }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: resolve refs and validate inputs
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          OS_INPUT: ${{ inputs.os }}
+          BOOT_MODE: ${{ inputs.boot_mode }}
+          PAGE_INPUT: ${{ inputs.page_size }}
+          PART_LABEL: ${{ inputs.part_label }}
+          DATA_GIB: ${{ inputs.data_size_gib }}
+          MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+          FOCUS_PEN: ${{ inputs.enable_focus_pen_pro }}
+        run: |
+          resolve_ref() {
+            local repo="$1"
+            local override="$2"
+            if [ -n "$override" ]; then
+              echo "$override"
+              return
+            fi
+            if [ -n "$BRANCH_NAME" ] && git ls-remote --exit-code --heads "https://github.com/$repo.git" "$BRANCH_NAME" >/dev/null 2>&1; then
+              echo "$BRANCH_NAME"
+            else
+              echo "main"
+            fi
+          }
+          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
+          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          EFFECTIVE_PAGE="$PAGE_INPUT"
+          case "$OS_INPUT" in
+            27)
+              OS_DIR="ipados-27.0.1-24A446"
+              CFG_DIR=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "sheng_ipados27_4k" || echo "sheng_ipados27")
+              USES_SEED="true"
+              ;;
+            26)
+              OS_DIR="ipados-26.2-23F84"
+              CFG_DIR="sheng_ipados26"
+              EFFECTIVE_PAGE="4k"
+              USES_SEED="false"
+              ;;
+            17)
+              OS_DIR="ipados-17.0-21A5248v"
+              CFG_DIR="sheng"
+              EFFECTIVE_PAGE="4k"
+              USES_SEED="false"
+              ;;
+          esac
+          PAGE_BYTES=$([ "$EFFECTIVE_PAGE" = "4k" ] && echo "4096" || echo "16384")
+          USE_PEN="false"
+          if [ "$OS_INPUT" = "27" ] && [ "$FOCUS_PEN" = "true" ]; then
+            USE_PEN="true"
+          fi
+          if [ "$BOOT_MODE" != "single" ]; then
+            if ! [[ "$PART_LABEL" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::Invalid part_label '$PART_LABEL'" >&2
+              exit 1
+            fi
+          fi
+          if [ -n "$DATA_GIB" ] && ! [[ "$DATA_GIB" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::data_size_gib must be a positive integer, got '$DATA_GIB'" >&2
+            exit 1
+          fi
+          if ! [[ "$MENU_TIMEOUT" =~ ^[0-9]+$ ]]; then
+            echo "::error::menu_timeout must be a non-negative integer, got '$MENU_TIMEOUT'" >&2
+            exit 1
+          fi
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "nativemetal_ref=$NATIVEMETAL_REF"
+            echo "os_dir=$OS_DIR"
+            echo "cfg_dir=$CFG_DIR"
+            echo "effective_page=$EFFECTIVE_PAGE"
+            echo "page_bytes=$PAGE_BYTES"
+            echo "uses_seed=$USES_SEED"
+            echo "use_pen=$USE_PEN"
+            echo "work_dir=UniXNU/out/sheng/$OS_DIR/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: checkout UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: checkout NativeMetal
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          path: NativeMetal
+
+      - name: checkout uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: checkout NativeFocusPenPro
+        if: steps.refs.outputs.use_pen == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.focus_pen_repo }}
+          ref: ${{ inputs.focus_pen_ref }}
+          path: device/drivers/NativeFocusPenPro
+
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: install build tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          ln -sf "$LLD_PREFIX/bin/ld.lld" "$TOOLCHAIN_DIR/ld.lld"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: apply multiboot / dual-boot and Focus Pen Pro patches
+        env:
+          BOOT_MODE: ${{ inputs.boot_mode }}
+          PART_LABEL: ${{ inputs.part_label }}
+          USE_PEN: ${{ steps.refs.outputs.use_pen }}
+        run: |
+          if [ "$BOOT_MODE" = "multiboot" ]; then
+            python3 device/scripts/patch-uefi-multiboot.py \
+              --unixnu UniXNU \
+              --uefi uefi-sheng \
+              --device device \
+              --macos-part "$PART_LABEL"
+          elif [ "$BOOT_MODE" = "dual" ]; then
+            python3 - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "device/scripts")
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("m", "device/scripts/patch-uefi-multiboot.py")
+          mod = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          mod.patch_sheng_ufs(Path("device"), os.environ["PART_LABEL"])
+          print(f"PASS: ShengUfs patched for dual-boot partition {os.environ['PART_LABEL']}")
+          PY
+          fi
+
+          if [ "$USE_PEN" = "true" ]; then
+            python3 device/scripts/build-sheng-pencil-addon.py \
+              --pen-dir device/drivers/NativeFocusPenPro \
+              --out focus-pen-pro-host-check \
+              --host-tests-only
+            python3 device/scripts/patch-ipados-focus-pen.py \
+              --device device \
+              --pen-dir device/drivers/NativeFocusPenPro
+          fi
+
+      - name: platform seed
+        id: seed-key
+        env:
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          INPUT_DATA_GIB: ${{ inputs.data_size_gib }}
+        run: |
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          if ! [[ "$SEED" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo "unique_chip_id / UNIXNU_UNIQUE_CHIP_ID must be 8 hex digits, got '$SEED'" >&2
+            exit 1
+          fi
+          SEED_HASH=$(printf '%s' "$SEED" | shasum -a 256 | cut -c1-16)
+          GIB_SUFFIX=""
+          if [ -n "$INPUT_DATA_GIB" ]; then
+            GIB_SUFFIX="-${INPUT_DATA_GIB}g"
+          fi
+          {
+            echo "key=data-seed-v3-$SEED_HASH"
+            echo "gib_suffix=$GIB_SUFFIX"
+          } >> "$GITHUB_OUTPUT"
+          echo "UNIXNU_UNIQUE_CHIP_ID=$SEED" >> "$GITHUB_ENV"
+
+      - name: restore cached Data seed
+        id: data-cache
+        if: steps.refs.outputs.uses_seed == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-ipados-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ inputs.boot_mode }}${{ steps.seed-key.outputs.gib_suffix }}
+
+      - name: build iPadOS images
+        env:
+          UNIXNU_LAB_USER: ${{ secrets.UNIXNU_LAB_USER }}
+          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+          UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
+          OS_INPUT: ${{ inputs.os }}
+          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
+          RAM_TARGET: ${{ inputs.ram }}
+          INIT_DATA: ${{ inputs.init_data }}
+          DATA_CACHE_HIT: ${{ steps.data-cache.outputs.cache-hit }}
+          USES_SEED: ${{ steps.refs.outputs.uses_seed }}
+        run: |
+          ARGS=(--os "$OS_INPUT" --page-size "$PAGE_SIZE" --ram "$RAM_TARGET" --uefi "$(pwd)/uefi-sheng")
+          if [ "$USES_SEED" = "true" ] && [ "$DATA_CACHE_HIT" != "true" ] && [ "$INIT_DATA" = "true" ]; then
+            ARGS+=(--init-data)
+          fi
+          device/scripts/package.sh "${ARGS[@]}"
+
+      - name: build Focus Pen Pro userspace addon (uke-pencild)
+        if: steps.refs.outputs.use_pen == 'true'
+        env:
+          PAGE_BYTES: ${{ steps.refs.outputs.page_bytes }}
+        run: |
+          python3 device/scripts/build-sheng-pencil-addon.py \
+            --pen-dir device/drivers/NativeFocusPenPro \
+            --out focus-pen-pro-addon \
+            --page-size "$PAGE_BYTES" \
+            --seed "$UNIXNU_UNIQUE_CHIP_ID"
+
+      - name: build selector, BootShim+FD, and stage ESP bundle (multiboot)
+        if: inputs.boot_mode == 'multiboot'
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+          RAM_TARGET: ${{ inputs.ram }}
+          OS_INPUT: ${{ inputs.os }}
+        run: |
+          mkdir -p multiboot-uefi esp-bundle
+
+          "$TOOLCHAIN_DIR/clang" --target=aarch64-none-elf -std=c11 -O2 -ffreestanding -fno-builtin \
+            -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-pic -fno-pie \
+            -fno-jump-tables -mgeneral-regs-only -mstrict-align -mcmodel=tiny -mbranch-protection=none \
+            -fno-zero-initialized-in-bss -Wall -Wextra -Werror \
+            -c device/firmware/selector/selector.c -o multiboot-uefi/selector.o
+          "$TOOLCHAIN_DIR/ld.lld" -nostdlib -static --image-base=0x0 -Ttext=0x0 -e 0x0 \
+            multiboot-uefi/selector.o -o multiboot-uefi/selector.elf
+          "$TOOLCHAIN_DIR/llvm-objcopy" -O binary -j .text \
+            multiboot-uefi/selector.elf multiboot-uefi/selector.bin
+          rm -f multiboot-uefi/selector.o multiboot-uefi/selector.elf
+
+          FD_PATH=$(find uefi-sheng/Build/shengPkg -name SILICIUM_UEFI.fd | head -n 1)
+          [ -f "$FD_PATH" ] || { echo "SILICIUM_UEFI.fd not found" >&2; exit 1; }
+          "$TOOLCHAIN_DIR/clang" --target=aarch64-linux-gnu -c uefi-sheng/BootShim/BootShim.S \
+            -o multiboot-uefi/BootShim.elf -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000
+          "$TOOLCHAIN_DIR/llvm-objcopy" -O binary multiboot-uefi/BootShim.elf multiboot-uefi/BootShim.bin
+          cat multiboot-uefi/BootShim.bin "$FD_PATH" > multiboot-uefi/uefi-payload.bin
+          cp "$FD_PATH" multiboot-uefi/SILICIUM_UEFI.fd
+          cp device/scripts/pack-multiboot.py multiboot-uefi/pack-multiboot.py
+          cp "$WORK_DIR/boot/boot-${RAM_TARGET}.img" multiboot-uefi/
+          rm -f multiboot-uefi/BootShim.elf multiboot-uefi/BootShim.bin
+
+          mcopy -s -i "$WORK_DIR/payload/payload.img" ::/EFI esp-bundle/
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          toml_path = Path('esp-bundle/EFI/UniXNU/unixnu.toml')
+          text = toml_path.read_text(encoding='utf-8')
+          timeout = int(os.environ['MENU_TIMEOUT'])
+          text = re.sub(r'(?m)^timeout\s*=\s*\d+', f'timeout = {timeout}', text, count=1)
+
+          multiboot_entries = """
+          [[entry]]
+          id = "android"
+          title = "HyperOS (Android)"
+          type = "action"
+          action = "android"
+
+          [[entry]]
+          id = "fastboot"
+          title = "Fastboot"
+          type = "action"
+          action = "fastboot"
+          """
+          if 'action = "android"' not in text:
+              text = text.rstrip() + "\n" + "\n".join(line.lstrip() for line in multiboot_entries.strip().splitlines()) + "\n"
+          toml_path.write_text(text, encoding='utf-8', newline='\n')
+          print("Updated ESP unixnu.toml with HyperOS and Fastboot actions")
+          PY
+
+      - name: build root storage (iPadOS 27)
+        if: inputs.build_root_storage && inputs.os == '27'
+        working-directory: UniXNU
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'ipados-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'ipados-27', *objects], check=True)
+          PY
+          zstd -T0 -3 --sparse "../$WORK_DIR/userdata/userdata-root.img" -o "../$WORK_DIR/userdata/userdata-root.img.zst"
+
+      - name: save Data seed cache
+        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ steps.seed-key.outputs.key }}-ipados-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}-${{ inputs.boot_mode }}${{ steps.seed-key.outputs.gib_suffix }}
+
+      - name: upload multiboot UEFI and selector
+        if: inputs.boot_mode == 'multiboot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados-${{ inputs.os }}-multiboot-uefi-${{ steps.refs.outputs.effective_page }}-${{ inputs.ram }}
+          retention-days: 1
+          if-no-files-found: error
+          path: multiboot-uefi/
+
+      - name: upload ESP bundle
+        if: inputs.boot_mode == 'multiboot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados-${{ inputs.os }}-esp-bundle-${{ steps.refs.outputs.effective_page }}-${{ inputs.ram }}
+          retention-days: 1
+          if-no-files-found: error
+          path: esp-bundle/
+
+      - name: upload boot image (single / dual)
+        if: inputs.boot_mode != 'multiboot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados-${{ inputs.os }}-${{ inputs.boot_mode }}-${{ steps.refs.outputs.effective_page }}-${{ inputs.ram }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/boot/boot-*.img
+            ${{ steps.refs.outputs.work_dir }}/boot/boot.json
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
+            ${{ steps.refs.outputs.work_dir }}/payload/payload.json
+
+      - name: upload Focus Pen Pro addon
+        if: steps.refs.outputs.use_pen == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados-${{ inputs.os }}-focus-pen-pro-${{ steps.refs.outputs.effective_page }}
+          retention-days: 1
+          if-no-files-found: error
+          path: focus-pen-pro-addon/
+
+      - name: upload root storage
+        if: inputs.build_root_storage && inputs.os == '27'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipados-${{ inputs.os }}-root-storage-${{ steps.refs.outputs.effective_page }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.img.zst
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.json
