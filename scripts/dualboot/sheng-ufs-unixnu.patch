@@ -1,0 +1,86 @@
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -4,7 +4,7 @@
+ // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
+ struct RootWindow {
+   char name[32];
+-  uint64_t offset;   // bytes from the start of the userdata partition
++  uint64_t offset;   // bytes from the start of the unixnu partition
+   uint64_t size;     // bytes
+   uint8_t sha256[32];
+ };
+@@ -56,7 +56,7 @@
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
++// Find the partition named "unixnu" in LUN 0's primary GPT (4096-byte sectors), then read the
+ // manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+@@ -105,7 +105,7 @@
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  static const char wanted[] = "unixnu";
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -131,7 +131,7 @@
+     }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate unixnu partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,7 +140,7 @@
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no unixnu partition";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+@@ -148,7 +148,7 @@
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "unixnu first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -39,7 +39,7 @@
+   put64(header+24,1);put64(header+32,511);put64(header+40,6);put64(header+48,506);
+   put64(header+72,2);put32(header+80,32);put32(header+84,128);
+   entries[0]=1; entries[16]=2;put64(entries+32,8);put64(entries+40,506);
+-  for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];
++  for(unsigned i=0;i<6;++i)entries[56+2*i]="unixnu"[i];
+   memcpy(manifest,"SHNGROOT",8);put32(manifest+8,1);put32(manifest+12,2);put64(manifest+16,65536);
+   for(unsigned i=0;i<2;++i) {
+     uint8_t *e=manifest+24+i*128;strcpy(reinterpret_cast<char *>(e),i?"SystemOS":"OS");
+@@ -56,6 +56,18 @@
+ int main(int argc,char **argv) {
+   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
+   expect([]{},true,0);
++  // Dual boot must never select Android's userdata as its root.
++  expect([]{memset(entries+56,0,72);for(unsigned i=0;i<8;++i)entries[56+2*i]="userdata"[i];},false,0);
++  expect([]{entries[56+12]='x';},false,0); // exact GPT label, not a prefix
++  {
++    fixture();
++    uint8_t *android=entries+128;android[0]=1;android[16]=3;
++    put64(android+32,6);put64(android+40,7);
++    for(unsigned i=0;i<8;++i)android[56+2*i]="userdata"[i];
++    checksums();RootLayout layout;const char *why=nullptr;
++    assert(findRootLayout(&layout,&why) && layout.manifestStatus==0);
++    assert(layout.userdataFirst==8 && layout.userdataLast==506 && reads==3);
++  }
+   expect([]{header[16]^=1;},false,0,false);
+   expect([]{entries[16]^=1;},false,0,false);
+   expect([]{put32(header+12,4097);},false,0);
