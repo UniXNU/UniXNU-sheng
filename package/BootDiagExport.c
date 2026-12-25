@@ -675,6 +675,21 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+extern size_t sheng_pen_diag_format(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tip_down __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tip_up __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_ble_stale_ms __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tap_slop __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_str_min __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_lift_drop __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pre_anchor_str __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_filt_min_mhz __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));
 extern volatile uint32_t native_touch_detect[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_filter[5] __attribute__((weak_import));
 extern uint32_t native_touch_pin_level(void) __attribute__((weak_import));
@@ -955,6 +970,56 @@ static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
 static const char d_led_mode[] BDE_DC = "Front privacy green LED mode (0=auto, 1=off, 2=on)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
             d_led_mode);
+
+static int unixnu_pen_sysctl_u32(struct sysctl_oid *oidp, struct sysctl_req *req,
+                                 volatile uint32_t *var, uint32_t minv, uint32_t maxv) {
+  if (!var) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(var, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < (int)minv || value > (int)maxv) return EINVAL;
+  __atomic_store_n(var, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+#define UNIXNU_PEN_SYSCTL(oidname, var, minv, maxv, desc) \
+  static int oidname SYSCTL_HANDLER_ARGS { \
+    (void)arg1; (void)arg2; \
+    return unixnu_pen_sysctl_u32(oidp, req, &var, minv, maxv); \
+  } \
+  static const char d_##oidname[] BDE_DC = desc; \
+  SYSCTL_PROC(_kern, OID_AUTO, oidname, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, \
+              NULL, 0, oidname, "I", d_##oidname)
+UNIXNU_PEN_SYSCTL(unixnu_pen_tip_down, sheng_pen_tip_down, 0u, 4095u,
+                  "Stylus BLE tip-down threshold (0..4095)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tip_up, sheng_pen_tip_up, 0u, 4095u,
+                  "Stylus BLE tip-up release hysteresis (0..4095)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_ble_stale_ms, sheng_pen_ble_stale_ms, 40u, 1000u,
+                  "Stylus held-contact BLE stale timeout ms (40..1000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tap_slop, sheng_pen_tap_slop, 0u, 200u,
+                  "Stylus click-anchor deadzone in 0.1-px units (0..200)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_str_min, sheng_pen_str_min, 0u, 10000u,
+                  "Stylus capacitive tipStrength contact floor (0=off, 0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_lift_drop, sheng_pen_lift_drop, 0u, 90u,
+                  "Stylus 2-frame fast-lift strength drop pct (0=off, 0..90)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pscale, sheng_pen_pscale, 0u, 1u,
+                  "Stylus pressure scale mode (0=0..1 fixed, 1=0..65535 u16)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tilt_scale, sheng_pen_tilt_scale, 0u, 2u,
+                  "Stylus tilt scale mode (0=norm, 1=deg, 2=s16)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pmax, sheng_pen_pmax, 256u, 65535u,
+                  "Stylus full-scale BLE pressure max (256..65535)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_barrel_btns, sheng_pen_barrel_btns, 0u, 1u,
+                  "Stylus digitizer barrel button bits (0=off, 1=on)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_hover_move, sheng_pen_hover_move, 0u, 1u,
+                  "Stylus mid-air hover cursor movement (0=off, 1=on)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pre_anchor_str, sheng_pen_pre_anchor_str, 0u, 10000u,
+                  "Stylus capacitive glass-contact pre-anchor floor (0=off, 0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_filt_min_mhz, sheng_pen_filt_min_mhz, 0u, 50000u,
+                  "Stylus One-Euro filter min cutoff in mHz (0=off, 0..50000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_filt_beta, sheng_pen_filt_beta, 0u, 10000u,
+                  "Stylus One-Euro filter velocity slope beta (0..10000)");
+#undef UNIXNU_PEN_SYSCTL
 
 static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1640,6 +1705,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            &native_touch_detect ? native_touch_detect[2] : 0u, &native_touch_filter ? native_touch_filter[3] : 0u,
            &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,
            native_touch_pin_level ? native_touch_pin_level() : 2u);
+  }
+  if (&sheng_pen_diag_format) {
+    char prow[320];
+    prow[0] = '\0';
+    if (sheng_pen_diag_format(prow, sizeof prow) && prow[0]) {
+      static const char f_pen[] BL_DC_STR = "[pen] %s\n";
+      DD_PUT(f_pen, prow);
+    }
   }
 #pragma clang diagnostic pop
   text[len] = 0;

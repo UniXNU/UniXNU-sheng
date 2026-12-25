@@ -579,6 +579,7 @@ if HAS_ALS_HID:
         'typedef double IOHIDFloat;\n'
         'enum {\n'
         '    kIOHIDEventTypeNULL = 0,\n'
+        '    kIOHIDEventTypeDigitizer = 11,\n'
         '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
         '};\n'
         'enum {\n'
@@ -604,35 +605,60 @@ if HAS_ALS_HID:
         i += 1
     als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
     run(als_hid_command, cwd=r['directory'])
-    als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
-    als_hid_found = object_symbols(als_hid_raw)
-    als_hid_vtables = [n for n, _, k in als_hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    pen_hid_src = ROOT / 'kits/sheng/ShengPenHidService.cpp'
+    has_pen_hid = pen_hid_src.is_file()
+    if has_pen_hid:
+        pen_hid_command = [
+            str(pen_hid_src) if x == str(ROOT / 'kits/sheng/ShengAlsHidService.cpp') else
+            str(ALS_HID_DIR / 'ShengPenHidService.o') if x == str(ALS_HID_DIR / 'ShengAlsHidService.o') else
+            str(ALS_HID_DIR / 'ShengPenHidService.d') if x == str(ALS_HID_DIR / 'ShengAlsHidService.d') else x
+            for x in als_hid_command
+        ]
+        run(pen_hid_command, cwd=r['directory'])
     als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}
+    if has_pen_hid and BUILD == '26C5035r':
+        # Verified 26C5035r com.apple.iokit.IOHIDFamily unslid exports for ShengPenHidService.
+        for _sym, _unslid in (
+            ('__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij', 0xfffffe000ab65a74),
+            ('__ZN10IOHIDEvent15setIntegerValueEjij', 0xfffffe000ab6a83c),
+            ('__ZN10IOHIDEvent13setFixedValueEjij', 0xfffffe000ab6c0ac),
+            ('__ZN10IOHIDEvent11appendChildEPS_', 0xfffffe000ab6672c),
+        ):
+            als_hid_bindings.setdefault(_sym, _unslid + slide)
     als_by_div = {}
     for idx, (_, d) in enumerate(als_hid_slots):
         als_by_div.setdefault(d, []).append(idx)
-    als_slot_of = {}
-    for vt_name in als_hid_vtables:
-        for idx, entry in enumerate(object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))):
-            if entry and '17IOHIDEventService' in entry[0]:
-                require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in ShengAlsHidService vtable')
-    for name in sorted({n for n, _, k in als_hid_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
-        if name in als_slot_of:
-            slot = als_slot_of[name]
-        else:
-            matches = als_by_div.get(discriminator(name[1:]), [])
-            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
-            slot = matches[0]
-        require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
-        als_hid_bindings[name] = als_hid_slots[slot][0] + slide
-    for vt_name in als_hid_vtables:
-        entries = object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))
-        require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
-        for idx, (name, word) in enumerate(entries):
-            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
-                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
-            if '17IOHIDEventService' in name:
-                require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
+    als_hid_vtables = []
+    ev_svc_objs = [('ShengAlsHidService', ALS_HID_DIR / 'ShengAlsHidService.o')]
+    if has_pen_hid:
+        ev_svc_objs.append(('ShengPenHidService', ALS_HID_DIR / 'ShengPenHidService.o'))
+    for svc_stem, obj_path in ev_svc_objs:
+        obj_raw = obj_path.read_bytes()
+        obj_found = object_symbols(obj_raw)
+        vtables = [n for n, _, k in obj_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+        als_slot_of = {}
+        for vt_name in vtables:
+            for idx, entry in enumerate(object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))):
+                if entry and '17IOHIDEventService' in entry[0]:
+                    require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in {svc_stem} vtable')
+        for name in sorted({n for n, _, k in obj_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
+            if name in als_slot_of:
+                slot = als_slot_of[name]
+            else:
+                matches = als_by_div.get(discriminator(name[1:]), [])
+                require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
+                slot = matches[0]
+            require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
+            als_hid_bindings[name] = als_hid_slots[slot][0] + slide
+        for vt_name in vtables:
+            entries = object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))
+            require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
+            for idx, (name, word) in enumerate(entries):
+                require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
+                        f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
+                if '17IOHIDEventService' in name:
+                    require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
+        als_hid_vtables += vtables
     ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
     als_text, als_addrs = '.text\n.p2align 2\n', ''
     for name, va in sorted(als_hid_bindings.items()):
@@ -651,7 +677,12 @@ if HAS_ALS_HID:
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',
          ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])
     input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
-    print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
+    if has_pen_hid:
+        pen_hid_late = ALS_HID_DIR / 'ShengPenHidService.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengPenHidService.cpp',
+             ALS_HID_DIR / 'ShengPenHidService.o', pen_hid_late])
+        input_objects.append(pen_hid_late)
+    print(f'HID EventServices: {len(als_hid_bindings)} original bindings, vtables {als_hid_vtables} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
 # kernel flags give them the kernel's ABI. Classes registered late leave __mod_init_func; their probes run the initializers.
@@ -1207,6 +1238,8 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
+            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h',
+            'ShengPenHidCore.h', 'ShengPenHidService.h', 'ShengPenHidService.cpp',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
