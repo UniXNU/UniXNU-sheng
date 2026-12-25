@@ -37,7 +37,6 @@ bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
 bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));
-void sheng_dpu9_release_dma45(void) __attribute__((weak_import));
 void sheng_battery_pan_reenable(void) __attribute__((weak_import));
 }
 
@@ -1161,10 +1160,6 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
 
     // Program PIXEL0_RCG + MSA + TU + P0 (TPG off; defer SEND_VIDEO until INTF_0 starts streaming).
     if (!dpProgramStream(st, mode, false, false) || !st->pixelClkOn) return false;
-
-    // Mark external DP DPU active and release DMA4/DMA5 from internal CTL_0 before programming CTL_1.
-    __atomic_store_n(&st->dpuActiveFlag, 1u, __ATOMIC_RELEASE);
-    if (&sheng_dpu9_release_dma45) sheng_dpu9_release_dma45();
 
     const uintptr_t m = st->mdss.va;
     const bool dual = plan.dual_lm != 0u;

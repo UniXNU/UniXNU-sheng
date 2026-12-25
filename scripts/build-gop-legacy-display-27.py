@@ -407,8 +407,7 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
-#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
-// iPadOS 24A446 fixture omits planar IOSurface getters; strong zero/null fallbacks keep static arm64e links free of chained-fixup imports.
+''' + ('''// Fixture omits planar IOSurface getters; strong zero/null fallbacks keep static arm64e links free of chained-fixup imports.
 extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}
@@ -416,8 +415,7 @@ extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {ret
 extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
 extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
 extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
-#endif
-''')
+''' if '_native_legacy_surface_plane_offset' not in abi['bindings'] else ''))
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'

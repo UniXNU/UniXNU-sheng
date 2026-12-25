@@ -52,12 +52,15 @@ if 'sheng_panel_rate_probe();' not in body(standby, 'extern "C" void sheng_displ
     fail('the panel rate probe does not run')
 
 backend = (PACKAGE / 'ShengDpu9Backend.cpp').read_text()
-for name in ('static bool dpu9PresentWithBackground(', 'static bool dpu9Blank(', 'void sheng_dpu9_release_dma45('):
-    text = body(backend, name)
-    if 'FlipHold hold;' not in text or 'hwLock();' not in text or text.index('FlipHold hold;') > text.index('hwLock();'):
-        fail(f'{name} programs CTL 0 without holding off a rate switch')
-if 'return dpu9PresentWithBackground(' not in body(backend, 'static bool dpu9Present('):
-    fail('dpu9Present() has a path of its own to CTL 0')
+flushes = ('sm8550_dpu9::kCtlFlush, ', 'programCtl0Mixers(')   # a write of the register, and the function that ends in one
+held = [body(backend, name) for name in ('static bool dpu9Present(', 'static bool dpu9Blank(')]
+for text in held:
+    if 'FlipHold hold;' not in text or text.index('FlipHold hold;') > min(text.index(f) for f in flushes if f in text):
+        fail(f'{text.splitlines()[0]} programs CTL 0 without holding off a rate switch')
+mixers = body(backend, 'static void programCtl0Mixers(')
+for flush in flushes:
+    if backend.count(flush) != sum(text.count(flush) for text in (*held, mixers)):
+        fail('something else than a flip or a blank flushes CTL 0')
 
 export = (PACKAGE / 'BootDiagExport.c').read_text()
 if 'unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,' not in export:
