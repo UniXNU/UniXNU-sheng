@@ -37,6 +37,7 @@ extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+extern "C" IOLock *sheng_panel_rate_flip_lock(void);   // ShengPanelRate.cpp; null without panel-hz
 #endif
 
 namespace {
@@ -220,6 +221,19 @@ uint32_t kFdtHbb(void *) {
     return 0u;
 }
 #endif
+
+// ShengPanelRate.cpp changes the interface timing with its own CTL 0 flush, which no other CTL 0 flush must cross. Taken before hwLock.
+class FlipHold {
+#ifndef SHENG_DPU9_HOST_TEST
+    IOLock *const lock = sheng_panel_rate_flip_lock();
+public:
+    FlipHold() {if (lock) IOLockLock(lock);}
+    ~FlipHold() {if (lock) IOLockUnlock(lock);}
+#else
+public:
+    FlipHold() {}
+#endif
+};
 
 struct Dpu9State {
     MmioOps io{};
@@ -620,6 +634,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
                         bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
+    FlipHold hold;
 
     const native_dpu::FetchLayout nextLayout = native_dpu::FetchLayout::fromLayers(layers, layerCount);
     const bool reusePlan = fastFlip && st->hasLayout && !st->blanked && st->lastLayout.matches(nextLayout);
@@ -687,6 +702,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers, uint32_t
 static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
+    FlipHold hold;
     if (blankOn) {
         programCtl0Mixers(*st, st->lastPlan, true);
         st->blanked = true;

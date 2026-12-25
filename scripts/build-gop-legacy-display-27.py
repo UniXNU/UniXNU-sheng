@@ -677,7 +677,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('ShengFastRpc', ('-Oz',)), ('AudioProbe', audio_extra),
-                    ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()),
+                    ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()), ('ShengPanelRate', ()),
                     ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
@@ -1205,6 +1205,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
     sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
+            'ShengPanelRate.cpp', 'ShengPanelRate.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
