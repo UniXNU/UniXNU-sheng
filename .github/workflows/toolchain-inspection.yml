@@ -1,0 +1,35 @@
+name: Inspect Intel build tools
+
+on:
+  push:
+    branches: ['install/ipados27-12gb']
+    paths: ['.github/workflows/toolchain-inspection.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - name: Inspect preinstalled tools without installing packages
+        run: |
+          uname -m
+          sw_vers
+          brew list --versions
+          for name in clang cmake ninja dtc fdtget fdtput mformat mcopy bison rustup ipsw unifdef zstd glslangValidator glslc pkg-config; do
+            command -v "$name" || true
+          done
+          for formula in llvm llvm@20 lld lld@20 openssl@3 bison; do
+            prefix=$(brew --prefix "$formula" 2>/dev/null || true)
+            echo "FORMULA $formula PREFIX $prefix"
+            for name in clang lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              if [ -x "$prefix/bin/$name" ]; then
+                "$prefix/bin/$name" --version | head -n 2
+              fi
+            done
+          done
