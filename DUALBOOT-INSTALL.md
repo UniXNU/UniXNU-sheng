@@ -41,3 +41,8 @@ already installing dependencies. Homebrew's current LLVM and LLD formulae
 publish ARM macOS bottles but no Intel macOS bottles; Intel installation can
 therefore spend substantial time compiling these tools. Neither host option
 changes the device architecture, partition target or installation identity.
+
+Intel tool setup reuses the image's preinstalled LLVM 22 and a matching
+Homebrew lld@22 bottle. It validates compiler/linker release equality before
+building, stages firmware tools separately from Xcode clang, and installs
+missing host utilities without upgrading the working preinstalled toolchain.
