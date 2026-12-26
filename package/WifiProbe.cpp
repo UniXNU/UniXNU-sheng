@@ -95,6 +95,7 @@ namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
 constexpr uint64_t kAtu = 0x60001000, kConfig = 0x60100000;
 constexpr uint32_t kVote8 = 0x52008, kVote0 = 0x52000, kGdsc = 0x6b004, kPhyGdsc = 0x6c000, kCollapse = 0x52020;
+constexpr uint32_t kGdscSleepVote = 0x52024; // gcc-sm8550.c: GDSC_SLEEP_ENA_VOTE (clear to stop auto-remove in sleep)
 // slv_axi, mstr_axi, cfg_ahb, aux, pipe, slv_q2a, cnoc_sf, aggre_noc, ddrss_sf, phy_rchng
 constexpr uint32_t kBranches[] = {0x6b020, 0x6b02c, 0x6b038, 0x6b03c, 0x6b048, 0x6b01c, 0x10030, 0x1003c, 0x1004c, 0x6b054};
 constexpr uint32_t kNeeded = 0xf;   // slv_axi, mstr_axi, cfg_ahb, aux
@@ -103,7 +104,8 @@ constexpr uint32_t kParfLtssm = 0x1b0, kParfPhyCtrl = 0x40, kLinkControl = 0x80;
 constexpr unsigned kWlanEn = 80, kPerst = 94, kClkReq = 95;
 // gcc-sm8550.c: block resets, the pipe source mux (0 PHY, 2 TCXO) and the aux (TCXO) and rchng (GPLL0 even / 3) sources
 constexpr uint32_t kPcieBcr = 0x6b000, kPhyBcr = 0x6c01c, kPipeMux = 0x6b070, kAuxRcg = 0x6b074, kRchngRcg = 0x6b058;
-constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 22;
+constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 20 | 1u << 22;
+constexpr uint32_t kGdscRetainFf = 1u << 11; // gdsc.c: GDSC_RETAIN_FF_ENABLE (pcie_0_gdsc / pcie_0_phy_gdsc)
 // pcie-qcom.c
 constexpr uint32_t kParfSysCtrl = 0x0, kParfPmCtrl = 0x20, kParfDbiBase = 0x350, kParfDbiBaseHi = 0x354, kParfMhiClockReset = 0x174;
 constexpr uint32_t kParfAxiHalt = 0x1a8, kParfAtuBase = 0x634, kParfAtuBaseHi = 0x638, kParfDeviceType = 0x1000;
@@ -379,6 +381,16 @@ int powerRails(bool shared, bool pcie, bool on = true) {
             send(bcm.address, 1u << 30 | 1u << 29 | vote << 14 | vote);
             native_wifi_pon[9] = vote | (bcm.level_count << 16) | 0x80000000u;
         } else native_wifi_pon[9] = 0x40000000u;
+        // Linux v6.12 pcie-qcom.c qcom_pcie_icc_init() + drivers/interconnect/qcom/sm8550.c:
+        // "cpu-pcie" path (MASTER_APPSS_PROC -> SLAVE_PCIE_0) traverses GEM_NOC SH1 and CNOC_MAIN CN0.
+        // Vote minimal enable_mask = 1 on SH1 and CN0 so CPU->PCIe BAR0/DBI/Config path stays active across APSS idle.
+        QcomRpmhResource sh1 = {}, cn0 = {};
+        if (!qcom_cmd_db_find(db, kCmdDbSize, "SH1", &sh1)) {
+            send(sh1.address, 1u << 30 | 1u << 29 | 1u);
+        }
+        if (!qcom_cmd_db_find(db, kCmdDbSize, "CN0", &cn0)) {
+            send(cn0.address, 1u << 30 | 1u << 29 | 1u);
+        }
     }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -1585,6 +1597,11 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[19] = (t[kClkReq * 0x1000 / 4] & 0xffff) | t[(kClkReq * 0x1000 + 4) / 4] << 16;
     native_wifi_stats[0] = 10;
 
+    // Linux v6.12 gcc-sm8550.c gcc_sm8550_probe():
+    // Clear GDSC_SLEEP_ENA_VOTE (0x52024) to stop APCS GDSC votes being auto-removed when APSS enters cluster sleep.
+    g[kGdscSleepVote / 4] = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
     // both GDSCs are votable: a set bit in the collapse register (PCIe0 bit 0, PHY bit 3) keeps them collapsed
     g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
     unsigned tries = 0;
@@ -1592,6 +1609,10 @@ void bringUp(Window &gcc, Window &tlmm) {
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
     native_wifi_stats[11] = power;
     if (power != 3) {native_wifi_stats[0] = -11; return;}
+    // Linux v6.12 gdsc.c gdsc_enable(): pcie_0_gdsc and pcie_0_phy_gdsc carry RETAIN_FF_ENABLE (BIT(11)).
+    g[kGdsc / 4] |= kGdscRetainFf;
+    g[kPhyGdsc / 4] |= kGdscRetainFf;
+    __asm__ volatile("dsb sy" ::: "memory");
     native_wifi_stats[0] = 11;
 
     // sources first (an RCG takes a new CFG on CMD bit 0), the pipe mux parked on TCXO until the PHY runs, then the branch votes
