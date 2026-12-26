@@ -182,6 +182,11 @@ public:
     bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override {
         if (!IOUserClient::initWithTask(owningTask, securityID, type)) return false;
         administrator = clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        if (!administrator && owningTask) {
+            OSObject *ent = copyClientEntitlement(owningTask, "com.apple.wlan.authentication");
+            if (ent == kOSBooleanTrue) administrator = true;
+            OSSafeReleaseNULL(ent);
+        }
         return true;
     }
     void haltEventPipe() {
@@ -647,7 +652,7 @@ bool ShengEthernet::start(IOService *provider)
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
-    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd");
+    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd,rapportd,eapolclient");
     interface->registerService();
     return true;
 }
