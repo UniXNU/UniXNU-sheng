@@ -32,6 +32,8 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |
 
+可选社区工具 · [Unias NU](https://github.com/YF-97/UniasNU) 在 macOS 菜单栏显示 CPU 三簇频率、GPU 负载、内存、网速和电池功耗估算。数据取决于当前驱动提供的接口。
+
 ## 构建、CI 与刷入教程
 
 ### 1. Fork 并选择 Release
