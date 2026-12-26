@@ -94,7 +94,7 @@ enum {
 // for the scan-done event.
 enum { kScanTypeCached = 3 };
 // events
-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
+enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
@@ -199,7 +199,7 @@ void post_event(uint32_t code, const void *payload, size_t length) {
   msg.dv[0].data_length = sizeof name; msg.dv[0].data_ptr = name;
   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
   const int error = sheng_kev_post(&msg);
-  if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
+  if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
 }
 // link state for the network configuration: the interface's flags and the stack's own link events
 void post_link(bool up) {
@@ -888,7 +888,7 @@ int apple80211(bool set, apple80211req &rq) {
     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
     nw_bss_info b; const int count = nw_wifi_bss_count();
     do {
-      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record
+      if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { const bool hadResults = gScanCursor > 0; gScanCursor = 0; if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0); return EIO; }   // after the last record
       gScanCursor++;
     } while (sheng_wifi_held_stale(b.age_ms));
     fill_result(out.res, b, rq.req_len);
