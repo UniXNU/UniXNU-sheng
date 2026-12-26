@@ -458,6 +458,13 @@ command = "clang++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined
 result = "Aligned ShengDpu9Backend MDSS/SSPP UBWC 4.0/4.3 registers with ianchb/sm8550-mainline (MDSS+0x58 read-only version, MDSS+0x144/0x150/0x154 with readback rollback, SSPP FETCH_CONFIG/UBWC_STATIC_CTRL/FETCH_MODE/WZYX/PE_OVERRIDE/W1C), implemented UBWC companion/DPUQ hooks and hw.unixnu_dpu_ubwc_scanout sysctl, enabled dpu-ubwc=2 and log-display=1 on feat/ubwc-scanout-4, and verified 2-LM 3048x2032 UBWC4/linear/registry tests pass with ASan/UBSan."
 
 [[area.evidence]]
+kind = "device"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "cca54eb93923876ca3c16b1322766aec10234d26"
+command = "sysctl -n kern.unixnu_dp_status"
+result = "Tested together with UniXNU-sheng#316 (8f5500227488) on a 16 GiB sheng running macOS 27.3 (26C5035r). Publishing scaler limits before hotplug let WindowServer offer 2560x1440 at 2x. The P275MV PLUS received 3840x2160 at 60 Hz SDR from a 5120x2880 linear source over an HDMI dock. The owner confirmed a clear image across both halves. The driver counted 374 scaled submissions in 30 seconds with no underruns, UBWC errors or scaler rejections. Reconnecting the dock after a reboot restored the same mode."
+
+[[area.evidence]]
 kind = "host"
 reference = "package/ShengDpu9Backend.cpp"
 revision = "20bb0d66bab45f3422a4d53db56dab0e6ef01028"
@@ -2351,6 +2358,13 @@ result = "kern.unixnu_usb_diag returns the text of qcom_dwc3_format_diag() (role
 kind = "source"
 reference = "package/AudioProbe.cpp"
 result = "The capture probe still requests 200 periods. With the 2 ms macOS microphone default each full period carries 192 bytes. Inspect capture st, status and back via sysctl kern.unixnu_mic_diag."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-sheng-dp-pipe-host.py"
+revision = "cca54eb93923876ca3c16b1322766aec10234d26"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py && python3 scripts/check-dpu9-backend-host.py"
+result = "Linux with ASan and UBSan passed 330 DP core checks each in C11 and C++17, 797 pipe checks and the DPU9 backend suite. The pipe model exercises DMA to VIG transitions, split coordinates, linear and UBWC sources, busy panel pipes, undersized buffers and stop with a scaled frame active. Combining with #316 and its pinned submodule check raised the core total to 359 per language."
 
 [[area.evidence]]
 kind = "source"
