@@ -33,7 +33,7 @@ static void latch() {
 }
 static void vsync() {if (timing) latch();}
 // Merging two halves with only one of them fetched never completes a line: the interface underruns on every frame.
-static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
+static bool starved() {return live.merge == 3 && live.fetch != 0x30 && live.fetch != SHENG_HIDPI_FETCH;}
 
 static uint32_t rd32(uintptr_t base, uint32_t off) {return base == kMdss ? reg[off] : 1u;}
 static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
@@ -191,6 +191,44 @@ static void modeChanges() {
     plug(); change(hd); IOLockLock(&lock); teardownDpLocked(&st, false, false, false); IOLockUnlock(&lock); CHECK(!sheng_dp_get_resume_mode(&t));
 }
 
+static void scaledFlips(ShengDpState &st) {
+    constexpr uint32_t va = 0x20000000, ctl = SHENG_DPU_CTL1;
+    constexpr uint32_t left = SHENG_HIDPI_VIG2, right = SHENG_HIDPI_VIG3;
+    constexpr uint32_t panelFetch = ctl - 0x1000 + 0xfc;
+    const ShengDpUbwc ubwc = {1, 233472, 20480, 320, 59215872};
+    const auto scale = [&](bool compressed, uint32_t bytes) {
+        return dpDpuFlipLocked(&st, va, 20480, 3840, 2160, false,
+                               compressed ? &ubwc : nullptr, 5120, 2880, bytes);
+    };
+    // The internal panel owns VIG0/1. Reject a conflict before queuing a flush.
+    reg[panelFetch] = 1u << 18;
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled);
+    reg[panelFetch] = 3u << 16;
+    CHECK(!scale(false, 58982399) && !pending && !st.scaled);
+    CHECK(scale(false, 58982400) && st.scaled);
+    CHECK(live.fetch == 0x30 && (pending & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
+    vsync();
+    CHECK(!starved() && live.fetch == SHENG_HIDPI_FETCH && !live.lm4 && !live.lm5);
+    CHECK(reg[ctl + 0x10] == SHENG_HIDPI_LAYER && reg[ctl + 0x24] == SHENG_HIDPI_LAYER);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC_XY] == 0 && reg[right + SHENG_DPU_SSPP_SRC_XY] == 2560);
+    CHECK(reg[left + SHENG_DPU_SSPP_OUT_XY] == 0 && reg[right + SHENG_DPU_SSPP_OUT_XY] == 1920);
+    for (const auto base : {left, right}) {
+        CHECK(reg[base + 0xa10] == 2796202 && reg[base + 0xa14] == 2796202);
+        CHECK(reg[base + 0xa40] == ((2880u << 16) | 2560u));
+        CHECK(reg[base + 0xa48] == ((2160u << 16) | 1920u));
+    }
+    CHECK(scale(true, ubwc.total_bytes) && st.dpuUbwcActive);
+    vsync();
+    CHECK(reg[right + SHENG_DPU_SSPP_SRC0_ADDR] == va + ubwc.pixel_offset);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC2_ADDR] == va);
+    CHECK(dpDpuFlipLocked(&st, va, 15360, 3840, 2160, false, nullptr));
+    vsync();
+    CHECK(!starved() && !st.scaled && live.fetch == 0x30 && live.lm4 == 0x22 && live.lm5 == 0x22);
+    CHECK(scale(false, 58982400));
+    vsync();
+    CHECK(reg[panelFetch] == (3u << 16));
+}
+
 int main() {
     const ShengDpTiming single = timingOf(2560, 1440, 241500), dual = timingOf(3840, 2160, 594000);
     IOLock lock = {};
@@ -211,7 +249,8 @@ int main() {
         };
         // A dock's HDMI, a 4K monitor on one cable, the dock again.
         start(single); dpDpuStopLocked(&st);
-        start(dual); dpDpuStopLocked(&st);
+        start(dual); scaledFlips(st); dpDpuStopLocked(&st);
+        CHECK(!st.scaled && !st.snap.scaler_width && !st.snap.scaler_height);
         if (latchStopped) CHECK(!live.merge && !live.lm4 && !live.lm5);
         start(single); dpDpuStopLocked(&st);
         // The same without a stop in between, as with a resolution change or merged plug events.

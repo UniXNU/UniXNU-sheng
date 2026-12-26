@@ -334,7 +334,10 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
         }
     }
     const bool allowDma45 = !(&sheng_dp_dpu_is_active && sheng_dp_dpu_is_active());
-    return sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, allowDma45, true, plan);
+    if (!sm8550_dpu9::rm::allocate(st.topo, active, geom, video, caps, allowDma45, true, plan)) return false;
+    // VIG2/3 are reserved for source-split external scaling while DP owns CTL1.
+    // Multi-layer boot configurations opt out of external scaling.
+    return allowDma45 || count > 1u || !(plan.pipeMask & 0xcu);
 }
 
 static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,

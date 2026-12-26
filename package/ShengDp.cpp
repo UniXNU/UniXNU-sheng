@@ -34,7 +34,7 @@ void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
 uint32_t sheng_ext_vblank_count(void) __attribute__((weak_import));
 uint32_t sheng_ext_underrun_count(void) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
-void sheng_ext_display_stats(uint32_t out[12]) __attribute__((weak_import));
+void sheng_ext_display_stats(uint32_t out[18]) __attribute__((weak_import));
 bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));
 void sheng_battery_pan_reenable(void) __attribute__((weak_import));
@@ -93,6 +93,7 @@ struct ShengDpState {
     bool phyPowered;
     bool dpuActive;
     bool dpuDual;
+    bool scaled;
     bool dpuUbwcActive;
     volatile uint32_t dpuActiveFlag;
     volatile uint32_t dpActiveFlag;
@@ -1007,7 +1008,8 @@ void dpDpuResetUbwcPipe(uintptr_t m, uint32_t dmaBase) {
 }
 
 void dpDpuObserveUbwcErrors(ShengDpState *st, uintptr_t m) {
-    const uint32_t bases[2] = {SHENG_DPU_DMA4, SHENG_DPU_DMA5};
+    const uint32_t bases[2] = {st->scaled ? SHENG_HIDPI_VIG2 : SHENG_DPU_DMA4,
+                               st->scaled ? SHENG_HIDPI_VIG3 : SHENG_DPU_DMA5};
     const unsigned count = st->dpuDual ? 2u : 1u;
     for (unsigned i = 0; i < count; ++i) {
         const uint32_t err = rd32(m, bases[i] + SHENG_DPU_SSPP_UBWC_ERROR_STATUS);
@@ -1055,6 +1057,39 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t 
     wr32(m, dmaBase + 0x330u, clkCtrl);     // SSPP_CLK_CTRL (DPU 9.0 DMA block ends at +0x344)
 }
 
+// QSEED 3.2 (SM8550), 8-bit RGB bilinear, no LUT or directional filtering.
+// Use the regular SSPP for source crop and the scaler for the per-pipe ratio.
+void dpScalePipe(uintptr_t m, uint32_t base, const ShengScalePlan &p) {
+    const uint32_t q = base + 0xa00u;
+    wr32(m, q + 0x90u, 0u);
+    wr32(m, q + 0x94u, 0u);
+    wr32(m, q + 0x98u, 0u);
+    wr32(m, q + 0x9cu, 0u);
+    wr32(m, q + 0x10u, p.dx);
+    wr32(m, q + 0x14u, p.dy);
+    wr32(m, q + 0x18u, p.dx);
+    wr32(m, q + 0x1cu, p.dy);
+    wr32(m, q + 0x20u, 0x02040204u);
+    wr32(m, q + 0x40u, p.src);
+    wr32(m, q + 0x44u, p.src);
+    wr32(m, q + 0x48u, p.dst);
+    wr32(m, q + 0x04u, (1u << 31) | (1u << 29) | (3u << 16) |
+                        (1u << 14) | (1u << 10) | 1u);
+}
+
+// Both halves are in global output coordinates, like the R1 source split.
+// One CTL flush switches both mixers, fetch masks and frame addresses together.
+void dpScaleRoute(uintptr_t m, bool scale) {
+    const uint32_t ctl = SHENG_DPU_CTL1;
+    const uint32_t layer = scale ? SHENG_HIDPI_LAYER : (1u << 24);
+    const uint32_t dma = scale ? 0u : 0x22u;
+    wr32(m, ctl + 0x010u, layer);
+    wr32(m, ctl + 0x024u, layer);
+    wr32(m, ctl + 0x0c8u, dma);
+    wr32(m, ctl + 0x0ccu, dma);
+    wr32(m, ctl + 0x0fcu, scale ? SHENG_HIDPI_FETCH : (3u << 4));
+}
+
 void dpDpuStopLocked(ShengDpState *st) {
     if (&sheng_ext_vblank_enable) sheng_ext_vblank_enable(false);
     if (!st->dpuActive || !st->mdss.va) {
@@ -1087,8 +1122,15 @@ void dpDpuStopLocked(ShengDpState *st) {
     wr32(m, SHENG_DPU_CTL1 + 0x110u, 1u);            // CTL_INTF_FLUSH (INTF_0)
     wr32(m, SHENG_DPU_CTL1 + 0x018u,
          SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
-         SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
+         SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL |
+         (st->scaled ? SHENG_HIDPI_FLUSH : 0u));
     wr32(m, SHENG_DPU_INTF0 + 0x25cu, 0x000f000fu); // unbind INTF_MUX
+    if (st->scaled) {
+        dpDpuResetUbwcPipe(m, SHENG_HIDPI_VIG2);
+        dpDpuResetUbwcPipe(m, SHENG_HIDPI_VIG3);
+        st->scaled = false;
+    }
+    st->snap.scaler_width = st->snap.scaler_height = 0;
     // Leave DMA4/DMA5 in clean linear defaults before releasing them back to ShengDpu9Backend.
     dpDpuResetUbwcPipe(m, SHENG_DPU_DMA4);
     if (st->dpuDual) dpDpuResetUbwcPipe(m, SHENG_DPU_DMA5);
@@ -1269,6 +1311,7 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
 
     st->dpuActive = true;
     st->dpuDual = dual;
+    st->scaled = false;
     st->dpuUbwcActive = false;
     st->dpuWidth = plan.width;
     st->dpuHeight = plan.height;
@@ -1287,13 +1330,24 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
 
 bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
                      uint32_t width, uint32_t height, bool solidBlack,
-                     const ShengDpUbwc *ubwc) {
+                     const ShengDpUbwc *ubwc, uint32_t sw = 0, uint32_t sh = 0, uint32_t bytes = 0) {
     if (st->systemSleeping || !st->dpuActive || !st->mdss.va) return false;
     const uintptr_t m = st->mdss.va;
     const uint32_t w = width ? width : st->dpuWidth;
     const uint32_t h = height ? height : st->dpuHeight;
     const bool dual = st->dpuDual;
     const uint32_t sliceL = dual ? (w / 2u) : w;
+    const bool scale = sw || sh;
+    ShengScalePlan p{};
+    if (scale) {
+        // CTL0 owns the internal panel. R2 allows scaling only in single-layer mode.
+        const uint32_t busy = rd32(m, SHENG_DPU_CTL1 - 0x1000u + 0xfcu);
+        if (!dual || solidBlack || w != st->dpuWidth || h != st->dpuHeight ||
+            !sheng_hidpi_plan(sw, sh, w, h, stride, bytes, iova, busy, &p)) {
+            ++st->snap.scaler_rejects;
+            return false;
+        }
+    }
     const bool wasUbwc = st->dpuUbwcActive;
     const bool wantUbwc = (!solidBlack && ubwc && ubwc->active != 0u);
 
@@ -1311,30 +1365,56 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
 
     ShengDpSsppFrameRegs regsL;
     ShengDpSsppFrameRegs regsR;
-    if (!sheng_dp_compute_sspp_frame(0u, 0u, sliceL, h, w, h, iova, stride,
+    const uint32_t srcW = scale ? sw : w, srcH = scale ? sh : h;
+    const uint32_t srcL = scale ? sw / 2u : sliceL;
+    if (!sheng_dp_compute_sspp_frame(0u, 0u, srcL, srcH, srcW, srcH, iova, stride,
                                      solidBlack ? 1 : 0, wantUbwc ? ubwc : nullptr,
                                      hbb, linFetch, &regsL)) {
         return false;
     }
-    if (dual && !sheng_dp_compute_sspp_frame(sliceL, sliceL, w - sliceL, h, w, h, iova, stride,
+    if (dual && !sheng_dp_compute_sspp_frame(srcL, sliceL, srcW - srcL, srcH, srcW, srcH, iova, stride,
                                              solidBlack ? 1 : 0, wantUbwc ? ubwc : nullptr,
                                              hbb, linFetch, &regsR)) {
         return false;
     }
 
-    const bool cleanLinear = (!wantUbwc && wasUbwc);
-    dpDpuWriteSsppFrame(m, SHENG_DPU_DMA4, regsL, cleanLinear);
-    if (wantUbwc && !wasUbwc) {
-        wr32(m, SHENG_DPU_DMA4 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
-    }
-    uint32_t flush = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
-    if (dual) {
-        dpDpuWriteSsppFrame(m, SHENG_DPU_DMA5, regsR, cleanLinear);
-        if (wantUbwc && !wasUbwc) {
-            wr32(m, SHENG_DPU_DMA5 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
+    const bool change = st->scaled != scale;
+    const bool cleanLinear = !wantUbwc && (wasUbwc || change);
+    uint32_t flush = SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
+    if (scale) {
+        if (change) {
+            // Clone R1 QoS and clock settings with an inert solid fill before the first commit.
+            dpDpuProgramSspp(st, SHENG_HIDPI_VIG2, 0, 0, sliceL, h, w, h, 0, 0, true);
+            dpDpuProgramSspp(st, SHENG_HIDPI_VIG3, sliceL, sliceL, sliceL, h, w, h, 0, 0, true);
         }
-        flush |= SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5;
+        regsL.out_size = regsR.out_size = p.dst;
+        dpDpuWriteSsppFrame(m, SHENG_HIDPI_VIG2, regsL, cleanLinear);
+        dpDpuWriteSsppFrame(m, SHENG_HIDPI_VIG3, regsR, cleanLinear);
+        dpScalePipe(m, SHENG_HIDPI_VIG2, p);
+        dpScalePipe(m, SHENG_HIDPI_VIG3, p);
+        flush |= SHENG_HIDPI_FLUSH | SHENG_DPU_FLUSH_LM5;
+        ++st->snap.scaler_flips;
+    } else {
+        dpDpuWriteSsppFrame(m, SHENG_DPU_DMA4, regsL, cleanLinear);
+        if (wantUbwc && !wasUbwc) {
+            wr32(m, SHENG_DPU_DMA4 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
+        }
+        flush |= SHENG_DPU_FLUSH_DMA4;
+        if (dual) {
+            dpDpuWriteSsppFrame(m, SHENG_DPU_DMA5, regsR, cleanLinear);
+            if (wantUbwc && !wasUbwc) {
+                wr32(m, SHENG_DPU_DMA5 + SHENG_DPU_SSPP_UBWC_ERROR_STATUS, SHENG_DPU_UBWC_ERR_CLEAR);
+            }
+            flush |= SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5;
+        }
     }
+    if (change) {
+        dpScaleRoute(m, scale);
+        flush |= SHENG_HIDPI_FLUSH | SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5;
+    }
+    st->scaled = scale;
+    st->snap.scaler_width = sw;
+    st->snap.scaler_height = sh;
     wr32(m, SHENG_DPU_CTL1 + 0x018u, flush);
     st->dpuIova = iova;
     st->dpuStride = wantUbwc ? ubwc->pixel_pitch : stride;
@@ -1889,13 +1969,19 @@ size_t sheng_dp_format_report(char *out, size_t capacity) {
     snap.pan_last_len = __atomic_load_n(&gPanLastLen, __ATOMIC_ACQUIRE);
     snap.pan_last_res = __atomic_load_n(&gPanLastRes, __ATOMIC_ACQUIRE);
     size_t pos = sheng_dp_format_status(out, capacity, &snap);
+    if (pos + 1u < capacity) {
+        const int n = snprintf(out + pos, capacity - pos, "hidpi r2b src=%ux%u scaled=%u busy_or_bad=%u\n",
+                               snap.scaler_width, snap.scaler_height, snap.scaler_flips, snap.scaler_rejects);
+        if (n > 0) pos += static_cast<size_t>(n) < capacity - pos ? static_cast<size_t>(n) : capacity - pos - 1;
+    }
     if (&sheng_ext_display_stats && pos + 1u < capacity) {
-        uint32_t e[12] = {};
+        uint32_t e[18] = {};
         sheng_ext_display_stats(e);
         if (e[0] || e[5] || e[6] || e[11]) {
             const int n = snprintf(out + pos, capacity - pos,
-                                   "ext conn=%u %ux%u@%u val=%u/%u(r%u) flip=%u/%u vsync=%u hp=%u\n",
-                                   e[0], e[1], e[2], e[3], e[5], e[6], e[7], e[8], e[9], e[10], e[11]);
+                                   "ext conn=%u %ux%u@%u val=%u/%u(r%u) flip=%u/%u vsync=%u hp=%u req=%ux%u->%ux%u dim=%ux%u\n",
+                                   e[0], e[1], e[2], e[3], e[5], e[6], e[7], e[8], e[9], e[10], e[11],
+                                   e[12], e[13], e[14], e[15], e[16], e[17]);
             if (n > 0) pos = (static_cast<size_t>(n) < capacity - pos) ? pos + static_cast<size_t>(n) : capacity - 1u;
         }
     }
@@ -2059,6 +2145,16 @@ bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint
     return ok;
 }
 
+bool sheng_dp_dpu_scale(uint32_t iova, uint32_t stride, uint32_t bytes,
+                       uint32_t sw, uint32_t sh, const struct ShengDpUbwc *ubwc) {
+    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !sw || !sh) return false;
+    IOLockLock(st->lock);
+    const bool ok = dpDpuFlipLocked(st, iova, stride, 3840u, 2160u, false, ubwc, sw, sh, bytes);
+    IOLockUnlock(st->lock);
+    return ok;
+}
+
 bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black) {
     return sheng_dp_dpu_flip_ubwc(iova, stride, width, height, solid_black, nullptr);
 }
@@ -2082,7 +2178,7 @@ uint32_t sheng_dp_dpu_frame_count(void) {
 bool sheng_dp_dpu_flush_pending(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !__atomic_load_n(&st->dpuActiveFlag, __ATOMIC_ACQUIRE) || !st->mdss.va) return false;
-    return (rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x018u) & (SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5)) != 0u;
+    return (rd32(st->mdss.va, SHENG_DPU_CTL1 + 0x018u) & (SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 | SHENG_HIDPI_FLUSH)) != 0u;
 }
 
 bool sheng_dp_dpu_is_active(void) {

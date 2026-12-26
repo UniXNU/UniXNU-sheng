@@ -82,7 +82,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active;
 
 IOService *sheng_external_display_allocate(void);
-void sheng_ext_display_stats(uint32_t out[12]);
+void sheng_ext_display_stats(uint32_t out[18]);
 }
 
 IOReturn shengExtSendAsyncResult(io_user_reference_t *reference, IOReturn result,
@@ -97,16 +97,17 @@ constexpr uint64_t kExtColorID       = 200;
 constexpr uint64_t kExtTimingBase    = 2000;
 
 // Dedicated SM8550 DPU SMMU slots 4..7 (slots 0..3 remain exclusively for internal DSI).
-// Each slot is 32 MiB (8192 x 4 KiB pages, matching ShengUfs NativeUfs.cpp kDpuSlotBytes).
+// R2 uses the 64 MiB SMMU window only for direct source frames, never for wire modes.
 constexpr unsigned kExtSmmuSlotBase = 4;
 constexpr unsigned kExtDirectSlots  = 3;    // slots 4, 5, 6 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot  = 7;    // slot 7 for solid-black / RGhA conversion scratch
 constexpr unsigned kExtMaxModes     = SHENG_DP_MAX_MODES;
+constexpr unsigned kExtSourcePages  = 16384; // 64 MiB (ShengUfs SmmuTakeover.h)
 constexpr unsigned kExtMaxPages     = 8192; // 32 MiB in 4 KiB pages (fits 3840x2160x4 = 33.18 MB)
 
 // [0]=conn [1]=w [2]=h [3]=hz [4]=timingId [5]=valOk [6]=valRej [7]=rejReason
 // [8]=flips [9]=retires [10]=vsync [11]=hotplugs
-static volatile uint32_t gExtStats[12];
+static volatile uint32_t gExtStats[18];
 static uint8_t *volatile gExtHalfLut = nullptr;
 
 inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
@@ -440,7 +441,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         pendingSlot = -1;
     }
 
-    int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
+    int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory, uint32_t sw, uint32_t sh) {
         if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
             return -1;
         }
@@ -452,6 +453,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                                     !native_dpu_ubwc_companion_matches(directSlots[k].anchorPhysical,
                                                                        directSlots[k].compMemory,
                                                                        directSlots[k].ubwc.active != 0u));
+                if (stale && (sw != activeWidth || sh != activeHeight) &&
+                    (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot)) return -1;
                 if (!stale) {
                     directSlots[k].used = directClock;
                     return static_cast<int>(k);
@@ -492,7 +495,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
 
         const IOByteCount memLen = memory->getLength();
-        if (!memLen || memLen > static_cast<IOByteCount>(kExtMaxPages) * 4096u) return -1;
+        if (!memLen || memLen > static_cast<IOByteCount>(kExtSourcePages) * 4096u) return -1;
         if (memory->prepare() != kIOReturnSuccess) return -1;
 
         IOByteCount seg0Len = 0;
@@ -505,14 +508,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
             if (native_dpu_retain_ubwc_companion(anchorPa, &compMem, &uTotal, &uOff, &uPitch, &uFlag)) {
                 IOMemoryDescriptor *checkMem = compMem ? compMem : memory;
-                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, activeWidth, activeHeight) &&
+                if (sheng_dp_ubwc_covers(uTotal, uOff, uPitch, uFlag, sw, sh) &&
                     checkMem->getLength() >= uTotal &&
-                    checkMem->getLength() <= static_cast<IOByteCount>(kExtMaxPages) * 4096u) {
+                    checkMem->getLength() <= static_cast<IOByteCount>(kExtSourcePages) * 4096u) {
                     ubwc = {static_cast<uint8_t>(1u), uOff, uPitch, uFlag, uTotal};
-                } else if (compMem) {
-                    compMem->complete();
-                    compMem->release();
-                    compMem = nullptr;
+                } else {
+                    if (compMem) {
+                        compMem->complete();
+                        compMem->release();
+                    }
+                    memory->complete();
+                    return -1;
                 }
             }
         }
@@ -520,7 +526,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         IOMemoryDescriptor *mapMem = compMem ? compMem : memory;
         const IOByteCount mapLen = mapMem->getLength();
         unsigned count = 0;
-        bool ok = (mapLen > 0 && mapLen <= static_cast<IOByteCount>(kExtMaxPages) * 4096u);
+        bool ok = (mapLen > 0 && mapLen <= static_cast<IOByteCount>(kExtSourcePages) * 4096u);
         for (IOByteCount off = 0; off < mapLen && ok; ) {
             IOByteCount segLen = 0;
             const addr64_t pa = mapMem->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
@@ -530,7 +536,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 break;
             }
             for (IOByteCount at = 0; at < segLen && off + at < mapLen; at += 4096u) {
-                if (count >= kExtMaxPages) { ok = false; break; }
+                if (count >= kExtSourcePages) { ok = false; break; }
                 pageList[count++] = pa + at;
             }
             off += segLen;
@@ -556,6 +562,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (&native_dpu_set_scanout_slot) native_dpu_set_scanout_slot(smmuSlot, anchorPa);
         return pick;
     }
+
+    bool canScale = false;
 
     bool publishEdidProperties() {
         ShengDpTiming raw[kExtMaxModes];
@@ -704,11 +712,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 !putString(transport, "Downstream", "DisplayPort")) break;
             if (!putNumber(source, "MaxSrcBufferWidth", 16384) ||
                 !putNumber(source, "MaxSrcBufferHeight", 16384) ||
-                !putNumber(source, "MaxSrcRectWidth", 8192) ||
-                !putNumber(source, "MaxSrcRectTotal", 0) ||
+                !putNumber(source, "MaxSrcRectWidth", canScale ? 5120u : 8192u) ||
+                !putNumber(source, "MaxSrcRectTotal", canScale ? SHENG_HIDPI_PIXELS : 0u) ||
                 !putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0)) break;
-            if (!putNumber(scaling, "RGBLayer_MinScaleFraction", 1) ||
-                !putNumber(scaling, "RGBLayer_MaxScale", 1)) break;
+            if (!putNumber(scaling, "RGBLayer_MinScaleFraction", canScale ? 2u : 1u) ||
+                !putNumber(scaling, "RGBLayer_MaxScale", canScale ? 2u : 1u)) break;
 
             done = setProperty("DisplayAttributes", attributes) &&
                    setProperty("Transport", transport) &&
@@ -953,14 +961,29 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
 
+        uint32_t src[4] = {}, dst[4] = {};
+        memcpy(src, bytes + kRequestRect0, sizeof(src));
+        memcpy(dst, bytes + kRequestRect1, sizeof(dst));
+        const uint32_t sw = src[2], sh = src[3];
+        const bool scaled = sw != activeWidth || sh != activeHeight;
+        if (dst[2] != activeWidth || dst[3] != activeHeight ||
+            (scaled && (!canScale || vsyncHz != 60u ||
+             !sheng_hidpi_size(sw, sh, activeWidth, activeHeight)))) {
+            finishTransfer(request);
+            return;
+        }
         if (extIsBgra(fmt, planes)) {
-            const int slotIdx = mapDirectSlot(surface, memory);
+            const int slotIdx = mapDirectSlot(surface, memory, sw, sh);
             if (slotIdx >= 0) {
                 const DirectSlot &ds = directSlots[slotIdx];
                 const ShengDpUbwc *u = ds.ubwc.active ? &ds.ubwc : nullptr;
                 const uint32_t effStride = u ? u->pixel_pitch : static_cast<uint32_t>(srcStride);
                 const uint32_t fcBefore = sheng_dp_dpu_frame_count();
-                if (sheng_dp_dpu_flip_ubwc(ds.iova, effStride, activeWidth, activeHeight, false, u)) {
+                const bool submitted = scaled ?
+                    sheng_dp_dpu_scale(ds.iova, effStride,
+                        u ? u->total_bytes : static_cast<uint32_t>(memory->getLength()), sw, sh, u) :
+                    sheng_dp_dpu_flip_ubwc(ds.iova, effStride, activeWidth, activeHeight, false, u);
+                if (submitted) {
                     transferred = true;
                     pendingSlot = slotIdx;
                     latchRequest = request;
@@ -976,6 +999,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                     return;
                 }
             }
+        }
+
+        // Never reinterpret a scaled frame as an output-sized scratch copy.
+        if (scaled || fmt == 0x26424741u) {
+            finishTransfer(request);
+            return;
         }
 
         // Scratch slot 7 fallback (RGhA half-float conversion or direct slot unavailable)
@@ -1127,12 +1156,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (source &&
             putNumber(source, "MaxSrcBufferWidth", 16384) &&
             putNumber(source, "MaxSrcBufferHeight", 16384) &&
-            putNumber(source, "MaxSrcRectWidth", 8192) &&
-            putNumber(source, "MaxSrcRectTotal", 0) &&
+            putNumber(source, "MaxSrcRectWidth", canScale ? 5120u : 8192u) &&
+            putNumber(source, "MaxSrcRectTotal", canScale ? SHENG_HIDPI_PIXELS : 0u) &&
             putNumber(source, "IOMFBMaxCompressedSizeInBytes", 0)) {
             setProperty("IOMFBMaxSrcPixels", source);
         }
-        if (scaling && putNumber(scaling, "RGBLayer_MinScaleFraction", 1) && putNumber(scaling, "RGBLayer_MaxScale", 1)) {
+        if (scaling && putNumber(scaling, "RGBLayer_MinScaleFraction", canScale ? 2u : 1u) && putNumber(scaling, "RGBLayer_MaxScale", canScale ? 2u : 1u)) {
             setProperty("IOMFBScalingLimits", scaling);
         }
         setProperty("SupportRelbufInfoCb", 1ULL, 32);
@@ -1152,7 +1181,7 @@ public:
         }
         OSSafeReleaseNULL(scratchBuf);
         if (pageList) {
-            IOFreeData(pageList, kExtMaxPages * sizeof(uint64_t));
+            IOFreeData(pageList, kExtSourcePages * sizeof(uint64_t));
             pageList = nullptr;
         }
         OSSafeReleaseNULL(childDisplay);
@@ -1201,6 +1230,11 @@ public:
                  u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
         setProperty("IOMFBUUID", uuidStr);
         setProperty("external", kOSBooleanTrue);
+        // WindowServer caches scaler limits before the first HPD event.
+        // Advertise the engine here. Validate the active timing again per swap.
+        unsigned layers = 1u;
+        PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers));
+        canScale = layers <= 1u;
         publishBaselineLimits();
 
         // Start unplugged until DP link training completes and triggers hotplug_notify(1).
@@ -1211,7 +1245,7 @@ public:
     bool start(IOService *provider) override {
         if (!IOMobileFramebufferLegacy::start(provider)) return false;
 
-        pageList = static_cast<uint64_t *>(IOMallocData(kExtMaxPages * sizeof(uint64_t)));
+        pageList = static_cast<uint64_t *>(IOMallocData(kExtSourcePages * sizeof(uint64_t)));
         if (!pageList) {
             IOMobileFramebufferLegacy::stop(provider);
             return false;
@@ -1383,13 +1417,18 @@ public:
                 !surfaces[1] && !surfaces[2] && !surfaces[3] &&
                 native_legacy_single_layer_state(word(kRequestMasks), word(kRequestMasks + 4), word(kRequestMasks + 8))) {
                 reason = 3;
-                bool rectsOk = true;
-                const unsigned rectOffsets[2] = {kRequestRect0, kRequestRect1};
-                for (unsigned off : rectOffsets) {
-                    uint32_t rect[4] = {};
-                    memcpy(rect, bytes + off, sizeof(rect));
-                    rectsOk = rectsOk && rect[0] == 0 && rect[1] == 0 && rect[2] == width && rect[3] == height;
-                }
+                const uint32_t sw = word(kRequestRect0 + 8), sh = word(kRequestRect0 + 12);
+                gExtStats[12] = sw;
+                gExtStats[13] = sh;
+                gExtStats[14] = word(kRequestRect1 + 8);
+                gExtStats[15] = word(kRequestRect1 + 12);
+                gExtStats[16] = word(kRequestDims);
+                gExtStats[17] = word(kRequestDims + 4);
+                const bool scaled = sw != width || sh != height;
+                const bool rectsOk = !word(kRequestRect0) && !word(kRequestRect0 + 4) &&
+                    !word(kRequestRect1) && !word(kRequestRect1 + 4) &&
+                    word(kRequestRect1 + 8) == width && word(kRequestRect1 + 12) == height &&
+                    (!scaled || (canScale && vsyncHz == 60u && sheng_hidpi_size(sw, sh, width, height)));
                 bool optsOk = true;
                 for (unsigned off = kRequestOptions; off <= kRequestOptions + 8; off += 4) {
                     optsOk = optsOk && word(off) == 0;
@@ -1402,11 +1441,13 @@ public:
                     const uint32_t planes = native_legacy_surface_planes(surface);
                     const uint64_t stride = native_legacy_surface_stride(surface);
                     const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
-                    if (native_legacy_surface_width(surface) >= width &&
-                        native_legacy_surface_height(surface) >= height &&
+                    if (native_legacy_surface_width(surface) >= sw &&
+                        native_legacy_surface_height(surface) >= sh &&
                         (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
-                        native_legacy_surface_bounds_bpp(width, height, bpp, stride,
+                        (!scaled || (extIsBgra(fmt, planes) && stride <= 0xffffu &&
+                                     memory->getLength() <= (64u << 20))) &&
+                        native_legacy_surface_bounds_bpp(sw, sh, bpp, stride,
                                                          native_legacy_surface_allocation(surface),
                                                          memory->getLength())) {
                         reason = 0;
@@ -1600,8 +1641,8 @@ extern "C" {
 IOService *sheng_external_display_allocate(void) {
     return new ShengExternalDisplay;
 }
-void sheng_ext_display_stats(uint32_t out[12]) {
+void sheng_ext_display_stats(uint32_t out[18]) {
     if (!out) return;
-    for (unsigned i = 0; i < 12u; ++i) out[i] = gExtStats[i];
+    for (unsigned i = 0; i < 18u; ++i) out[i] = gExtStats[i];
 }
 }
