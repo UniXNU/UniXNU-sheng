@@ -368,10 +368,16 @@ def detect_changes_and_invalidate(args):
         rm_file(XNU_INPUTS)
         rm_file(KERNEL_MACHO)
         rm_file(RUNTIME_INPUTS)
-        # 清理 out 构建树中缓存的板级源码快照与驱动静态库归档（保留 tree/.cache 与 tree/build/xnu 的 XNU .o 增量缓存）
+        # 清理 out 构建树中缓存的板级源码快照与驱动静态库归档（仅保留 xnu-work 与 xnu .o 增量缓存）
         tree_dir = OUT_ROOT / "tree"
-        for sub in ("drivers", "package", "hal"):
+        for sub in ("drivers", "package", "hal", "scripts"):
             rm_tree(tree_dir / sub)
+        tree_cache = tree_dir / ".cache"
+        if tree_cache.is_dir():
+            for item in tree_cache.iterdir():
+                if item.name == "xnu-work":
+                    continue
+                rm_tree(item)
         tree_build = tree_dir / "build"
         if tree_build.is_dir():
             keep_build_dirs = {"xnu", "sheng", "sheng-source-storage", "original-static-system-trust"}
@@ -379,6 +385,11 @@ def detect_changes_and_invalidate(args):
                 if item.name in keep_build_dirs:
                     continue
                 rm_tree(item)
+        # 清理本地驱动目录内可能残留的旧 build/out 静态库（严格保留 deps 上游源码缓存）
+        for drv_build in (DEVICE_DIR / "drivers").glob("*/build"):
+            rm_tree(drv_build)
+        for drv_out in (DEVICE_DIR / "drivers").glob("*/out"):
+            rm_tree(drv_out)
         # 同步清理可能残留在 out 顶层的组件归档 stamp
         for pattern in ("*inputs*.json", "kernel/.prelink-*"):
             for matched in OUT_ROOT.glob(pattern):
@@ -511,6 +522,13 @@ def main():
         cmd.append("--no-deps")
     if args.dry_run:
         cmd.append("--dry-run")
+
+    # 自动检测 unixnu release 是否支持 --local-module，强制优先使用本地 UniXNU-sheng/drivers/* 源码
+    help_out = run([sys.executable, str(UNIXNU_DIR / "unixnu"), "release", "--help"], capture=True, check=False).stdout
+    if "--local-module" in help_out and (DEVICE_DIR / "drivers").is_dir():
+        for drv_dir in sorted((DEVICE_DIR / "drivers").iterdir()):
+            if drv_dir.is_dir() and not drv_dir.name.startswith("."):
+                cmd.extend(["--local-module", f"driver:{drv_dir.name}={drv_dir}"])
 
     log(f"执行命令: {' '.join(cmd)}")
     sudo_keeper = SudoKeeper()
