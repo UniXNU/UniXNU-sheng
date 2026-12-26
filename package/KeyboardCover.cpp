@@ -346,6 +346,11 @@ public:
         submit(report, sizeof report);
 #endif
     }
+    // Physical cover presence for userspace detection (the HID device itself stays registered across detach so
+    // WindowServer never sees churn). Read-only diagnostic property; no driver behavior depends on it.
+    void setAttached(bool on) {
+        setProperty("ShengCoverAttached", on);
+    }
 
     IOWorkLoop *getWorkLoop() const override {return inputLoop;}
     OSString *newTransportString() const override {return OSString::withCString("I2C");}
@@ -467,6 +472,10 @@ extern "C" void sheng_keyboard_cover_input(IOService *device, const uint8_t *rep
 extern "C" void sheng_keyboard_cover_enable(IOService *device, bool enabled) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);
     if (cover) cover->setEnabled(enabled);
+}
+extern "C" void sheng_keyboard_cover_attached(IOService *device, bool attached) {
+    ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);
+    if (cover) cover->setAttached(attached);
 }
 extern "C" void sheng_keyboard_cover_tick(IOService *device) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);

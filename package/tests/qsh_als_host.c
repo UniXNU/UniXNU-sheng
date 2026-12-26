@@ -24,6 +24,7 @@ extern void sheng_als_notify_manual(int32_t nits_16_16);
 extern void sheng_als_notify_display(int active);
 
 static uint32_t gBootAls;
+static uint32_t gBootOrient;
 static uint64_t gNowMs;
 static QcomQrtr gQrtr;
 static uint8_t gLastTx[512];
@@ -47,6 +48,10 @@ int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
 {
     if (strcmp(name, "als") == 0 && max_arg == (int)sizeof(uint32_t)) {
         memcpy(ptr, &gBootAls, sizeof gBootAls);
+        return 1;
+    }
+    if (strcmp(name, "orient") == 0 && max_arg == (int)sizeof(uint32_t)) {
+        memcpy(ptr, &gBootOrient, sizeof gBootOrient);
         return 1;
     }
     return 0;
@@ -541,6 +546,8 @@ static void test_als_hid_core(void)
     CHECK(strcmp(u0, u2) != 0);
 }
 
+static void test_orientation(void);
+
 int main(void)
 {
     test_pb_edge_cases();
@@ -548,6 +555,254 @@ int main(void)
     test_controller_behavior();
     test_lifecycle();
     test_als_hid_core();
+    test_orientation();
     printf("PASS qsh_als: %u checks\n", gChecks);
     return 0;
+}
+
+
+static int gLastOrientDeg = -1;
+static int gLastOrientStage = 0;
+static unsigned gOrientPubCount;
+static int gDbgX, gDbgY, gDbgZ;
+static int gDbgSamples = -1, gDbgAccEn = -1;
+static unsigned gDbgCalls;
+
+void sheng_vkbd_publish_orient(int deg, int stage)
+{
+    gLastOrientDeg = deg;
+    gLastOrientStage = stage;
+    gOrientPubCount++;
+}
+
+void sheng_vkbd_set_orient_stage(int stage)
+{
+    gLastOrientStage = stage;
+}
+
+void sheng_vkbd_set_orient_debug(int x, int y, int z, int samples, int accEn)
+{
+    gDbgX = x;
+    gDbgY = y;
+    gDbgZ = z;
+    gDbgSamples = samples;
+    gDbgAccEn = accEn;
+    gDbgCalls++;
+}
+
+static uint32_t build_accel_floats_pb(uint8_t *out, size_t cap, QshSuid src, const float *vals, unsigned nfloats)
+{
+    uint8_t inner[64];
+    qshpb_writer iw, w;
+    size_t m1 = 0, m2 = 0;
+    qshpb_writer_init(&iw, inner, sizeof inner);
+    qshpb_put_bytes(&iw, 1u, (const uint8_t *)vals, nfloats * 4u);
+    qshpb_writer_init(&w, out, cap);
+    qshpb_submsg_begin(&w, 1u, &m1);
+    qshpb_put_fixed64(&w, 1u, src.low);
+    qshpb_put_fixed64(&w, 2u, src.high);
+    qshpb_submsg_end(&w, m1);
+    qshpb_submsg_begin(&w, 2u, &m2);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_bytes(&w, 3u, inner, iw.pos);
+    qshpb_submsg_end(&w, m2);
+    CHECK(iw.err == QSHPB_OK);
+    CHECK(w.err == QSHPB_OK);
+    return (uint32_t)w.pos;
+}
+
+static uint32_t build_accel_xyz_pb(uint8_t *out, size_t cap, QshSuid src, float x, float y, float z)
+{
+    const float xyz[3] = { x, y, z };
+    return build_accel_floats_pb(out, cap, src, xyz, 3u);
+}
+
+static uint32_t build_accel_batch_pb(uint8_t *out, size_t cap, QshSuid src, const float samples[][3], unsigned count)
+{
+    uint8_t inner[64];
+    float xyz[3];
+    qshpb_writer iw, w;
+    size_t m1 = 0, m2 = 0;
+    qshpb_writer_init(&w, out, cap);
+    qshpb_submsg_begin(&w, 1u, &m1);
+    qshpb_put_fixed64(&w, 1u, src.low);
+    qshpb_put_fixed64(&w, 2u, src.high);
+    qshpb_submsg_end(&w, m1);
+    for (unsigned i = 0; i < count; ++i) {
+        xyz[0] = samples[i][0];
+        xyz[1] = samples[i][1];
+        xyz[2] = samples[i][2];
+        qshpb_writer_init(&iw, inner, sizeof inner);
+        qshpb_put_bytes(&iw, 1u, (const uint8_t *)xyz, 12u);
+        qshpb_submsg_begin(&w, 2u, &m2);
+        qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+        qshpb_put_bytes(&w, 3u, inner, iw.pos);
+        qshpb_submsg_end(&w, m2);
+        CHECK(iw.err == QSHPB_OK);
+    }
+    CHECK(w.err == QSHPB_OK);
+    return (uint32_t)w.pos;
+}
+
+static void feed_accel(const QshSuid *acc, float x, float y, float z)
+{
+    uint8_t pb[256];
+    uint32_t n = build_accel_xyz_pb(pb, sizeof pb, *acc, x, y, z);
+    feed_ind_pb(5u, 0x10u, pb, n);
+}
+
+static void orient_session_begin(uint64_t nowStart, const QshSuid *acc)
+{
+    uint8_t pb[256];
+    gBootAls = 2u;
+    gBootOrient = 1u;
+    gNowMs = nowStart;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 5u, 0x10u, 0x10u);
+    uint32_t n = build_suid_event_pb(pb, sizeof pb, "accel", *acc);
+    feed_ind_pb(5u, 0x10u, pb, n);
+}
+
+static void test_orientation(void)
+{
+    uint8_t pb[256];
+    const QshSuid acc = {0x3333u, 0x4444u};
+    const QshSuid dev = {0x1111u, 0x2222u};
+
+    /* orient=0 keeps QRTR TX identical to legacy ALS (one ambient_light lookup) */
+    gBootAls = 2u; gBootOrient = 0u; gTxCount = 0; gNowMs = 1000u;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 5u, 0x10u, 0x10u);
+    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+
+    /* orient=1: ALS lookup + accel lookup only ("device_orient" is never requested) */
+    gBootOrient = 1u; gTxCount = 0; gOrientPubCount = 0; gLastOrientDeg = -1; gLastOrientStage = 0;
+    gDbgSamples = -1; gDbgAccEn = -1; gDbgCalls = 0;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 5u, 0x10u, 0x10u);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(gLastOrientStage == 10 && gDbgAccEn == 0 && gDbgSamples == 0);
+
+    /* A "device_orient" SUID response is ignored: no config request and no publish */
+    uint32_t n = build_suid_event_pb(pb, sizeof pb, "device_orient", dev);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 2u && gOrientPubCount == 0u);
+
+    /* "accel" SUID response enables the 10 Hz stream (sensor_cfg_ex) */
+    n = build_suid_event_pb(pb, sizeof pb, "accel", acc);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_SENSOR_CFG);
+    CHECK(gLastOrientStage == 21 && gDbgAccEn == 1);
+
+    /* m/s^2 input: y=+9.8 -> q1 (deg 90); first commit needs 400 ms or 5 consistent samples */
+    for (unsigned i = 0; i < 4u; ++i) {
+        gNowMs = 1000u + i * 100u;
+        feed_accel(&acc, 0.0f, 9.8f, 0.0f);
+    }
+    CHECK(gOrientPubCount == 0u);
+    gNowMs = 1400u;
+    feed_accel(&acc, 0.0f, 9.8f, 0.0f);
+    CHECK(gOrientPubCount == 1u && gLastOrientDeg == 90 && gLastOrientStage == 41);
+
+    /* debug properties refresh ~4 Hz (never on every event) */
+    gNowMs = 1700u;
+    feed_accel(&acc, 0.0f, 9.8f, 0.0f);
+    CHECK(gDbgSamples == 6 && gDbgAccEn == 1);
+    CHECK(gDbgX > -400 && gDbgX < 400 && gDbgY > 9000 && gDbgY < 10500 && gDbgZ > -400 && gDbgZ < 400);
+
+    /* same orientation does not republish */
+    gNowMs = 1800u;
+    feed_accel(&acc, 0.0f, 9.8f, 0.0f);
+    CHECK(gOrientPubCount == 1u);
+
+    /* change to q2 (+X, deg 180): filter settles equality first, then 350 ms dwell */
+    gNowMs = 2000u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);   /* tie -> q0 */
+    gNowMs = 2100u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);   /* q2 candidate starts */
+    gNowMs = 2200u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);
+    gNowMs = 2300u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);
+    gNowMs = 2400u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);   /* 300 ms -> not yet */
+    CHECK(gOrientPubCount == 1u);
+    gNowMs = 2500u; feed_accel(&acc, 9.8f, 0.0f, 0.0f);   /* 400 ms -> commit q2 */
+    CHECK(gOrientPubCount == 2u && gLastOrientDeg == 0 && gLastOrientStage == 41);
+
+    /* candidate q0 (-X): rejected magnitude and hysteresis samples must not reset the dwell timer */
+    gNowMs = 2600u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* filter passes through 0 -> rejected */
+    gNowMs = 2700u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* filtered magnitude still low -> rejected */
+    gNowMs = 2800u; feed_accel(&acc, -8.0f, 9.0f, 0.0f);  /* q1 but dom/oth < 1.96 -> rejected by hysteresis */
+    gNowMs = 2900u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* q1 candidate starts at 2900 */
+    gNowMs = 3000u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* 100 ms, count 2 */
+    gNowMs = 3100u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* 200 ms, count 3 */
+    gNowMs = 3200u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* 300 ms, count 4 -> not yet */
+    CHECK(gOrientPubCount == 2u);
+    gNowMs = 3300u; feed_accel(&acc, -9.8f, 0.0f, 0.0f);  /* 400 ms from 2900 -> commit q2 (deg 180) */
+    CHECK(gOrientPubCount == 3u && gLastOrientDeg == 180 && gLastOrientStage == 41);
+
+    /* flat deadzone (|z| > 8042) holds the committed orientation */
+    const unsigned pubBeforeFlat = gOrientPubCount;
+    for (unsigned i = 0; i < 10u; ++i) {
+        gNowMs = 3500u + i * 100u;
+        feed_accel(&acc, 0.0f, 0.0f, 9.8f);
+    }
+    CHECK(gOrientPubCount == pubBeforeFlat && gLastOrientDeg == 180);
+
+    /* g-unit session: 1.0f is auto-detected and scaled to milli-m/s^2 */
+    gOrientPubCount = 0; gLastOrientDeg = -1; gLastOrientStage = 0; gTxCount = 0;
+    gDbgSamples = -1; gDbgAccEn = -1; gDbgCalls = 0;
+    orient_session_begin(5000u, &acc);
+    CHECK(gTxCount == 3u);
+    for (unsigned i = 0; i < 4u; ++i) {
+        gNowMs = 5000u + i * 100u;
+        feed_accel(&acc, 0.0f, 1.0f, 0.0f);
+    }
+    CHECK(gOrientPubCount == 0u);
+    gNowMs = 5400u;
+    feed_accel(&acc, 0.0f, 1.0f, 0.0f);
+    CHECK(gOrientPubCount == 1u && gLastOrientDeg == 90 && gLastOrientStage == 41);
+    gNowMs = 5700u;
+    feed_accel(&acc, 0.0f, 1.0f, 0.0f);
+    CHECK(gDbgSamples == 6 && gDbgAccEn == 1);
+    CHECK(gDbgY > 9000 && gDbgY < 10500 && gDbgX > -400 && gDbgX < 400 && gDbgZ > -400 && gDbgZ < 400);
+
+    /* flat z=1g in g-units also holds */
+    const unsigned pubBeforeFlatG = gOrientPubCount;
+    for (unsigned i = 0; i < 10u; ++i) {
+        gNowMs = 5800u + i * 100u;
+        feed_accel(&acc, 0.0f, 0.0f, 1.0f);
+    }
+    CHECK(gOrientPubCount == pubBeforeFlatG && gLastOrientDeg == 90);
+
+    /* fresh session: 2 + 3 batched accel events in single indications; dwell fallback commits at 5 samples (clock fixed) */
+    gOrientPubCount = 0; gLastOrientDeg = -1; gLastOrientStage = 0; gTxCount = 0;
+    gNowMs = 8000u;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 5u, 0x10u, 0x10u);
+    n = build_suid_event_pb(pb, sizeof pb, "accel", acc);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    const float two[2][3] = { {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f} };
+    const float three[3][3] = { {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f} };
+    n = build_accel_batch_pb(pb, sizeof pb, acc, two, 2u);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gOrientPubCount == 0u);
+    n = build_accel_batch_pb(pb, sizeof pb, acc, three, 3u);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gOrientPubCount == 1u && gLastOrientDeg == 90 && gLastOrientStage == 41);
+
+    /* multi-sample payload: the first three floats of each event select the quadrant */
+    const float two_samples[6] = { 9.8f, 0.0f, 0.0f, 0.0f, 9.8f, 0.0f };
+    for (unsigned i = 0; i < 5u; ++i) {
+        gNowMs = 8100u + i * 100u;
+        n = build_accel_floats_pb(pb, sizeof pb, acc, two_samples, 6u);
+        feed_ind_pb(5u, 0x10u, pb, n);
+    }
+    CHECK(gOrientPubCount == 1u);
+    gNowMs = 8600u;
+    n = build_accel_floats_pb(pb, sizeof pb, acc, two_samples, 6u);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gOrientPubCount == 2u && gLastOrientDeg == 0);
+
+    gBootOrient = 0u;
 }

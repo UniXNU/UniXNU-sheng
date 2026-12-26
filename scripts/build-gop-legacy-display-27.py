@@ -205,6 +205,55 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+if MACOS:
+    # Route B1 Phase R0: advertise truthful (zero hardware transform) capabilities to macOS
+    # WindowServer so it performs 100% GPU rotation and submits native-resolution full-frame swaps.
+    # Patch only the build-local copy; the shared UniXNU checkout is never modified.
+    r0_text = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
+    r0_edits = [
+        (
+            '        OSDictionary *layers=OSDictionary::withCapacity(1);\n'
+            '        OSNumber *count=OSNumber::withNumber(1ULL,32);\n'
+            '        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);\n'
+            '        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);',
+            '        OSDictionary *layers=OSDictionary::withCapacity(2);\n'
+            '        OSNumber *count=OSNumber::withNumber(1ULL,32),*full=OSNumber::withNumber(1ULL,32);\n'
+            '        if(layers && count && full && layers->setObject("MaxNumLayers",count) && layers->setObject("FullFrameRequired",full))setProperty("IOMFBNumLayers",layers);\n'
+            '        OSSafeReleaseNULL(full);OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);',
+        ),
+        (
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);',
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(4);',
+        ),
+        (
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) || !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;',
+        ),
+        (
+            # GopFramebuffer mainline (UniXNU pin c24022f) publishes PreferredTimingElements and the digital output mode in this chain.
+            '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
+            '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&\n'
+            '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
+            '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);',
+            '            done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&\n'
+            '                 setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&\n'
+            '                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&\n'
+            '                 setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&\n'
+            '                 setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) && setProperty("IOMFBDisableFlip",kOSBooleanTrue);',
+        ),
+    ]
+    for old_s, new_s in r0_edits:
+        require(r0_text.count(old_s) == 1, f'R0 replacement anchor unique: {old_s[:60]}')
+        r0_text = r0_text.replace(old_s, new_s)
+    r0_dir = OUT / 'r0'
+    r0_dir.mkdir(exist_ok=True)
+    r0_cpp = r0_dir / 'NativeLegacyDisplay.cpp'
+    r0_cpp.write_text(r0_text)
+    r0_cmd = json.loads((OUT / 'compile-command.json').read_text())
+    r0_cmd = [str(r0_cpp) if a.endswith('NativeLegacyDisplay.cpp') else a for a in r0_cmd]
+    r0_cmd += ['-I', str(ROOT / 'drivers/GopFramebuffer')]
+    run(r0_cmd, cwd=json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))['directory'])
+    print('R0 display: NativeLegacyDisplay.o rebuilt with GPU-only rotation/full-frame capabilities')
 
 
 
@@ -487,13 +536,31 @@ while i < len(hid_command):
         keyboard_command.append(value)
     i += 1
 run(keyboard_command, cwd=r['directory'])
+VKBD_DIR = OUT / 'vkbd'
+VKBD_OBJ = VKBD_DIR / 'ShengVkbdDevice.o'
+if MACOS:
+    # Route B1 kernel virtual keyboard (ShengVkbdDevice), compiled with the pinned IOHIDFamily command.
+    VKBD_DIR.mkdir(exist_ok=True)
+    vkbd_command, i = [], 0
+    vkbd_source = str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp')
+    while i < len(hid_command):
+        value = hid_command[i]
+        if value == hid_source:
+            vkbd_command.append(vkbd_source)
+        elif value in ('-o', '-MF'):
+            vkbd_command += [value, str(VKBD_OBJ if value == '-o' else VKBD_DIR / 'ShengVkbdDevice.d')]
+            i += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            vkbd_command.append(value)
+        i += 1
+    run(vkbd_command, cwd=r['directory'])
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o'):
+for hid_object in ((SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', VKBD_OBJ) if MACOS else (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o')):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -545,6 +612,11 @@ hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
+if MACOS:
+    vkbd_late = VKBD_DIR / 'ShengVkbdDevice.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengVkbdDevice.cpp',
+         VKBD_OBJ, vkbd_late])
+    input_objects.append(vkbd_late)
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
@@ -1165,7 +1237,7 @@ archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
      OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
-sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
+sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'kits/sheng/ShengVkbdDevice.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
