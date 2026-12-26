@@ -356,10 +356,33 @@ def detect_changes_and_invalidate(args):
             p.unlink()
             log(f"  已失效: {p.relative_to(WORK_ROOT)}")
 
+    def rm_tree(p: Path):
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+            log(f"  已失效: {p.relative_to(WORK_ROOT)}")
+        elif p.is_dir():
+            shutil.rmtree(p)
+            log(f"  已清理目录缓存: {p.relative_to(WORK_ROOT)}")
+
     if "device" in changed or "unixnu" in changed:
         rm_file(XNU_INPUTS)
         rm_file(KERNEL_MACHO)
         rm_file(RUNTIME_INPUTS)
+        # 清理 out 构建树中缓存的板级源码快照与驱动静态库归档（保留 tree/.cache 与 tree/build/xnu 的 XNU .o 增量缓存）
+        tree_dir = OUT_ROOT / "tree"
+        for sub in ("drivers", "package", "hal"):
+            rm_tree(tree_dir / sub)
+        tree_build = tree_dir / "build"
+        if tree_build.is_dir():
+            keep_build_dirs = {"xnu", "sheng", "sheng-source-storage", "original-static-system-trust"}
+            for item in tree_build.iterdir():
+                if item.name in keep_build_dirs:
+                    continue
+                rm_tree(item)
+        # 同步清理可能残留在 out 顶层的组件归档 stamp
+        for pattern in ("*inputs*.json", "kernel/.prelink-*"):
+            for matched in OUT_ROOT.glob(pattern):
+                rm_tree(matched)
     if "nativemetal" in changed:
         rm_file(RUNTIME_INPUTS)
     if "uefi" in changed:
