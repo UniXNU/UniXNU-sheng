@@ -2,6 +2,7 @@
 """Fetch only the pinned sheng DTS include closure, then compile it."""
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,8 @@ import posixpath
 import re
 import subprocess
 import shutil
+import time
+import urllib.error
 import urllib.request
 
 COMMIT = '42f3b40c702abbc37c3a04c95af008cd283aeaf3'
@@ -19,10 +22,25 @@ BOARD = 'arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts'
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"\n]+)[>"]', re.M)
 
 
+def download(name):
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(BASE + name, timeout=30) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            if attempt == 2:
+                raise
+            if isinstance(error, urllib.error.HTTPError):
+                if error.code not in (408, 429, 500, 502, 503, 504):
+                    raise
+                error.close()
+            time.sleep(2 ** attempt)
+
+
 def fetch(name):
     destination = ROOT / name
     if not destination.exists() and not destination.is_symlink():
-        data = urllib.request.urlopen(BASE + name, timeout=30).read()
+        data = download(name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
     data = (os.readlink(destination).encode() if destination.is_symlink()
