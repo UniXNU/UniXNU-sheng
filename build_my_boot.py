@@ -370,6 +370,12 @@ def detect_changes_and_invalidate(args):
         rm_file(XNU_INPUTS)
         rm_file(KERNEL_MACHO)
         rm_file(RUNTIME_INPUTS)
+        # 清理蓝牙用户态构建缓存，确保 Type0.c / BlueTool 修改重新打进 runtime addon（保留 data.dbr 种子！）
+        # 注意：macOS 上 pathlib.glob 大小写敏感，目录可能叫 QcaBluetooth，故用 lower() 匹配；
+        # 仅命中 runtime 下含 bluetooth 的条目，data.dbr 种子不受影响
+        for bt_cache in OUT_ROOT.glob("runtime/*"):
+            if "bluetooth" in bt_cache.name.lower():
+                rm_tree(bt_cache)
         # 注意：不删除 tree/.cache（保护 mesa-venv / mesa-work / IONetworkingFamily 等离线缓存，杜绝联网报错）
         # runtime/inputs.json 可以安全失效：native-metal/mesa 构建目录已在下方 keep_build_dirs 白名单中，
         # 不会触发 Mesa 重编或 GPU 插件重联网，但能保证改动 hal/、蓝牙用户态、scripts/fp 等用户态组件时
