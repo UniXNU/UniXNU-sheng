@@ -3,16 +3,17 @@
 #define SHENG_CHARGE_AUTH_H
 #include <stdint.h>
 
-/* Xiaomi's PMIC GLINK authentication protocol, aligned 1:1 with
- * SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88) and xiaomi-mipps-auth.
- * The firmware owns PD/PPS contracts, charge pumps, current limits and thermal regulation. */
+/* Xiaomi's PMIC GLINK authentication protocol, aligned with the OS3.0 ADSP firmware
+ * property table (board properties shifted left vs. the legacy SharkyWoA table) and
+ * xiaomi-mipps-auth. The firmware owns PD/PPS contracts, charge pumps, current limits
+ * and thermal regulation. */
 #define SHENG_CHARGE_REQUEST_BYTES 52u
 enum {
-    ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
+    ChargeIdle, ChargeGaugeSelect, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
     ChargeAdapterId, ChargeVerified, ChargeReverse, ChargeCompensation, ChargePdMark,
-    ChargeDiagnostics, ChargeDone, ChargeFailed,
-    ChargeCheckPdVerified, ChargeCheckFastchg
+    ChargeVerifyProcess, ChargeFgFast, ChargeThermalClear, ChargeConstantCurrent,
+    ChargeDiagnostics, ChargeDone, ChargeFailed
 };
 enum {
     ChargeAdapterSvid, ChargePdo2, ChargeAdapterIdValue, ChargeApdoMax, ChargePowerMax,
@@ -32,9 +33,10 @@ typedef struct {
     uint32_t gauge_verified, adapter_verified, diagnostic_valid;
     int32_t diagnostic[ChargeDiagnosticCount];
     int32_t result, last_result, host_ready;
+    uint32_t unlock_mask;
+    int32_t unlock_last_err;
     uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
-    uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
-    uint64_t fg1_late_due_ms, pdo2_reprobe_due_ms;
+    uint8_t pd_pending, pd_auth_started, host_role_sent, adapter_step, usb_type, recheck_count, unlock_done;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 
