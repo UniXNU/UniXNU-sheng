@@ -369,8 +369,11 @@ def detect_changes_and_invalidate(args):
     if "device" in changed or "unixnu" in changed:
         rm_file(XNU_INPUTS)
         rm_file(KERNEL_MACHO)
+        rm_file(RUNTIME_INPUTS)
         # 注意：不删除 tree/.cache（保护 mesa-venv / mesa-work / IONetworkingFamily 等离线缓存，杜绝联网报错）
-        # 也不删除 runtime/inputs.json 与 native-metal/mesa 构建目录，避免无谓重编 GPU 插件
+        # runtime/inputs.json 可以安全失效：native-metal/mesa 构建目录已在下方 keep_build_dirs 白名单中，
+        # 不会触发 Mesa 重编或 GPU 插件重联网，但能保证改动 hal/、蓝牙用户态、scripts/fp 等用户态组件时
+        # build-boot-runtime.py 会重新打包 runtime 镜像，实现内核态 + 用户态全栈通吃
         tree_dir = OUT_ROOT / "tree"
         for sub in ("drivers", "package", "hal", "kits/sheng"):
             rm_tree(tree_dir / sub)
