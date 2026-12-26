@@ -559,6 +559,40 @@ static void test_phase3_ubwc_sspp_encoding(void)
 }
 
 // A dock whose HDMI output follows a new mode answers "no display" or "link not locked" for a moment. Only an answer that stays bad is a loss.
+static void test_hidpi_4k(void)
+{
+    struct ShengScalePlan p;
+    const uint32_t limit = 64u  <<  20, va = 0x90000000u;
+    CHECK(sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, 58982400, va, 3u << 16, &p));
+    CHECK(p.src == ((2880u << 16)|2560u) && p.dst == ((2160u << 16)|1920u));
+    CHECK(p.dx == 2796202u && p.dy == p.dx);
+    CHECK(SHENG_HIDPI_LAYER == 0x09000080u);
+    CHECK(SHENG_HIDPI_FETCH == 0xc0000u && SHENG_HIDPI_FLUSH == 0x40004u);
+    CHECK(sheng_hidpi_plan(4608, 2592, 3840, 2160, 18432, limit, va, 0, &p));
+    CHECK(sheng_hidpi_plan(3200, 1800, 3840, 2160, 12800, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(3840, 2160, 3840, 2160, 15360, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 2560, 1440, 20480, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 1u << 18, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 1u << 19, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit + 1, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, 58982399, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20479, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 0, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va + 1, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, 0xff000000u, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, 0, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20482, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 0, NULL));
+    CHECK(sheng_hidpi_plan(1920, 1080, 3840, 2160, 7680, limit, 0xfc000000u, 0, &p));
+    CHECK(!sheng_hidpi_size(1918, 1080, 3840, 2160));
+    CHECK(!sheng_hidpi_size(1920, 1079, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5119, 2880, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5122, 2880, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5120, 2881, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5120, 0, 3840, 2160));
+    CHECK(!sheng_hidpi_size(0xffffffffu, 0xffffffffu, 3840, 2160));
+}
+
 static void test_irq_settle_and_resume(void)
 {
     //                     count vec  lanes       align
@@ -617,6 +651,7 @@ int main(void)
     test_mux_planners();
     test_dpcd_and_edid();
     test_phase2_link_math_and_training();
+    test_hidpi_4k();
     test_phase3_dpu_pipeline_plan();
     test_phase3_ubwc_sspp_encoding();
     test_irq_settle_and_resume();

@@ -529,6 +529,7 @@ struct ShengDpStatusSnapshot {
     uint8_t  dpu_ubwc_active;
     uint32_t dpu_flips;
     uint32_t dpu_ubwc_flips;
+    uint32_t scaler_width, scaler_height, scaler_flips, scaler_rejects;
     uint32_t dpu_ubwc_errors;
     uint32_t dpu_ubwc_last_err;
     uint32_t dpu_frames;
@@ -1400,6 +1401,37 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
     out->ctl_flush_flip  = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL |
                            (dual ? (SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5) : 0u);
     return 1;
+}
+
+// R2: source-split VIG2/3 feed both mixers. Keep 4K60 as the physical timing.
+#define SHENG_HIDPI_PIXELS (5120u * 2880u)
+#define SHENG_HIDPI_FLUSH ((1u << 2) | (1u << 18))
+#define SHENG_HIDPI_FETCH (3u << 18)
+#define SHENG_HIDPI_LAYER ((1u << 24) | (2u << 6) | (2u << 26))
+#define SHENG_HIDPI_VIG2 (SHENG_DPU_VIG0 + 0x4000u)
+#define SHENG_HIDPI_VIG3 (SHENG_DPU_VIG0 + 0x6000u)
+
+static inline bool sheng_hidpi_size(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h) {
+    return w == 3840u && h == 2160u && sw >= w / 2u && sh >= h / 2u &&
+           sw <= 5120u && sh <= 2880u && !(sw & 1u) &&
+           (sw != w || sh != h);
+}
+
+struct ShengScalePlan {
+    uint32_t src, dst, dx, dy;
+};
+
+static inline bool sheng_hidpi_plan(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h,
+                                    uint32_t pitch, uint32_t bytes, uint32_t va,
+                                    uint32_t busy, struct ShengScalePlan *plan) {
+    if (!plan || !sheng_hidpi_size(sw, sh, w, h) || (busy & SHENG_HIDPI_FETCH) ||
+        !va || (va & 4095u) || bytes > (64u << 20) || (uint64_t)va + bytes > (1ull << 32) ||
+        pitch < sw * 4u || pitch > 0xffffu || (pitch & 3u) || sh > bytes / pitch) return false;
+    plan->src = (sh << 16) | (sw / 2u);
+    plan->dst = (h << 16) | (w / 2u);
+    plan->dx = (uint32_t)(((uint64_t)sw << 21) / w);
+    plan->dy = (uint32_t)(((uint64_t)sh << 21) / h);
+    return true;
 }
 
 static inline int sheng_dp_ubwc_covers(uint32_t total_bytes, uint32_t pixel_offset,
