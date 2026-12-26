@@ -210,6 +210,11 @@ limits = ["Boot-image assembly requires the selected firmware DTB and proprietar
 next_action = ["Capture firmware revision and memory reservations with the next image verification."]
 
 [[area.evidence]]
+kind = "source"
+reference = "scripts/fetch-sheng-dts.py"
+result = "Each uncached DTS source gets up to three attempts on transport errors or HTTP 408, 429, 500, 502, 503 and 504. Only a complete response enters the cache. A final failure identifies the source path and attempt number."
+
+[[area.evidence]]
 kind = "device"
 reference = "https://github.com/rponeawa/UniXNU-sheng/blob/9dc8a4143932caaade50c02cfe1323b5f9fa1965/reports/sheng-early-watchdog.json"
 command = "python3 scripts/prepare-sheng-watchdog-probe.py known-boot.img watchdog-probe.img --uefi ../uefi-sheng --fd SILICIUM_UEFI.fd --dtb sheng.dtb; fastboot -s SERIAL boot watchdog-probe.img"
@@ -2341,6 +2346,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-sheng-dts-fetch.py"
+result = "The offline checks cover recovery after a read timeout and HTTP 503, cache reuse, failed downloads, immediate failure on HTTP 404 and the source path in the final error."
 
 [[area.evidence]]
 kind = "source"
