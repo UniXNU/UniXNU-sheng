@@ -1571,6 +1571,11 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "board.toml changed only in adt.product.string (product-soc-name); the USB settings are untouched."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
+result = "The sheng-peek log uses VM_OBJECT_NULL when vm_fault_page returns no top page. The dyld pager changes leave USB code unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2329,6 +2334,11 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "board.toml changed only in adt.product.string (product-soc-name); payload and image settings are untouched."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/series"
+result = "dyld-pager-interrupted-peek.patch follows vmwait-dyld-pager-source-release.patch so the pager releases the source page before a neighbouring fault can end the request."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2745,6 +2755,11 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "Only the registry parent and two properties of the accelerator changed; the diagnostic rows are untouched."
 
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-dyld-pager-host.py"
+result = "The host test runs dyld_pager_peek and dyld_pager_data_request from the prepared XNU source with simulated faults and fixups. Cases include interrupted waits, busy pages and a missing top page."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -2839,6 +2854,11 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check (base and +9 shifted) against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Temporary workaround for deterministic dyld arm64e slice offset 0x120000 initial-page CS mismatch on macOS 27.3 (26C5035r) so fsck/launchd can spawn while root cause is investigated. Logs once; all other binaries and pages keep full enforcement. Host patch check PASS; pending CI and device verification."
+
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/dyld-pager-interrupted-peek.patch"
+result = "On 4 KiB kernels, a request for part of a 16 KiB fixup page propagates MACH_SEND_INTERRUPTED or KERN_ALREADY_WAITING when a neighbouring read is interrupted or busy, without reporting a slide error."
 
 [[area]]
 id = "video"
