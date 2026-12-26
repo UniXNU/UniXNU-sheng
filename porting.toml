@@ -1634,6 +1634,11 @@ revision = "03752e64881af734a1b95e0be012194d6e590186"
 command = "python3 scripts/check-sheng-dp-host.py"
 result = "With ShengUfs d9cdb02c and GopFramebuffer 082b3c8d, the compiled slot checks kept USB-C DP slots 4 through 7 separate from internal scanout and writeback slot 12. Both C and C++ DP core tests passed 302 checks."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
+result = "The sheng-peek log uses VM_OBJECT_NULL when vm_fault_page returns no top page. The dyld pager changes leave USB code unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2413,6 +2418,11 @@ revision = "03752e64881af734a1b95e0be012194d6e590186"
 command = "python3 scripts/check-dpu9-planar-host.py"
 result = "The 26C5035r fixture supplied seven distinct IOSurface bindings. Each null entry was rejected. The 24A446 fixture retained the zero and null fallbacks and did not select the video latch guard."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/series"
+result = "dyld-pager-interrupted-peek.patch follows vmwait-dyld-pager-source-release.patch so the pager releases the source page before a neighbouring fault can end the request."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2857,6 +2867,11 @@ revision = "03752e64881af734a1b95e0be012194d6e590186"
 command = "python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-log-formats.py"
 result = "The host rendered all 15 video counters in order, including maximum values, and checked the absent provider and output buffer boundary. All 174 IOLog calls used literal formats."
 
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-dyld-pager-host.py"
+result = "The host test runs dyld_pager_peek and dyld_pager_data_request from the prepared XNU source with simulated faults and fixups. Cases include interrupted waits, busy pages and a missing top page."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -2951,6 +2966,11 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check (base and +9 shifted) against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Temporary workaround for deterministic dyld arm64e slice offset 0x120000 initial-page CS mismatch on macOS 27.3 (26C5035r) so fsck/launchd can spawn while root cause is investigated. Logs once; all other binaries and pages keep full enforcement. Host patch check PASS; pending CI and device verification."
+
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/dyld-pager-interrupted-peek.patch"
+result = "On 4 KiB kernels, a request for part of a 16 KiB fixup page propagates MACH_SEND_INTERRUPTED or KERN_ALREADY_WAITING when a neighbouring read is interrupted or busy, without reporting a slide error."
 
 [[area]]
 id = "video"
