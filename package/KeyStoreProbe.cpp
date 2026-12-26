@@ -56,13 +56,17 @@ bool native_aks_state_enabled(void) {
     }
     return cached == 1;
 }
-// aks-sls=<n> overrides the reported lock state (default 0 = unlocked; 3 = MobileKeyBag's "no passcode").
+// aks-sls=<n> overrides the reported lock state (default 0 = unlocked; force 0 on macOS so sharingd/rapportd never hit "Unlock Mac").
 uint32_t native_aks_lock_state(void) {
     static int cached = -1;
     if (cached < 0) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        cached = 0;
+#else
         unsigned value = 0;
         if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = 0;
         cached = (int)value;
+#endif
     }
     return (uint32_t)cached;
 }
@@ -101,15 +105,11 @@ int native_aks_soft_screen_lock(void) {
     }
     return cached;
 }
-// Selector 43 (aks_ref_key_*) support: enabled by default on iPadOS, opt-in on macOS via aks-refkey=1.
+// Selector 43 (aks_ref_key_*) support: enabled by default on both iPadOS and macOS (disable via aks-refkey=0).
 int native_aks_ref_key_enabled(void) {
     static int cached = -2;
     if (cached == -2) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        int mode = 0;
-#else
         int mode = 1;
-#endif
         unsigned value = 0;
         if (PE_parse_boot_argn("aks-refkey", &value, sizeof(value)))
             mode = (value != 0) ? 1 : 0;
