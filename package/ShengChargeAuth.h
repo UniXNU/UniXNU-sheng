@@ -13,8 +13,7 @@ enum {
     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
     ChargeAdapterId, ChargeVerified, ChargeReverse, ChargeCompensation, ChargePdMark,
     ChargeVerifyProcess, ChargeFgFast, ChargeThermalClear, ChargeConstantCurrent,
-    ChargeDiagnostics, ChargeDone, ChargeFailed,
-    ChargeCheckPdVerified, ChargeCheckFastchg
+    ChargeDiagnostics, ChargeDone, ChargeFailed
 };
 enum {
     ChargeAdapterSvid, ChargePdo2, ChargeAdapterIdValue, ChargeApdoMax, ChargePowerMax,
@@ -34,11 +33,10 @@ typedef struct {
     uint32_t gauge_verified, adapter_verified, diagnostic_valid;
     int32_t diagnostic[ChargeDiagnosticCount];
     int32_t result, last_result, host_ready;
-    uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
-    uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
-    uint8_t host_role_sent;
     uint32_t unlock_mask;
-    uint64_t fg1_late_due_ms, pdo2_reprobe_due_ms;
+    int32_t unlock_last_err;
+    uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
+    uint8_t pd_pending, pd_auth_started, host_role_sent, adapter_step, usb_type, recheck_count, unlock_done;
     uint8_t challenge[32], expected[32];
 } ShengChargeAuth;
 
