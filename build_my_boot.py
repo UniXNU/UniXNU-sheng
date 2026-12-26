@@ -104,6 +104,8 @@ def build_isolated_env() -> dict:
     # 固定身份与密码（单系统不覆盖 UNIXNU_DATA_GIB，默认 210 GiB）
     env["UNIXNU_UNIQUE_CHIP_ID"] = UNIQUE_CHIP_ID
     env["UNIXNU_LAB_PASSWORD"] = LAB_PASSWORD
+    # 默认使用清华 PyPI 镜像，防止 mesa-venv 直连 pypi.org 触发 SSL EOF 错误
+    env.setdefault("PIP_INDEX_URL", "https://pypi.tuna.tsinghua.edu.cn/simple")
     # 1. 拉满 MacBook 全部 CPU 核心加速编译（覆盖原库默认的 JOBS=4）
     cpu_cores = str(os.cpu_count() or 8)
     env["JOBS"] = cpu_cores
@@ -367,30 +369,23 @@ def detect_changes_and_invalidate(args):
     if "device" in changed or "unixnu" in changed:
         rm_file(XNU_INPUTS)
         rm_file(KERNEL_MACHO)
-        rm_file(RUNTIME_INPUTS)
-        # 清理 out 构建树中缓存的板级源码快照与驱动静态库归档（仅保留 xnu-work 与 xnu .o 增量缓存）
+        # 注意：不删除 tree/.cache（保护 mesa-venv / mesa-work / IONetworkingFamily 等离线缓存，杜绝联网报错）
+        # 也不删除 runtime/inputs.json 与 native-metal/mesa 构建目录，避免无谓重编 GPU 插件
         tree_dir = OUT_ROOT / "tree"
-        for sub in ("drivers", "package", "hal", "scripts"):
+        for sub in ("drivers", "package", "hal", "kits/sheng"):
             rm_tree(tree_dir / sub)
-        tree_cache = tree_dir / ".cache"
-        if tree_cache.is_dir():
-            for item in tree_cache.iterdir():
-                if item.name == "xnu-work":
-                    continue
-                rm_tree(item)
         tree_build = tree_dir / "build"
         if tree_build.is_dir():
-            keep_build_dirs = {"xnu", "sheng", "sheng-source-storage", "original-static-system-trust"}
+            keep_build_dirs = {
+                "xnu", "sheng", "sheng-source-storage", "original-static-system-trust",
+                "mesa-compiler-host", "mesa-tu-macos27", "mesa-tu-macos27.cross",
+                "native-metal-plugin-macos27", "native-metal-air-seed-macos27", "native-metal-v2-work",
+            }
             for item in tree_build.iterdir():
                 if item.name in keep_build_dirs:
                     continue
                 rm_tree(item)
-        # 清理本地驱动目录内可能残留的旧 build/out 静态库（严格保留 deps 上游源码缓存）
-        for drv_build in (DEVICE_DIR / "drivers").glob("*/build"):
-            rm_tree(drv_build)
-        for drv_out in (DEVICE_DIR / "drivers").glob("*/out"):
-            rm_tree(drv_out)
-        # 同步清理可能残留在 out 顶层的组件归档 stamp
+        # 仅清理驱动编译生成的 raw .o 缓存，保留 drivers/*/out（避免重复运行 prepare.sh）与 deps
         for pattern in ("*inputs*.json", "kernel/.prelink-*"):
             for matched in OUT_ROOT.glob(pattern):
                 rm_tree(matched)
