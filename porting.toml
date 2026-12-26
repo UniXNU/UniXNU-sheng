@@ -212,7 +212,7 @@ next_action = ["Capture firmware revision and memory reservations with the next 
 [[area.evidence]]
 kind = "source"
 reference = "scripts/fetch-sheng-dts.py"
-result = "Each uncached DTS source gets up to three attempts on transport errors or HTTP 408, 429, 500, 502, 503 and 504. Only a complete response enters the cache."
+result = "Each uncached DTS source gets up to three attempts on transport errors or HTTP 408, 429, 500, 502, 503 and 504. Only a complete response enters the cache. A final failure identifies the source path and attempt number."
 
 [[area.evidence]]
 kind = "device"
@@ -2350,7 +2350,7 @@ next_action = ["Add captured host or device evidence when repeating a checkpoint
 [[area.evidence]]
 kind = "source"
 reference = "scripts/check-sheng-dts-fetch.py"
-result = "The offline checks cover recovery after a read timeout and HTTP 503, cache reuse, failed downloads and immediate failure on HTTP 404."
+result = "The offline checks cover recovery after a read timeout and HTTP 503, cache reuse, failed downloads, immediate failure on HTTP 404 and the source path in the final error."
 
 [[area.evidence]]
 kind = "source"

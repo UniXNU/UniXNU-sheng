@@ -43,15 +43,18 @@ class DtsFetchTest(unittest.TestCase):
     def test_exhausted_retries_leave_no_cache_entry(self):
         self.urlopen.side_effect = [URLError(TimeoutError()), ConnectionResetError(),
                                     http.client.IncompleteRead(b'partial')]
-        with self.assertRaises(http.client.IncompleteRead):
+        with self.assertRaises(http.client.IncompleteRead) as failure:
             dts.fetch(dts.BOARD)
+        self.assertIn(dts.BOARD, failure.exception.__notes__[0])
         self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
         self.assertFalse(self.path.exists())
 
     def test_missing_source_fails_immediately(self):
         self.urlopen.side_effect = HTTPError(self.url, 404, 'missing', {}, None)
-        with self.assertRaises(HTTPError):
+        with self.assertRaises(HTTPError) as failure:
             dts.fetch(dts.BOARD)
+        self.assertEqual(failure.exception.code, 404)
+        self.assertIn(dts.BOARD, failure.exception.__notes__[0])
         self.urlopen.assert_called_once()
         self.sleep.assert_not_called()
         self.assertFalse(self.path.exists())

@@ -23,18 +23,19 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"\n]+)[>"]', re.M)
 
 
 def download(name):
-    for attempt in range(3):
+    attempts = 3
+    for attempt in range(1, attempts + 1):
         try:
             with urllib.request.urlopen(BASE + name, timeout=30) as response:
                 return response.read()
         except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
-            if attempt == 2:
+            http_error = isinstance(error, urllib.error.HTTPError)
+            if attempt == attempts or (http_error and error.code not in (408, 429, 500, 502, 503, 504)):
+                error.add_note(f'DTS source {name} (attempt {attempt} of {attempts})')
                 raise
-            if isinstance(error, urllib.error.HTTPError):
-                if error.code not in (408, 429, 500, 502, 503, 504):
-                    raise
+            if http_error:
                 error.close()
-            time.sleep(2 ** attempt)
+            time.sleep(2 ** (attempt - 1))
 
 
 def fetch(name):
