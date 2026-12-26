@@ -1786,7 +1786,7 @@ index d3cd6e8..a8ba8cf 100644
 +		memcpy(&first8, buffer, sizeof(first8));
 +		printf("sheng-peek[%d]: off=0x%llx tainted=%d first8=0x%llx pnum=0x%x page_obj=%p top_obj=%p\n",
 +		    sheng_peek_logged, (unsigned long long)backing_offset, tainted, (unsigned long long)first8,
-+		    (unsigned int)VM_PAGE_GET_PHYS_PAGE(page), (void *)page_object, (void *)VM_PAGE_OBJECT(top_page));
++		    (unsigned int)VM_PAGE_GET_PHYS_PAGE(page), (void *)page_object, (void *)(top_page != VM_PAGE_NULL ? VM_PAGE_OBJECT(top_page) : VM_OBJECT_NULL));
 +		sheng_peek_logged++;
 +	}
 +	vm_page_wakeup_done(page_object, page);

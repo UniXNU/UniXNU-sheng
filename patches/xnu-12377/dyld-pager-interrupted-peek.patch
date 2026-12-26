@@ -1,0 +1,36 @@
+A signal during the read of a neighbouring source page no longer turns into SIGBUS.
+
+On a 4 KiB kernel the dyld pager reads the other parts of a 16 KiB fixup page with dyld_pager_peek.
+vm_fault_page returns VM_FAULT_INTERRUPTED there when the thread has a signal pending, and VM_FAULT_BUSY for a caller
+that must not wait. dyld_pager_peek reported both as errors of the page. It now returns MACH_SEND_INTERRUPTED and
+KERN_ALREADY_WAITING, as the source fault of the same request does, and the request ends with that result: the fault is
+taken again, or the prefetch skips the page. Errors of the file and bad signatures are reported as before.
+
+Must follow vmwait-dyld-pager-source-release.patch: the request may only end there once its source page is released.
+Not run on hardware.
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -1023,7 +1023,11 @@
+ 		if (vm_page_wait(local_fault.interruptible)) {
+ 			goto retry;
+ 		}
+-		return KERN_RESOURCE_SHORTAGE;
++		OS_FALLTHROUGH;
++	case VM_FAULT_INTERRUPTED:
++		return MACH_SEND_INTERRUPTED;
++	case VM_FAULT_BUSY:
++		return KERN_ALREADY_WAITING;
+ 	case VM_FAULT_SUCCESS_NO_VM_PAGE:
+ 		vm_object_paging_end(object);
+ 		vm_object_unlock(object);
+@@ -1368,6 +1372,10 @@
+ 					break;
+ 				}
+ 			}
++			if (retval == MACH_SEND_INTERRUPTED || retval == KERN_ALREADY_WAITING) {
++				/* Not a slide error: the source page is already released and the fault is taken again. */
++				goto done;
++			}
+ 			if (retval == KERN_SUCCESS) {
+ 				if (fixup_page((vm_offset_t)fixup_buffer, base_userVA, pager) != KERN_SUCCESS) {
+ 					retval = KERN_FAILURE;
