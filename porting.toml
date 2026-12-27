@@ -712,6 +712,13 @@ revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
 command = "python3 scripts/check-lid-clamshell-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
 result = "Backlight wake timer serialization under BacklightStateGuard, ALS notify ordering, blind-fallback/cycle-scoped wake frame gating (zero swapstat[10] shortcut and zero shared weak sheng_display_standby_mmio_ready symbol), bounded BL_EN/LSB/MSB retries, and abortable panel power with half-rail rollback/completion pass ASan/UBSan host tests (lid/backlight 111+24+19+17, panel power 222 C/C++ + 30 abort checks, 164 IOLog formats). Not run on hardware from this branch."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengDisplayStandby.cpp"
+revision = "a1622b05998251b495c1bd7f4837340d0676bd72"
+command = "python3 scripts/check-display-standby-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-log-formats.py"
+result = "Exported lock-free sheng_display_standby_mmio_ready() (gMmioReady + syncMmioReadyLocked checking system sleep, clocksGated, audit.mmio_ready, MDP CBCR running, and standby state) to satisfy GopFramebuffer NativeLegacyDisplay references caught by the v1.0.1 static arm64e.kernel link (CI run 52087865801). Host ASan/UBSan suites (display_standby 223x2, sheng_sleep 498+32, 174 IOLog formats) and real arm64e XNU TU compiles (XNU_TARGET_OS_OSX=1 and 0) pass. Not run on hardware."
+
 [[area]]
 id = "input"
 status = "implemented"
