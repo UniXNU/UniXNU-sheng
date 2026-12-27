@@ -273,15 +273,37 @@ def main():
     kb_agent = dict(Label='org.unixnu.touch-keyboard', RunAtLoad=True, ThrottleInterval=30,
                     LimitLoadToSessionType='Aqua',
                     ProgramArguments=['/Applications/Touch Keyboard.app/Contents/MacOS/TouchKeyboard'])
+    lsreg_cmd = (
+        'LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/'
+        'LaunchServices.framework/Support/lsregister\n'
+        '[ -x "$LSREG" ] || exit 0\n'
+        'for app in /Applications/*.app; do\n'
+        '  [ -d "$app/Contents/PlugIns" ] || continue\n'
+        '  for ext in "$app/Contents/PlugIns/"*.appex; do\n'
+        '    [ -d "$ext" ] || continue\n'
+        '    "$LSREG" -f -R "$app" >/dev/null 2>&1 || true\n'
+        '    break\n'
+        '  done\n'
+        'done\n'
+        'exit 0\n'
+    )
+    lsreg_daemon = dict(Label='org.unixnu.lsregister-extensions', RunAtLoad=True,
+                        ProgramArguments=['/bin/sh', '-c', 'sleep 4\n' + lsreg_cmd])
+    lsreg_agent = dict(Label='org.unixnu.lsregister-extensions.agent', RunAtLoad=True,
+                       LimitLoadToSessionType='Aqua',
+                       ProgramArguments=['/bin/sh', '-c', 'sleep 2\n' + lsreg_cmd])
     (daemons / 'org.unixnu.focus-pen.plist').write_bytes(plistlib.dumps(daemon))
+    (daemons / 'org.unixnu.lsregister-extensions.plist').write_bytes(plistlib.dumps(lsreg_daemon))
     (agents / 'org.unixnu.xiaomi-pen-status.plist').write_bytes(plistlib.dumps(agent))
     (agents / 'org.unixnu.touch-keyboard.plist').write_bytes(plistlib.dumps(kb_agent))
+    (agents / 'org.unixnu.lsregister-extensions.agent.plist').write_bytes(plistlib.dumps(lsreg_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
     sources = [ROOT / 'scripts/focus-pen.c', kb_source, cam_source, cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
-    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard', 'org.unixnu.camera']
+    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard',
+                   'org.unixnu.camera', 'org.unixnu.lsregister-extensions', 'org.unixnu.lsregister-extensions.agent']
     if live_activity_enabled:
         runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
     manifest = dict(
