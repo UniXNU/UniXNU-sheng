@@ -14,8 +14,8 @@
 
 
 ["userdata"]
-"first_lba" = 3094592
-"last_lba" = 64007162
+"first_lba" = 33598208
+"last_lba" = 64006911
 "lba_bytes" = 4096
 
 
@@ -217,6 +217,7 @@ ramdisk_max_bytes = 199229440
 
 ["package"]
 "unixnu" = "../UniXNU"
+"boot_partition_bytes" = 201326592
 
 ["package"."defconfig"]
 "macos-27.3-26C5035r" = "sheng_macos_defconfig"
@@ -369,8 +370,8 @@ ramdisk_max_bytes = 199229440
 "data_seed_tool" = "scripts/make-macos-data-seed.py"
 "skip_setup" = true
 # The persistent Data store sits below the 1 GiB log reserve at the end of userdata and must clear the root image
-# (16.4 GiB with OS, SystemOS, App and their .vroot tables). 215 GiB overlapped it by 36 MiB; 210 GiB leaves 5 GiB.
-"data_gib" = 210
+# The verified unixnu partition is exactly 116 GiB; Data is 96 GiB. Check actual root bytes and guard space.
+"data_gib" = 96
 # The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
 "boot_shims" = true
 # Mode B Stock Dolby DAP + CS35L43 HALO DSP audio server plug-in in /Library/Audio/Plug-Ins/HAL (Library/ files of addon).
@@ -420,4 +421,4 @@ ramdisk_max_bytes = 199229440
 
 ["os_overrides"."macos-27.3-26C5035r"."bootimg"]
 "template" = false
-"max_image_bytes" = 202375168
+"max_image_bytes" = 201326592

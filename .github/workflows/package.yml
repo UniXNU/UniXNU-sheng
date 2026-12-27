@@ -1,4 +1,4 @@
-name: package
+name: package Android + macOS
 
 # scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
 # and uefi-sheng checkouts beside it. Works zero-config on forks: uses public default
@@ -11,22 +11,22 @@ on:
       os:
         description: "OS profile of the images"
         type: choice
-        options: ["macos", "27", "26", "17"]
+        options: ["macos"]
         default: "macos"
       page_size:
         description: "CPU page size (16k/4k hybrid default for macos/27; 4k optional or required for 26/17)"
         type: choice
-        options: ["16k", "4k"]
+        options: ["16k"]
         default: "16k"
       ram:
         description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
         type: choice
-        options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        options: ["8gb"]
+        default: "8gb"
       unixnu_ref:
         description: "UniXNU core ref (empty: match this branch if it exists on UniXNU/UniXNU, else main)"
         type: string
-        default: ""
+        default: "1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb"
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
@@ -34,7 +34,7 @@ on:
       data_size_gib:
         description: "Optional Data partition size in GiB (empty: board.toml default)"
         type: string
-        default: ""
+        default: "96"
       unique_chip_id:
         description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else default 00000001)"
         type: string
@@ -83,8 +83,8 @@ jobs:
               echo "main"
             fi
           }
-          UNIXNU_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_UNIXNU_REF")
-          NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          UNIXNU_REF="1fdfbc52d9d3aa72e29ac7ff686a02887d22c1eb"
+          NATIVEMETAL_REF="100be55dc19f8387753a0dee00e3eee9fc9fedf5"
           EFFECTIVE_PAGE="$PAGE_INPUT"
           case "$OS_INPUT" in
             macos)
@@ -141,6 +141,10 @@ jobs:
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
 
       - name: select Xcode
         run: |
@@ -206,6 +210,20 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: prepare reviewed Android/macOS layout
+        working-directory: device
+        env:
+          INPUT_OS: ${{ inputs.os }}
+          INPUT_RAM: ${{ inputs.ram }}
+          INPUT_PAGE: ${{ inputs.page_size }}
+          INPUT_DATA: ${{ inputs.data_size_gib }}
+        run: |
+          test "$INPUT_OS" = macos
+          test "$INPUT_RAM" = 8gb
+          test "$INPUT_PAGE" = 16k
+          test "$INPUT_DATA" = 96
+          python3 scripts/prepare-sheng-dualboot.py
+
       - name: platform seed
         id: seed-key
         env:
@@ -230,7 +248,7 @@ jobs:
           seed = sys.argv[1].lower()
           with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               out.write('seed=' + seed + '\n')
-              out.write('key=data-seed-v3-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
+              out.write('key=data-seed-sheng-dual96-v1-' + hashlib.sha256(seed.encode()).hexdigest()[:16] + '\n')
           PY
 
       - uses: actions/cache@v4
@@ -306,6 +324,24 @@ jobs:
           fi
           scripts/package.sh "${args[@]}"
 
+      - name: stream authenticated first-install root image
+        working-directory: UniXNU
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 ../device/scripts/build-sheng-root.py --core . --device ../device
+
+      - name: first-install root image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: root-macos-16k-8gb
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.img.zst
+            ${{ steps.refs.outputs.work_dir }}/userdata/userdata-root.json
+            ${{ steps.refs.outputs.work_dir }}/userdata/root-verification.json
+
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
         with:
@@ -335,3 +371,4 @@ jobs:
             ${{ steps.refs.outputs.work_dir }}/payload/payload.img
             ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
             ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+            device/sheng-dualboot-build.json
