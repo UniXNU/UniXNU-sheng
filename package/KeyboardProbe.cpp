@@ -54,6 +54,7 @@ extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
+extern "C" void sheng_keyboard_cover_attached(IOService *, bool);
 extern "C" void sheng_keyboard_cover_tick(IOService *);
 extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
 extern "C" void sheng_battery_keyboard_attached(int) __attribute__((weak_import));
@@ -581,8 +582,12 @@ void attachCover() {
     kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
     kb->service.statePending = true;
     if (!kb->hid) kb->hid = createHid();
-    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
-    else bump(8, 1 << 24);
+    if (kb->hid) {
+        sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+        sheng_keyboard_cover_attached(kb->hid, true);
+    } else {
+        bump(8, 1 << 24);
+    }
     kb->service.keepalive = now;
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;
@@ -596,7 +601,10 @@ void detachCover() {
     kb->service.statePending = false;
     endRound("detach");               // a token still owed to the round is dropped when it comes
     releaseInputs();
-    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);
+    if (kb->hid) {
+        sheng_keyboard_cover_enable(kb->hid, false);
+        sheng_keyboard_cover_attached(kb->hid, false);
+    }
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);
     // Keep kb->hid persistent across cover detach/re-attach so WindowServer/systemsettingsagent never churns.
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~0xff;
@@ -634,7 +642,10 @@ void resumeCover() {
     kb->lastInputMs = now;
     kb->service.statePending = true;
     kb->service.keepalive = now;
-    if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+    if (kb->hid) {
+        sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
+        sheng_keyboard_cover_attached(kb->hid, true);
+    }
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~2;
 }

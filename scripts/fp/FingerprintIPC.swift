@@ -25,10 +25,10 @@ func fpRead(_ fd: Int32) throws -> Data {
     while data.count < 16384 {
         let n = Darwin.read(fd, &byte, 1)
         if n < 0 && errno == EINTR { continue }
-        guard n == 1 else { throw FPIPCError(message: "指纹服务响应中断或超时") }
+        guard n == 1 else { throw FPIPCError(message: "Fingerprint service response interrupted or timed out") }
         if byte == 10 { return data }; data.append(byte)
     }
-    throw FPIPCError(message: "指纹服务消息过大")
+    throw FPIPCError(message: "Fingerprint service message too large")
 }
 func fpWrite(_ fd: Int32, _ data: Data) throws {
     var framed = data; framed.append(10)
@@ -37,19 +37,19 @@ func fpWrite(_ fd: Int32, _ data: Data) throws {
         while offset < bytes.count {
             let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
             if n < 0 && errno == EINTR { continue }
-            guard n > 0 else { throw FPIPCError(message: "无法写入指纹服务") }; offset += n
+            guard n > 0 else { throw FPIPCError(message: "Failed to write to fingerprint service") }; offset += n
         }
     }
 }
 func fpRequest(_ arguments: [String]) throws -> String {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { throw FPIPCError(message: "无法连接指纹系统服务") }
+    guard fd >= 0 else { throw FPIPCError(message: "Unable to connect to fingerprint service") }
     defer { close(fd) }; fpTimeout(fd)
     var a = fpAddress()
     let rc = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-    guard rc == 0 else { throw FPIPCError(message: "指纹系统服务未启动，请检查系统构建和 launchd 服务") }
+    guard rc == 0 else { throw FPIPCError(message: "Fingerprint service is not running. Check the build and launchd service.") }
     var peer: uid_t = 0, group: gid_t = 0
-    guard getpeereid(fd, &peer, &group) == 0, peer == 0 else { throw FPIPCError(message: "不可信的指纹服务") }
+    guard getpeereid(fd, &peer, &group) == 0, peer == 0 else { throw FPIPCError(message: "Untrusted fingerprint service") }
     try fpWrite(fd, JSONSerialization.data(withJSONObject: arguments))
     return try fpReceiveResult(fd)
 }
@@ -60,7 +60,7 @@ func fpReceiveResult(_ fd:Int32) throws -> String {
         let response = try JSONSerialization.jsonObject(with: fpRead(fd)) as? [String: Any]
         if response?["activity"] as? Bool == true { continue }
         if let error = response?["error"] as? String { throw FPIPCError(message: error) }
-        guard let result = response?["result"] as? String else { throw FPIPCError(message: "无效的指纹服务响应") }
+        guard let result = response?["result"] as? String else { throw FPIPCError(message: "Invalid fingerprint service response") }
         return result
     }
 }
@@ -87,7 +87,7 @@ func fpServe() throws -> Never {
                 var uid: uid_t = 0, gid: gid_t = 0
                 guard getpeereid(client, &uid, &gid) == 0, uid >= 500 else { throw FPIPCError(message: "Local user required") }
                 guard let args = try JSONSerialization.jsonObject(with: fpRead(client)) as? [String], args.count >= 3, args.count <= 7,
-                      ["list","enroll","delete","rename","enable","disable"].contains(args[0]),
+                      ["list","enroll","delete","rename","enable","disable","enable-lockscreen","disable-lockscreen"].contains(args[0]),
                       args[1] == "--request", UUID(uuidString: args[2]) != nil,
                       args.dropFirst(3).allSatisfy({ $0.utf8.count <= 320 }),
                       !args.contains("--uid") else { throw FPIPCError(message: "Invalid request") }

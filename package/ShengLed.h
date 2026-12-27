@@ -99,12 +99,12 @@ struct sheng_led_pwm_cfg {
     uint64_t actual_period_ns;
 };
 
-static inline bool sheng_led_should_light(uint32_t mode, uint32_t mic_active, uint32_t sleeping)
+static inline bool sheng_led_should_light(uint32_t mode, uint32_t camera_active, uint32_t sleeping)
 {
     if (sleeping != 0u) return false;
     if (mode == 1u) return false;   // SHENG_LED_MODE_OFF
     if (mode == 2u) return true;    // SHENG_LED_MODE_ON
-    return mic_active != 0u;        // SHENG_LED_MODE_AUTO (0 or unknown defaults to auto)
+    return camera_active != 0u;     // SHENG_LED_MODE_AUTO (0 or unknown defaults to auto)
 }
 
 static inline bool sheng_led_lpg_id_valid(uint8_t type, uint8_t subtype)
