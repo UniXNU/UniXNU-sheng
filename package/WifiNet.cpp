@@ -994,11 +994,7 @@ static inline bool wifiM3Available() { return &nw_wifi_m3_request != nullptr && 
 //      back to M0 before radio on at wake.
 // sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state.
 extern "C" {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-volatile uint32_t sheng_wifi_sleep_off_enabled = 2u;
-#else
 volatile uint32_t sheng_wifi_sleep_off_enabled;
-#endif
 volatile uint32_t sheng_wifi_sleep_stats[6];
 }
 static bool gSleepRadioOff;
