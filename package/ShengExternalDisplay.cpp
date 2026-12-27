@@ -71,6 +71,9 @@ void native_dpu_set_scanout_slot(unsigned slot, uint64_t physical) __attribute__
 bool native_dpu_retain_ubwc_companion(uint64_t anchor_pa, IOMemoryDescriptor **out_comp,
                                       uint32_t *out_total_bytes, uint32_t *out_pixel_offset,
                                       uint32_t *out_pixel_pitch, uint32_t *out_flag_pitch) __attribute__((weak_import));
+bool native_dpu_query_ubwc_surface(uint64_t anchor_pa, uint32_t *out_total_bytes,
+                                   uint32_t *out_pixel_offset, uint32_t *out_pixel_pitch,
+                                   uint32_t *out_flag_pitch) __attribute__((weak_import));
 bool native_dpu_ubwc_companion_matches(uint64_t anchor_pa, const IOMemoryDescriptor *comp_desc,
                                        bool cur_active) __attribute__((weak_import));
 
@@ -221,6 +224,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     bool logicalPM;
     bool connected;
+    bool pendingDpuStop;
     bool transferred;
     bool kicking;
     bool rekick;
@@ -242,6 +246,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *vsyncFallbackTimer;
     IOTimerEventSource *fenceTimer;
     IOTimerEventSource *latchTimer;
+    IOTimerEventSource *stopRetryTimer;
     volatile uint64_t hwVblankAbs;
     volatile uint64_t hwVblankCont;
     volatile uint32_t hwVblankSeq;
@@ -374,6 +379,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             return true;
         }
         if (scratchIova) {
+            // Never unmap/replace scratch slot 7 while DPU hardware may still be fetching from it.
+            if (pendingDpuStop || sheng_dp_dpu_is_active()) return false;
             native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
             scratchIova = 0;
         }
@@ -440,6 +447,42 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         pendingSlot = -1;
     }
 
+    bool tryStopDpuAndReleaseSlots() {
+        if (sheng_dp_dpu_stop()) {
+            pendingDpuStop = false;
+            if (stopRetryTimer) stopRetryTimer->cancelTimeout();
+            releaseDirectSlots();
+            return true;
+        }
+        pendingDpuStop = true;
+        if (stopRetryTimer) stopRetryTimer->setTimeoutMS(100);
+        return false;
+    }
+
+    static void stopRetryFired(OSObject *owner, IOTimerEventSource *) {
+        auto *self = static_cast<ShengExternalDisplay *>(owner);
+        if (!self || !self->pendingDpuStop) return;
+        if (self->tryStopDpuAndReleaseSlots()) {
+            IOLog("sheng ext: deferred dpu stop completed\n");
+        }
+    }
+
+    bool directSlotMatchesUbwc(const DirectSlot &s) const {
+        if (&native_dpu_ubwc_companion_matches &&
+            !native_dpu_ubwc_companion_matches(s.anchorPhysical, s.compMemory, s.ubwc.active != 0u)) {
+            return false;
+        }
+        if (s.ubwc.active != 0u && &native_dpu_query_ubwc_surface) {
+            uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
+            if (!native_dpu_query_ubwc_surface(s.anchorPhysical, &uTotal, &uOff, &uPitch, &uFlag) ||
+                uTotal != s.ubwc.total_bytes || uOff != s.ubwc.pixel_offset ||
+                uPitch != s.ubwc.pixel_pitch || uFlag != s.ubwc.flag_pitch) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
         if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
             return -1;
@@ -448,21 +491,16 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         int pick = -1;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
-                const bool stale = (&native_dpu_ubwc_companion_matches &&
-                                    !native_dpu_ubwc_companion_matches(directSlots[k].anchorPhysical,
-                                                                       directSlots[k].compMemory,
-                                                                       directSlots[k].ubwc.active != 0u));
-                if (!stale) {
+                if (directSlotMatchesUbwc(directSlots[k])) {
                     directSlots[k].used = directClock;
                     return static_cast<int>(k);
                 }
                 if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) {
-                    // Wait until the live/pending slot retires before remapping to/from its UBWC4 companion.
-                    directSlots[k].used = directClock;
-                    return static_cast<int>(k);
+                    // Keep the live/pending stale slot pinned for retirement; skip it and map
+                    // current backing into another free/LRU slot.
+                    continue;
                 }
-                pick = static_cast<int>(k);
-                break;
+                if (pick < 0) pick = static_cast<int>(k);
             }
         }
         if (pick < 0) {
@@ -913,7 +951,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void kickOnce() {
-        if (!logicalPM || !connected || transferred) return;
+        if (!logicalPM || !connected || pendingDpuStop || transferred) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
         if (!dispClockReady()) {
@@ -975,6 +1013,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                     finishTransfer(request);
                     return;
                 }
+            } else if (&native_dpu_ubwc_ready && native_dpu_ubwc_ready() && &native_dpu_query_ubwc_surface &&
+                       memory->prepare() == kIOReturnSuccess) {
+                IOByteCount seg0Len = 0;
+                const addr64_t anchorPa = memory->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
+                memory->complete();
+                if (anchorPa && !(anchorPa & 0xfffu) &&
+                    native_dpu_query_ubwc_surface(anchorPa, nullptr, nullptr, nullptr, nullptr)) {
+                    // Never fall back to linear CPU scratch copy for a compressed UBWC surface.
+                    finishTransfer(request);
+                    return;
+                }
             }
         }
 
@@ -1021,15 +1070,30 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         finishTransfer(request);
     }
 
+    static void dpHotplugRetain(void *ctx) {
+        if (auto *self = static_cast<ShengExternalDisplay *>(ctx)) self->retain();
+    }
+
+    static void dpHotplugRelease(void *ctx) {
+        if (auto *self = static_cast<ShengExternalDisplay *>(ctx)) self->release();
+    }
+
     static void dpHotplugCallback(bool plug, void *ctx) {
         auto *self = static_cast<ShengExternalDisplay *>(ctx);
         if (!self) return;
+        const uint64_t token = sheng_dp_hotplug_token(ctx, plug);
+        if (!token) return;
         IOWorkLoop *loop = self->getWorkLoop();
         if (!loop) return;
-        loop->runAction([](OSObject *owner, void *a0, void *, void *, void *) -> IOReturn {
-            static_cast<ShengExternalDisplay *>(owner)->handleHotplugOnGate(a0 != nullptr);
+        loop->runAction([](OSObject *owner, void *a0, void *a1, void *, void *) -> IOReturn {
+            const bool wantPlug = (a0 != nullptr);
+            const uint64_t tok = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a1));
+            if (!sheng_dp_hotplug_current(owner, wantPlug, tok)) return kIOReturnSuccess;
+            static_cast<ShengExternalDisplay *>(owner)->handleHotplugOnGate(wantPlug);
             return kIOReturnSuccess;
-        }, self, reinterpret_cast<void *>(static_cast<uintptr_t>(plug ? 1u : 0u)));
+        }, self,
+        reinterpret_cast<void *>(static_cast<uintptr_t>(plug ? 1u : 0u)),
+        reinterpret_cast<void *>(static_cast<uintptr_t>(token)));
     }
 
     void announcePowered(bool on = true) {
@@ -1042,6 +1106,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
             if (connected) return;
+            if (pendingDpuStop && !tryStopDpuAndReleaseSlots()) {
+                IOLog("sheng ext: defer plug while previous dpu stop pending\n");
+                return;
+            }
             if (!dispClockReady()) {
                 IOLog("sheng ext: skip plug while display clocks sleeping\n");
                 return;
@@ -1105,8 +1173,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             }
             clearValidated();
             transferred = false;
-            sheng_dp_dpu_stop();
-            releaseDirectSlots();
+            if (!tryStopDpuAndReleaseSlots()) {
+                IOLog("sheng ext: dpu stop deferred on unplug (slots kept pinned)\n");
+            }
             IOLog("sheng ext: unplug\n");
             announcePowered(false);
             native_legacy_hotplug_notify(this, 0);
@@ -1144,13 +1213,28 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 public:
     void free() override {
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
-        sheng_dp_set_hotplug_cb(nullptr, nullptr);
-        releaseDirectSlots();
-        if (scratchIova && &native_ufs_dpu_map) {
-            native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
-            scratchIova = 0;
+        sheng_dp_clear_hotplug_cb(this);
+        bool dpuStopped = !pendingDpuStop && !sheng_dp_dpu_is_active();
+        if (!dpuStopped) {
+            dpuStopped = sheng_dp_dpu_stop() && !sheng_dp_dpu_is_active();
         }
-        OSSafeReleaseNULL(scratchBuf);
+        if (dpuStopped) {
+            pendingDpuStop = false;
+            releaseDirectSlots();
+            if (scratchIova && &native_ufs_dpu_map) {
+                native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
+                scratchIova = 0;
+            }
+            OSSafeReleaseNULL(scratchBuf);
+        } else {
+            // Hardware still owns DMA4/5 fetch addresses; keep SMMU mappings and backing pinned.
+            IOLog("sheng ext: free with dpu stop pending (retaining pinned backing)\n");
+            scratchIova = 0;
+            scratchBuf = nullptr;
+            for (unsigned k = 0; k < kExtDirectSlots; ++k) directSlots[k] = {};
+            shownSlot = -1;
+            pendingSlot = -1;
+        }
         if (pageList) {
             IOFreeData(pageList, kExtMaxPages * sizeof(uint64_t));
             pageList = nullptr;
@@ -1162,15 +1246,25 @@ public:
 
     void stop(IOService *provider) override {
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
-        sheng_dp_set_hotplug_cb(nullptr, nullptr);
+        sheng_dp_clear_hotplug_cb(this);
         if (IOWorkLoop *loop = getWorkLoop()) {
             if (vblankTimer) { vblankTimer->cancelTimeout(); loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
             if (vsyncFallbackTimer) { vsyncFallbackTimer->cancelTimeout(); loop->removeEventSource(vsyncFallbackTimer); OSSafeReleaseNULL(vsyncFallbackTimer); }
             if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
             if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
+            if (stopRetryTimer) { stopRetryTimer->cancelTimeout(); loop->removeEventSource(stopRetryTimer); OSSafeReleaseNULL(stopRetryTimer); }
         }
-        sheng_dp_dpu_stop();
-        releaseDirectSlots();
+        bool stopped = false;
+        for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+            if (sheng_dp_dpu_stop()) { stopped = true; break; }
+        }
+        if (stopped) {
+            pendingDpuStop = false;
+            releaseDirectSlots();
+        } else {
+            pendingDpuStop = true;
+            IOLog("sheng ext: dpu stop failed during stop (keeping slots pinned)\n");
+        }
         if (logicalPM) { PMstop(); logicalPM = false; }
         IOMobileFramebufferLegacy::stop(provider);
     }
@@ -1236,20 +1330,20 @@ public:
             vsyncFallbackTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fallbackVsyncFired);
             fenceTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fenceTimerFired);
             latchTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::latchTimerFired);
+            stopRetryTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::stopRetryFired);
             if (vblankTimer) loop->addEventSource(vblankTimer);
             if (vsyncFallbackTimer) loop->addEventSource(vsyncFallbackTimer);
             if (fenceTimer) loop->addEventSource(fenceTimer);
             if (latchTimer) loop->addEventSource(latchTimer);
+            if (stopRetryTimer) loop->addEventSource(stopRetryTimer);
         }
 
         if (&sheng_ext_vblank_register) {
             sheng_ext_vblank_register(&ShengExternalDisplay::extVblankIsr, this);
         }
-        sheng_dp_set_hotplug_cb(&ShengExternalDisplay::dpHotplugCallback, this);
-
-        if (sheng_dp_is_ready()) {
-            dpHotplugCallback(true, this);
-        }
+        sheng_dp_set_hotplug_cb_ex(&ShengExternalDisplay::dpHotplugCallback, this,
+                                   &ShengExternalDisplay::dpHotplugRetain,
+                                   &ShengExternalDisplay::dpHotplugRelease);
         IOLog("sheng ext: started pm=%u\n", logicalPM ? 1u : 0u);
         return true;
     }
@@ -1305,27 +1399,9 @@ public:
         const bool timingChanged = (idx != activeModeIdx) || (m.h_active != activeWidth) ||
                                    (m.v_active != activeHeight) || (m.refresh_hz != vsyncHz) ||
                                    (m.pixel_clock_khz != activeMode.pixel_clock_khz);
+        const uint32_t newHz = m.refresh_hz ? m.refresh_hz : 60u;
 
-        activeModeIdx  = idx;
-        activeMode     = m;
-        activeTimingID = timingID;
-        activeWidth    = m.h_active;
-        activeHeight   = m.v_active;
-        vsyncHz        = m.refresh_hz ? m.refresh_hz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
-
-        installBootDimensions(activeWidth, activeHeight);
-        setProperty("DisplayWidth", activeWidth, 32);
-        setProperty("DisplayHeight", activeHeight, 32);
-        setProperty("DPTimingModeId", activeTimingID, 32);
-        native_legacy_set_refresh_properties(this);
-
-        gExtStats[1] = activeWidth;
-        gExtStats[2] = activeHeight;
-        gExtStats[3] = vsyncHz;
-        gExtStats[4] = activeTimingID;
-
-        if (connected && timingChanged && dispClockReady()) {
+        if (connected && (timingChanged || pendingDpuStop) && dispClockReady()) {
             if (fenceTimer) fenceTimer->cancelTimeout();
             if (latchTimer) latchTimer->cancelTimeout();
             fenceFor = nullptr;
@@ -1347,13 +1423,41 @@ public:
             }
             clearValidated();
             transferred = false;
-            sheng_dp_dpu_stop();
-            releaseDirectSlots();
-            if (ensureScratch(activeWidth, activeHeight)) {
-                (void)sheng_dp_dpu_start(&activeMode, scratchIova, scratchStride, true);
-            } else {
-                (void)sheng_dp_dpu_start(&activeMode, 0u, activeWidth * 4u, true);
+            if (!tryStopDpuAndReleaseSlots()) {
+                IOLog("sheng ext: mode %ux%u@%u failed (dpu stop pending, slots kept pinned)\n",
+                      m.h_active, m.v_active, newHz);
+                return kIOReturnNotReady;
             }
+            const bool started = ensureScratch(m.h_active, m.v_active)
+                ? sheng_dp_dpu_start(&m, scratchIova, scratchStride, true)
+                : sheng_dp_dpu_start(&m, 0u, m.h_active * 4u, true);
+            if (!started) {
+                IOLog("sheng ext: mode %ux%u@%u failed (dpu start failed)\n",
+                      m.h_active, m.v_active, newHz);
+                return kIOReturnIOError;
+            }
+        }
+
+        activeModeIdx  = idx;
+        activeMode     = m;
+        activeTimingID = timingID;
+        activeWidth    = m.h_active;
+        activeHeight   = m.v_active;
+        vsyncHz        = newHz;
+        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+
+        installBootDimensions(activeWidth, activeHeight);
+        setProperty("DisplayWidth", activeWidth, 32);
+        setProperty("DisplayHeight", activeHeight, 32);
+        setProperty("DPTimingModeId", activeTimingID, 32);
+        native_legacy_set_refresh_properties(this);
+
+        gExtStats[1] = activeWidth;
+        gExtStats[2] = activeHeight;
+        gExtStats[3] = vsyncHz;
+        gExtStats[4] = activeTimingID;
+
+        if (connected && (timingChanged || pendingDpuStop) && dispClockReady()) {
             announcePowered(true);
             armFallbackVsync();
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);

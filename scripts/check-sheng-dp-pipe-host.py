@@ -21,11 +21,17 @@ def function(signature):
 
 
 types = [function(s) + ';' for s in ('struct MmioWin {', 'struct ShengDpState {')]
-code = [function(s) for s in ('void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
-                              'void dpDpuProgramSspp(', 'void dpDpuStopLocked(', 'void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
-                              'bool dpDpuFlipLocked(', 'void teardownDpLocked(', 'int dpSettleIrqLocked(',
-                              'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool sheng_dp_get_resume_mode(', 'bool sheng_dp_dpu_start(',
-                              'void sheng_dp_dpu_stop(')]
+code = [function(s) for s in ('bool waitMask(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
+                              'void dpDpuProgramSspp(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
+                              'bool dpDpuFlipLocked(', 'void notifyHotplugUnlocked(', 'bool teardownDpLocked(', 'int dpSettleIrqLocked(',
+                              'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool dpRunPendingTeardown(', 'size_t sheng_dp_format_report(',
+                              'bool sheng_dp_set_mode(', 'bool sheng_dp_hotplug_owner(',
+                              'uint64_t sheng_dp_hotplug_token(', 'bool sheng_dp_hotplug_current(',
+                              'void sheng_dp_set_hotplug_cb_ex(', 'void sheng_dp_set_hotplug_cb(',
+                              'void sheng_dp_clear_hotplug_cb(',
+                              'bool sheng_dp_get_resume_mode(', 'bool sheng_dp_dpu_start(',
+                              'bool sheng_dp_dpu_stop(', 'void sheng_dp_sleep_quiesce(',
+                              'void sheng_dp_sleep_wake(')]
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
     (out / 'sheng-dp-types.inc').write_text('\n\n'.join(types) + '\n')
