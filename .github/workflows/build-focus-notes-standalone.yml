@@ -12,17 +12,17 @@ on:
         type: boolean
         default: true
       runner:
-        description: "macOS runner"
+        description: "macOS runner (macos-15 has fast availability for standalone Focus Notes Universal builds)"
         type: choice
-        options: ["macos-26-intel", "macos-26"]
-        default: "macos-26-intel"
+        options: ["macos-15", "macos-14", "macos-26-intel", "macos-26"]
+        default: "macos-15"
 
 permissions:
   contents: write
 
 jobs:
   build-standalone:
-    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -33,9 +33,9 @@ jobs:
           if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
             XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
           else
-            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
-              XCODE_DEV="$LATEST_26/Contents/Developer"
+            LATEST_XCODE=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_XCODE" ] && [ -d "$LATEST_XCODE/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_XCODE/Contents/Developer"
             elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
               XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
             fi
@@ -163,34 +163,35 @@ jobs:
           TAG="focus-notes-v${APP_VER}"
           DIST="$RUNNER_TEMP/dist"
           cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
-          # Focus Notes Pro 2.0 — Standalone macOS (Universal) & iPadOS Edition
+          # Focus Notes Pro 2.0 — Standalone macOS (Universal), iPadOS & Android Tablet Edition
 
-          A **100% free, open-source, offline** GoodNotes/Noteshelf-class Pro handwriting, whiteboard, PDF, and meeting notebook built with native Apple frameworks (`AppKit`/`SwiftUI`, `PencilKit`, `PDFKit`, `Vision`, `AVFoundation`, `Speech`, `EventKit`, `AppIntents`). Zero subscriptions, zero telemetry, zero AI credit caps.
+          A **100% free, open-source, offline** GoodNotes/Noteshelf-class Pro handwriting, whiteboard, PDF, and meeting notebook built with native platform frameworks (`AppKit`/`SwiftUI`, `PencilKit`, `PDFKit`, `Vision`, `AVFoundation`, `Speech`, `EventKit`, `AppIntents` on Apple platforms; native Kotlin Hardware Stylus Canvas + `PdfRenderer`/`PdfDocument` on Android). Zero subscriptions, zero telemetry, zero AI credit caps.
 
           ## Downloads
           - **`Focus-Notes-Pro-2.0.0-macOS-Universal.dmg`** — Drag **Focus Notes.app** to `/Applications` (runs natively on **Apple Silicon**, **Intel Macs**, and **Xiaomi Pad 6S Pro macOS 27.3**)
           - **`Focus-Notes-Pro-2.0.0-macOS-Universal.zip`** — Portable archive of `Focus Notes.app`
+          - **`Focus-Notes-Pro-2.0.0-Android-Tablet.apk`** — Direct install APK for **Xiaomi Pad 6S Pro (HyperOS / Android)** and all Android 8.0+ tablets (120Hz+ Focus Pen / stylus pressure, barrel-button erase, hardware palm rejection)
           - **`Focus-Notes-Pro-2.0.0-iPadOS-Source.zip`** — Standalone iPadOS 17–27 SwiftUI + PencilKit + Siri AppIntents XcodeGen project
 
           ## Key Pro 2.0 Features
-          - **4x Lighter CPU Canvas & Wide Whiteboards**: Offscreen `CGImage` backing cache + dirty-rect active stroke redraw for cool temperatures and long battery life even on sprawling `2400×1600` whiteboards.
+          - **4x Lighter CPU Canvas & Wide Whiteboards**: Offscreen backing cache + dirty-rect active stroke redraw for cool temperatures and long battery life even on sprawling `2400×1600` whiteboards.
           - **Two-Level Liquid Glass Toolbar & Dedicated Reading Mode (`📖`)**: Collapses editing tools for distraction-free reading while keeping Highlighter & Laser accessible; Multi-Tab notebook switcher included.
           - **Layers Manager (`🗂️`)**: Add unlimited layers, toggle visibility (`👁`), and lock (`🔒`) individual layers.
           - **Precision Tools & Object Controls**: Xiaomi Focus Pen pressure & barrel-button erase, Palm Rejection (`✋`), Selective Eraser (`All` / `Ink Only` / `Highlighter Only` / `Shapes Only`), Object Snapping + cyan Alignment Guides (`🧲`), Lock Objects (`🔒`), Free Rotation (`↻`), Sticky Notes (`📝`), Editable Tables (`⊞`), and Quick Diagramming (`+Conn`).
-          - **Offline Smart Ink (`✨ Restyle` & `Straighten`) & Context Search**: Chaikin smoothing + baseline straightening + offline Apple Vision OCR to restyle handwriting and search across handwriting, PDFs, sticky notes, tables, and transcripts.
-          - **Offline Meeting Assistant (`🎙️` / `▶️` / `📝 Sum`)**: Record audio timestamped to every pen stroke, replay strokes synchronized with audio playback, and generate offline Speech transcriptions + Key Points & Action Items summaries.
-          - **Daily Planner + Calendar Sync (`📅`)**: Built-in Daily Planner template with EventKit today's schedule import.
+          - **Offline Smart Ink (`✨ Restyle` & `Straighten`) & Context Search**: Chaikin smoothing + baseline straightening + offline Apple Vision OCR (macOS/iPadOS) and Global Context Search across notes, PDFs, sticky notes, tables, and transcripts.
+          - **Offline Meeting Assistant (`🎙️` / `▶️` / `📝 Sum`)**: Record audio timestamped to every pen stroke, replay strokes synchronized with audio playback, and generate offline transcriptions & Key Points / Action Items summaries.
+          - **Daily Planner + Calendar Sync (`📅`)**: Built-in Daily Planner template with today's schedule import.
           - **Dual PDF Export (`PDF↓`)**: Export crisp **Vector PDFs** (sharp at any zoom) or **2× Flattened PDFs** (exact visual fidelity).
-          - **ChatGPT / Claude / Siri Connector (`🤖 AI`) & Battery-Saving Auto-Backup (`☁️`)**: Copy page context as clean Markdown, import AI Markdown/Tables/`A -> B -> C` flowcharts directly onto the canvas, customize folder colors with HEX/RGB, and schedule automatic backups to any local/iCloud/Google Drive/OneDrive folder.
+          - **ChatGPT / Claude / Siri / Gemini Connector (`🤖 AI`) & Battery-Saving Auto-Backup (`☁️`)**: Copy page context as clean Markdown, import AI Markdown/Tables/`A -> B -> C` flowcharts directly onto the canvas, customize folder colors with HEX/RGB, and schedule automatic backups.
 
           > **First Launch on Standard macOS**: Because this free open-source build is ad-hoc signed without a paid Apple Developer ID, right-click **Focus Notes.app → Open** (or run `xattr -cr "/Applications/Focus Notes.app"`).
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DIST"/* --clobber
-            gh release edit "$TAG" --title "Focus Notes Pro ${APP_VER} — macOS & iPadOS Standalone" --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release edit "$TAG" --title "Focus Notes Pro ${APP_VER} — macOS, iPadOS & Android Tablet" --notes-file "$RUNNER_TEMP/release-notes.md"
           else
             gh release create "$TAG" "$DIST"/* \
-              --title "Focus Notes Pro ${APP_VER} — macOS & iPadOS Standalone" \
+              --title "Focus Notes Pro ${APP_VER} — macOS, iPadOS & Android Tablet" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
