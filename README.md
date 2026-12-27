@@ -48,7 +48,6 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must**
 
 ### 3. Optional Proprietary Files
 
-- **Fingerprint (optional)**: Extract signed `fpcsheng.mbn` + `keymint.mbn` (matching `firmware/fingerprint/manifest.json`) from your `sheng` dump. Place in `.cache/firmware/qcom/sm8550/sheng/` (local build) or `/private/var/ngpu/firmware/qcom/sm8550/sheng/` (on device), reboot, and enroll in `Xiaomi Fingerprint.app`.
 - **Apple Music FairPlay (optional)**: Works via `MusicBridge` (EME) out of the box. For native FairPlay, extract `libCoreFP.so`, `libFPDIFor3P.so`, `libCoreADI.so`, `libCoreLSKD.so`, and `libstoreapi.so` from an `arm64-v8a` Android Apple Music APK to `/private/var/db/unixnu-corefp/lib/` on the tablet and reload `org.unixnu.corefp-helper`.
 
 ### 4. Official Apple IPSW and Root Image (First Install)
