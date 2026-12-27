@@ -18,6 +18,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
 | Storage | ✅ Working | Native UFS root, persistent APFS Data |
 | Touch | ✅ Working | Novatek SPI touch, palm rejection, wake recovery |
+| Focus Pen | ✅ Working | Xiaomi Focus Pen (Novatek stylus, BLE pressure, buttons, magnetic dock/battery, English `Xiaomi Pen.app`) |
 | Keyboard & Input | ✅ Working | Pogo cover, trackpad, backlight, lid Hall, USB/BT keyboards & mice |
 | USB-C & OTG | ✅ Working | DWC3 Device + xHCI Host/OTG (drives, docks, hubs), UCSI, PS5169 |
 | Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet |
