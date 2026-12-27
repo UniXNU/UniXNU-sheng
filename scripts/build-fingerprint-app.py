@@ -4,6 +4,22 @@ from pathlib import Path
 import hashlib,os,plistlib,shutil,subprocess,sys
 root=Path(__file__).resolve().parents[1]
 if len(sys.argv)!=2:raise SystemExit('usage: build-fingerprint-app.py OUTPUT')
+# Select the external managed client only for an explicit source override.
+if 'SHENG_FINGERPRINT_SOURCE' in os.environ:
+    source = Path(os.environ['SHENG_FINGERPRINT_SOURCE'])
+    builder = source / 'scripts/build.py'
+    abi = source / 'include/FingerprintABI.h'
+    if not source.is_absolute() or not builder.is_file() or not abi.is_file():
+        raise SystemExit('SHENG_FINGERPRINT_SOURCE must point to an absolute managed client checkout')
+    if abi.read_bytes() != (root / 'package/FingerprintABI.h').read_bytes():
+        raise SystemExit('Fingerprint ABI mismatch between device and user space')
+    pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384')
+    if pagesize not in ('4096', '16384'):
+        raise SystemExit(f'Invalid UNIXNU_PAGE_SIZE: {pagesize!r}')
+    subprocess.run([sys.executable, str(builder), '--system-addon', '--pagesize', pagesize,
+                    '--out', sys.argv[1]], check=True)
+    raise SystemExit(0)
+
 out=Path(sys.argv[1]).resolve();out.mkdir(parents=True,exist_ok=True)
 source=root/'scripts/fp';app=out/'Xiaomi Fingerprint.app'
 if app.exists():shutil.rmtree(app)

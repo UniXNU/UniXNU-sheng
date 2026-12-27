@@ -1216,6 +1216,7 @@ sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
             'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h',
             'ShengSleep.cpp', 'ShengSleep.h', 'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
+            'FingerprintABI.h', 'FingerprintOperations.h', 'FingerprintOwner.h', 'FingerprintRecovery.h',
             'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']

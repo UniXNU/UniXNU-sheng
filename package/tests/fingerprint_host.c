@@ -155,6 +155,115 @@ int main(void) {
     assert(sheng_fp_ctl_parse_rsp_hdr(rsp_hdr, SHENG_FP_CTL_RSP_HDR_BYTES + 0x7fu,
                                       &parsed_status, &parsed_len) == -1);
 
-    printf("fingerprint host tests: FPC1020 stock parameters, power/reset sequence, rollback, IRQ debounce, fpcsheng QSEE codec, and kern_ctl framing verified\n");
+    /* Case 8: Kernel BIO_INIT single-shot guard (prevents 8-instance TA pool exhaustion) */
+    assert(sheng_fp_pack_ta_bio_init(cmdbuf, sizeof(cmdbuf)) == SHENG_FP_TA_BIO_MIN_SIZE);
+    assert(sheng_fp_is_bio_init_cmd(cmdbuf, SHENG_FP_TA_BIO_MIN_SIZE) == 1);
+    assert(sheng_fp_is_bio_init_cmd(cmdbuf, 4u) == 0);
+    assert(sheng_fp_pack_ta_sensor_deep_sleep(cmdbuf, sizeof(cmdbuf)) == SHENG_FP_TA_SENSOR_MIN_SIZE);
+    assert(sheng_fp_is_bio_init_cmd(cmdbuf, SHENG_FP_TA_SENSOR_MIN_SIZE) == 0);
+
+    ShengFpState bio_ok = {0};
+    bio_ok.qsee_stage = ShengFpQseeSensorInit;
+    int32_t cached_rc = -99;
+    assert(sheng_fp_bio_guard_begin(&bio_ok, &cached_rc) == 1);
+    assert(bio_ok.bio_state == ShengFpBioPending);
+    /* Interrupted / concurrent call fails closed while pending */
+    assert(sheng_fp_bio_guard_begin(&bio_ok, &cached_rc) == -1 && cached_rc == -1);
+    sheng_fp_bio_guard_finish(&bio_ok, 0, 0);
+    assert(bio_ok.bio_state == ShengFpBioReady && bio_ok.ta_bio_rc == 0 && bio_ok.qsee_stage == ShengFpQseeBioReady);
+    /* Subsequent calls succeed idempotently without re-invoking TA */
+    cached_rc = -99;
+    assert(sheng_fp_bio_guard_begin(&bio_ok, &cached_rc) == 0 && cached_rc == 0);
+
+    ShengFpState bio_fail = {0};
+    assert(sheng_fp_bio_guard_begin(&bio_fail, &cached_rc) == 1);
+    sheng_fp_bio_guard_finish(&bio_fail, 0, -243285912);
+    assert(bio_fail.bio_state == ShengFpBioFailed && bio_fail.ta_bio_rc == -243285912);
+    assert(sheng_fp_bio_guard_begin(&bio_fail, &cached_rc) == -1 && cached_rc == -243285912);
+
+    /* Case 9: Kernel KeyMint -> fpcsheng HMAC auth token key codec & bounds */
+    uint8_t km_req[SHENG_FP_KM_AUTH_KEY_REQ_SIZE];
+    assert(sheng_fp_pack_km_get_auth_key(km_req, sizeof(km_req)) == SHENG_FP_KM_AUTH_KEY_REQ_SIZE);
+    assert(sheng_fp_get_le32(km_req + 0) == SHENG_FP_KM_CMD_GET_AUTH_KEY);
+    assert(sheng_fp_get_le32(km_req + 4) == SHENG_FP_KM_AUTH_TYPE_FP);
+
+    uint8_t km_rsp[64];
+    memset(km_rsp, 0, sizeof(km_rsp));
+    sheng_fp_put_le32(km_rsp + 0, 0u);
+    sheng_fp_put_le32(km_rsp + 4, 16u);
+    sheng_fp_put_le32(km_rsp + 8, 32u);
+    for (uint32_t i = 0; i < 32u; ++i) km_rsp[16u + i] = (uint8_t)(0xa0u + i);
+    uint32_t key_off = 0, key_len = 0;
+    assert(sheng_fp_parse_km_auth_key(km_rsp, sizeof(km_rsp), &key_off, &key_len) == 0);
+    assert(key_off == 16u && key_len == 32u);
+    /* Reject non-zero status, zero length, oversized length, or out-of-bounds offset */
+    sheng_fp_put_le32(km_rsp + 0, (uint32_t)-1);
+    assert(sheng_fp_parse_km_auth_key(km_rsp, sizeof(km_rsp), &key_off, &key_len) == -1);
+    sheng_fp_put_le32(km_rsp + 0, 0u);
+    sheng_fp_put_le32(km_rsp + 8, 0u);
+    assert(sheng_fp_parse_km_auth_key(km_rsp, sizeof(km_rsp), &key_off, &key_len) == -1);
+    sheng_fp_put_le32(km_rsp + 8, SHENG_FP_TA_HW_AUTH_KEY_MAX_BYTES + 1u);
+    assert(sheng_fp_parse_km_auth_key(km_rsp, 512u, &key_off, &key_len) == -1);
+    sheng_fp_put_le32(km_rsp + 8, 32u);
+    sheng_fp_put_le32(km_rsp + 4, 48u);
+    assert(sheng_fp_parse_km_auth_key(km_rsp, sizeof(km_rsp), &key_off, &key_len) == -1);
+
+    assert(sheng_fp_pack_ta_set_auth_key(cmdbuf, sizeof(cmdbuf), km_rsp + 16u, 32u) == SHENG_FP_TA_HW_AUTH_KEY_CMD_SIZE);
+    assert(sheng_fp_get_le32(cmdbuf + 0x00) == SHENG_FP_TA_TARGET_HW_AUTH);
+    assert(sheng_fp_get_le32(cmdbuf + 0x04) == SHENG_FP_TA_HW_AUTH_SET_KEY);
+    assert(sheng_fp_get_le32(cmdbuf + 0x14) == 32u);
+    assert(memcmp(cmdbuf + 0x18, km_rsp + 16u, 32u) == 0);
+    assert(SHENG_FP_CTL_SYNC_AUTH_KEY == 5 && SHENG_FP_CTL_WAIT_IRQ == 6 && SHENG_FP_CTL_DEEP_SLEEP == 7);
+
+    bio_ok.stage = ShengFpStageReady;
+    bio_ok.auth_key_synced = 1u;
+    assert(sheng_fp_format_status(&bio_ok, full_text, sizeof(full_text)) > 0);
+    assert(strstr(full_text, "qsee=8") != NULL && strstr(full_text, "bio=2 brc=0x0 key=1") != NULL);
+
+    {
+        ShengFpState provider = {0};
+        UnixnuFpInfo info;
+        provider.qsee_stage = ShengFpQseeFwMissing;
+        sheng_fp_fill_info(&provider, 0, &info);
+        assert(info.version == 1 && info.size == 32 && sizeof(ShengFpCtlStatus) == 112);
+        assert(info.state == UNIXNU_FP_STATE_FW_MISSING);
+        assert(info.capabilities & UNIXNU_FP_CAP_MANAGED_INIT);
+        assert(info.capabilities & UNIXNU_FP_CAP_EDIT_CATALOG);
+        provider.qsee_stage = -5;
+        sheng_fp_fill_info(&provider, 0, &info);
+        assert(info.state == UNIXNU_FP_STATE_FW_REJECTED);
+        provider.qsee_stage = -4;
+        sheng_fp_fill_info(&provider, 0, &info);
+        assert(info.state == UNIXNU_FP_STATE_DEVICE_ERROR);
+        provider.qsee_stage = ShengFpQseeSensorInit;
+        provider.key_error = 2;
+        sheng_fp_bio_guard_finish(&provider, 0, -7);
+        sheng_fp_fill_info(&provider, 1, &info);
+        assert(info.init_state == UnixnuFpFailed && info.init_error == -7);
+        assert(info.key_error == 2 && info.state == UNIXNU_FP_STATE_SLEEPING);
+        provider.bio_state = ShengFpBioReady;
+        provider.auth_key_synced = provider.powered = 1;
+        provider.key_error = 0;
+        sheng_fp_fill_info(&provider, 0, &info);
+        assert(info.init_state == UnixnuFpReady && !info.init_error && !info.key_error);
+        assert(info.state == (UNIXNU_FP_STATE_POWERED | UNIXNU_FP_STATE_KEY_READY));
+    }
+    {
+        UnixnuFpRequest request = {UnixnuFpIdentify, 10000, 0, 0};
+        assert(!unixnu_fp_valid_request(&request));
+        request.blob_size = UNIXNU_FP_MAX_BLOB;
+        assert(unixnu_fp_valid_request(&request));
+        ++request.blob_size;
+        assert(!unixnu_fp_valid_request(&request));
+        request.blob_size = 8;
+        request.operation = UnixnuFpDelete;
+        assert(!unixnu_fp_valid_request(&request));
+        request.fid = 7;
+        assert(unixnu_fp_valid_request(&request));
+        request.timeout_ms = 30001;
+        assert(!unixnu_fp_valid_request(&request));
+        assert(sizeof(UnixnuFpEvent) == 84 && sizeof(UnixnuFpChunk) == 4072);
+    }
+    printf("fingerprint host tests: FPC1020 stock parameters, power/reset sequence, rollback, IRQ debounce, fpcsheng QSEE codec, kernel BIO_INIT guard, KeyMint auth key sync, and kern_ctl framing verified\n");
     return 0;
 }

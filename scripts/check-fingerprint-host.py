@@ -22,3 +22,11 @@ if result.returncode != 0:
     raise SystemExit('FAIL: fingerprint host tests')
 print(result.stdout.strip())
 print('PASS: fingerprint host tests')
+
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / 'fingerprint-operations'
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    '-fsanitize=address,undefined', str(PACKAGE / 'tests/fingerprint_operations_host.cpp'),
+                    '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+print('PASS: fingerprint operations')

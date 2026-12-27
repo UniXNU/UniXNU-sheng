@@ -448,6 +448,11 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive tracks the fingerprint ABI, session, owner and recovery headers when computing its input digest."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
 result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
 
 [[area.evidence]]
@@ -695,7 +700,7 @@ result = "The DP pipe model passes 753 checks and the DP core 302. The model cov
 id = "input"
 status = "implemented"
 components = ["ShengHidInput", "ShengNovatekTouch", "QcomGeniSpi"]
-paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Hid*", "package/*Button*", "package/ShengFingerprint.h", "package/FingerprintProbe.cpp", "scripts/*touch*", "scripts/*hid*", "scripts/sheng-fp-cli.c", "scripts/build-fingerprint-app.py", "scripts/fp/**"]
+paths = ["drivers/ShengHidInput", "drivers/ShengNovatekTouch", "package/*Touch*", "package/*Hid*", "package/*Button*", "package/ShengFingerprint.h", "package/FingerprintProbe.cpp", "package/Fingerprint*.h", "package/tests/fingerprint_operations_host.cpp", "scripts/*touch*", "scripts/*hid*", "scripts/sheng-fp-cli.c", "scripts/build-fingerprint-app.py", "scripts/fp/**"]
 inputs = ["Novatek NT36532 sensor, GENI SPI controller, pin configuration, reset/interrupt lines, firmware and touch coordinate geometry."]
 configuration = ["Select ShengHidInput, ShengNovatekTouch and QcomGeniSpi; touch=4 and touch-hid=1 select board integration."]
 procedure = ["Read TouchBoard.h and verify the SPI clock and mode against the controller setup.", "Validate protocol reports, contact tracking and coordinate orientation before publishing HID events."]
@@ -703,6 +708,16 @@ findings = ["New contacts require a peak at the adaptive down threshold and at l
 completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
 limits = ["Sensor firmware and board dimensions remain sheng inputs.", "23F84 HID linking/startup and edge gestures remain unqualified. Apple IOHIDFamily 2238.120.5 omits event-type/struct headers and the complete device build needs private reporting/analytics dependencies."]
 next_action = ["Attach contact and orientation observations when firmware or geometry changes."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/FingerprintOperations.h"
+result = "The managed provider serializes sessions with legacy clients, validates identity changes on export and delivers a single-use match result. The worker can reload a failed sensor session without replaying an operation."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-fingerprint-app.py"
+result = "SHENG_FINGERPRINT_SOURCE selects a separate client checkout with a matching ABI. Unset it to build the bundled application."
 
 [[area.evidence]]
 kind = "source"
@@ -832,6 +847,11 @@ findings = ["Without MiAuth, the WN8012 keyboard cover retries 0x24 eight times 
 completion = ["Keys, consumer keys and the touchpad reach iPadOS, with touchpad gestures from SmartCoverServiceFilter.", "Folding the cover behind the tablet or closing it releases input and shows the on-screen keyboard; attaching and detaching create and remove the device."]
 limits = ["The pointer hitches about once a second while moving; the cause is not known.", "The tablet accelerometer is not available, so only the hall sensors gate input, not the hinge angle.", "The mic mute LED is not synchronized, and the backlight is a fixed level.", "Raw pointer motion, buffer reuse, battery synchronization and communication recovery have host coverage; their effect on the reported macOS charging and idle failures is not yet measured on hardware.", "Controller suspend and resume are not implemented."]
 next_action = ["Measure diagonal pointer cadence, charging at boot and keyboard/touchpad response after extended idle with the recovery image.", "Implement controller suspend and resume."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive tracks the fingerprint ABI, session, owner and recovery headers when computing its input digest."
 
 [[area.evidence]]
 kind = "source"
@@ -1310,6 +1330,11 @@ findings = ["The macOS desktop transport builds BootShim, board firmware and Dar
 completion = ["A Mac enumerates the device, usbmuxd lists it and lockdownd answers, at 10 Gbps on a USB 3 cable and 480 Mbps on a USB 2 cable.", "A physical reconnect re-enumerates.", "Trust appears on the panel, the Mac pairs and starts a session, and lockdownd starts installation_proxy, afc, atc and diagnostics_relay."]
 limits = ["Sustained transfers and app installation have not run.", "One cable orientation has run on USB 3.", "Host mode runs Apple's xHCI stack and completes commands; enumerating a peripheral is not verified.", "MobileDeviceMinimumVersion has no answer; a Mac treats that as no update needed.", "fairplayd.A2 and adid stay disabled: with both enabled, SpringBoard does not finish starting."]
 next_action = ["Run a sustained transfer and an app installation.", "Test the reverse cable orientation on USB 3.", "Verify peripheral enumeration in host mode."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+result = "The shared board archive tracks the fingerprint ABI, session, owner and recovery headers when computing its input digest."
 
 [[area.evidence]]
 kind = "source"
@@ -2341,6 +2366,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-fingerprint-host.py"
+result = "The host runner checks the legacy status layout, managed operations, recovery and owner authorization with address and undefined behavior sanitizers."
 
 [[area.evidence]]
 kind = "source"
