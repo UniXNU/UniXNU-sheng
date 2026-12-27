@@ -691,6 +691,13 @@ revision = "ac7a2c664ec86cf3d4e04985cacd2c992dea6f59"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py && python3 scripts/check-log-formats.py"
 result = "The DP pipe model passes 753 checks and the DP core 302. The model covers a dock that reports no display or no lock after a change, a pulse between stop and start, a failed training, sleep and a pulled cable during the wait, and another monitor on the same dock. On sheng (12 GiB, macOS 27.3 26C5035r) the same change ran in a local image that also carries two DisplayPort sleep and wake fixes; this branch itself has not been built into an image. There, five changes between 1280x720 and 1920x1080 kept the monitor attached, the first look after each pulse found both lanes locked and aligned (lanes=77), and the picture went out 50 to 53 ms after the request, against about 1.7 s before."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/AppleARMBacklight.cpp"
+revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
+command = "python3 scripts/check-lid-clamshell-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-backlight-curve-host.py && python3 scripts/check-log-formats.py"
+result = "Backlight wake timer serialization under BacklightStateGuard, ALS notify ordering, blind-fallback/cycle-scoped wake frame gating (zero swapstat[10] shortcut and zero shared weak sheng_display_standby_mmio_ready symbol), bounded BL_EN/LSB/MSB retries, and abortable panel power with half-rail rollback/completion pass ASan/UBSan host tests (lid/backlight 111+24+19+17, panel power 222 C/C++ + 30 abort checks, 164 IOLog formats). Not run on hardware from this branch."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -1010,6 +1017,13 @@ reference = "scripts/build-gop-legacy-display-27.py"
 revision = "1b09355ba2d2ddff138573d483cca2ad27b5903f"
 command = "python3 -m py_compile scripts/build-gop-legacy-display-27.py scripts/gen-hid-event-service-abi.py && python3 scripts/check-qsh-als-host.py"
 result = "Compiled and PAC-verified macOS ShengAlsHidService.cpp (-Oz, staged IOHIDEventTypes.h) against hid-event-service-26C5035r.json in build-gop-legacy-display-27.py; keyboard build units unchanged."
+
+[[area.evidence]]
+kind = "host"
+reference = "package/KeyboardProbe.cpp"
+revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
+command = "python3 scripts/check-lid-clamshell-host.py && python3 scripts/check-keyboard-cover-host.py && python3 scripts/check-keyboard-link-host.py && python3 scripts/check-touch-lid-host.py"
+result = "KeyboardProbe notifies ShengSleep on lid edges, gates kIOPMSetValue on WakeOnClamshell, and defers bare kIOPMClamshellOpened while WakeOnClamshell=0 during sleep; host tests pass (17 publishLid integration checks, keyboard cover 5200/8189, link 25, touch lid 323). Not run on hardware from this branch."
 
 [[area]]
 id = "gpu"
@@ -2002,6 +2016,13 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "Only the registry parent and two properties of the accelerator changed; GPU power, sleep and DCVS paths are untouched and their host tests pass."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/ShengSleep.cpp"
+revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
+command = "python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-power-policy-host.py && python3 scripts/check-sheng-dp-host.py"
+result = "Packed 64-bit generation/lid-intent CAS state, WillSleep gSource reset, post-wake bare lid reconciliation, abortable panel power with SHENG_PANEL_ERR_ABORTED (-1000) and half-rail cleanup, and hidden weak fallbacks placed below sleepWake() pass ASan/UBSan host tests (sleep 498 C + 32 integration, panel power 222 C/C++ + 30 abort checks, power policy 8441/44, DP wiring 302 C/C++). Not run on hardware from this branch."
+
 [[area]]
 id = "packaging"
 status = "implemented"
@@ -2744,6 +2765,13 @@ reference = "package/GpuPowerProbe.cpp"
 revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "Only the registry parent and two properties of the accelerator changed; the diagnostic rows are untouched."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-lid-clamshell-host.py"
+revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
+command = "python3 scripts/check-lid-clamshell-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
+result = "Added C++ integration host harnesses covering weak/strong AppleARMBacklight wake gating, KeyboardProbe publishLid deferral, ShengSleep generation/intent reconciliation, and ShengPanelPower half-rail abort handling; all 11 host suites pass under ASan/UBSan with -Werror. Not run on hardware from this branch."
 
 [[area]]
 id = "arm64e-os"
