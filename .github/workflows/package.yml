@@ -333,6 +333,16 @@ jobs:
             exit 1
           fi
           echo "CameraApp.swift compiled cleanly for arm64-apple-macos13.0"
+          for icon_script in device/scripts/keyboard/draw-icon.swift device/scripts/camera/draw-icon.swift; do
+            if ! xcrun swift "$icon_script" "$TMP_CHK/$(basename "$(dirname "$icon_script")").png" 2>"$TMP_CHK/icon_err.log"; then
+              MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/icon_err.log").read_text(errors="replace")[:3500]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+              echo "::error title=${icon_script} failure::${MSG}"
+              cat "$TMP_CHK/icon_err.log" >&2
+              rm -rf "$TMP_CHK"
+              exit 1
+            fi
+          done
+          echo "Keyboard and Camera vector app icons rendered cleanly"
           if ! UNIXNU_PAGE_SIZE=16384 python3 device/scripts/build-fingerprint-app.py "$TMP_CHK/fp-out" >"$TMP_CHK/fp.log" 2>&1; then
             MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/fp.log").read_text(errors="replace")[-3500:]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
             echo "::error title=build-fingerprint-app.py failure::${MSG}"
@@ -340,9 +350,9 @@ jobs:
             rm -rf "$TMP_CHK"
             exit 1
           fi
-          file "$TMP_CHK/fp-out/pam_sheng_fp.so" "$TMP_CHK/fp-out/ShengFingerprint.bundle/Contents/MacOS/ShengFingerprint" "$TMP_CHK/fp-out/sheng-fp-cli"
+          file "$TMP_CHK/fp-out/pam_sheng_fp.so" "$TMP_CHK/fp-out/ShengFingerprint.bundle/Contents/MacOS/ShengFingerprint" "$TMP_CHK/fp-out/sheng-fp-cli" "$TMP_CHK/fp-out/Xiaomi Fingerprint.app/Contents/Resources/AppIcon.icns"
           rm -rf "$TMP_CHK"
-          echo "Fingerprint addon (arm64e PAM/AuthPlugin + Swift UI/manager) compiled and signed cleanly"
+          echo "Fingerprint addon (arm64e PAM/AuthPlugin + Swift UI/manager + AppIcon) compiled and signed cleanly"
 
       - name: tools
         run: |
