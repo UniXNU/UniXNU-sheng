@@ -79,6 +79,36 @@ fastboot boot boot-8gb.img
 fastboot flash boot_a boot-8gb.img
 ```
 
+## Additional Features & Fixes (Fork Contributions)
+
+This branch builds on upstream `UniXNU-sheng` (`macOS 27.3 / 26C5035r`) with the following tablet-focused features, UI improvements, and upstream integration fixes:
+
+### Input, Keyboard & Stylus
+- **Xiaomi Focus Pen (English UI & full stack)**: Restored native Focus Pen BLE pressure/button/docking support (`unixnu-focus-pen`, `Xiaomi Pen.app`, Live Activity, menu bar, and settings) with all UI strings localized to English and `AppleSmartBattery` / `ShengBattery` registry matching.
+- **On-screen `Touch Keyboard.app` (zero-TCC kernel HID typing)**:
+  - Kernel virtual HID keyboard (`ShengVkbdDevice`) delivers keystrokes with zero Accessibility/TCC prompt on restart or login.
+  - Auto-pops up on text-box focus (I-beam cursor / click detection) plus a floating one-tap `⌨` pill and menu-bar toggle.
+  - Built-in **Writing Tools** bar (proofread / rewrite / tone helpers) and **automatic hide when the physical pogo keyboard cover is attached** (`ShengCoverAttached`).
+- **English `Xiaomi Fingerprint.app` & Lock Screen stability**: Localized `Xiaomi Fingerprint.app` to English, added automatic capture retry in `sheng-fp-cli identify`, built `arm64e` PAM (`pam_sheng_fp.so`) for Terminal `sudo`, and restored the stock wallpaper Lock Screen (`use-login-window-ui`) to eliminate legacy `SecurityAgent` screen flickering. *(Stock wallpaper Lock Screen Touch ID remains unsupported until upstream implements `BiometricKit`.)*
+
+### Display & Auto-Rotation
+- **Full HiDPI scaled resolutions & smooth GPU rotation**: Preserves `RGBLayer_MinScaleFraction=4 / RGBLayer_MaxScale=4` while adopting upstream `GopFramebuffer#31` (`FullFrameRequired=1`, `IOMFBSupportsRotation=false`, `IOMFBDisableFlip=true` retained across `startDirect()`), QuartzCore `IOMFBDisplay::use_assembly_surface` (`5de5d24`), CoreUI Dynamic Island suppression (`6fcd28c`, `6fcd7b4`), and `Eraserhead_1986` rounded-display ADT properties so all scaled HiDPI resolutions (`1524×1016` through `3048×2032`) work alongside full-frame GPU rotation without portrait letterboxing.
+- **Hardware QSH Auto-Rotate & Rotation Lock**: 10 Hz QSH SSC accelerometer orientation (`ShengAls.c` → `ShengVkbdDevice` → `kern.unixnu_orient`) drives automatic portrait/landscape rotation via SkyLight (`SLSSetDisplayRotation`) with a top-bar **Rotation Lock** button.
+
+### Camera & Privacy LED
+- **Native `Camera.app`**: Added an Apple-style AVFoundation `Camera.app` (photo & video capture to `~/Pictures/Camera`, front/rear switch, highest-resolution format selection, `camera.entitlements`, auto-recheck on app activation, and an **Open Photo Booth** fallback).
+- **10-bit BT.709 Camera ISP & Privacy LED**: Updated `drivers/QcomCamera` to `e84684d` (`dc ivac` per-frame optimization), applied `QcomCamera` PR `#1` ([patches/qcom-camera-bt709-isp.patch](patches/qcom-camera-bt709-isp.patch): 10-bit RAW10 AE/AWB, contrast curve, 1.5× chroma boost, gain-adaptive denoising, BT.709 output), matched `ShengUvcProto.h` to BT.709 (`bMatrixCoefficients=1`), and wired `ShengVirtualUvc` to light the front green privacy LED (`ShengLed`) during active camera streaming.
+
+### Battery, Cooling & Power Management
+- **Deep sleep, idle savings & thermal cooling**: Enabled PR `#325` PSCI cluster sleep (`platform-sleep-psci=0x41000044`), display standby (`disp-standby=3`), Wi-Fi ASPM (`wifi-aspm=1`), brightness/panel-off CPU parking (`cpufreq-bright-save=1`, `cpufreq-panel-off-park=1`), conservative thermal cooling defaults (`cpufreq-boost=0`, `cpufreq-cap=2350`), and reduced userspace wakeup polling in Pen, Fingerprint, and Touch Keyboard helpers.
+- **macOS 27.3 Battery Health & Usage History**: Publishes `AppleSmartBattery` and child `AppleSmartBatteryPack` (`BatteryData`, `built-in=true`) for `powerd` Battery Health and includes `UniXNU` PR `#452`'s `org.unixnu.powerlog-after-unlock` LaunchDaemon for Battery Usage graphs.
+
+### Apple Account, Cloud Storage, Wi-Fi & CI
+- **Apple Account & Data Protection Keychain unlock**: Applied `AppleKeyStoreState` PR `#10` ([patches/aks-keybag-unlock-pr10.patch](patches/aks-keybag-unlock-pr10.patch)) plus `native_aks_caller_uid()` in `KeyStoreProbe.cpp` and `vmm-hide` for `AppleIDSettings`, `followupd`, `FollowUpUI`, `cdpd`, `cloudd`, and `accountsd`, fixing `secd` `-25291` / `-25308` lockouts and "Update Apple Account Settings" sign-in loops.
+- **File Provider (Google Drive / OneDrive) & APFS Volume Group**: Bumped companion pins to `UniXNU 988d8af` (`csops-entitlements-teamid`, `AppleKeyStoreState 2051df3`) and `NativeMetal 100be55` (pure-GPU Turnip YCbCr CSC + persistent shader cache), and applied `UniXNU` PR `#452` ([patches/unixnu-macos-volgroup-pr452.patch](patches/unixnu-macos-volgroup-pr452.patch)) to expose `MNT_EXT_ROOT_DATA_VOL` and `VOL_CAP_FMT_VOL_GROUPS`.
+- **Wi-Fi Location Services & non-destructive launchd policy**: Applied PR `#328` (`APPLE80211_M_SCAN_CACHE_UPDATED` in `WifiNet.cpp`) for Wi-Fi Location Services and PR `#329`'s atomic `disabled.plist` merge in `BootWatchdogPolicy.c`.
+- **CI & Dual-Boot Packaging**: Added `macos-26-intel` runner support with prebuilt tools, fast Swift/fingerprint prechecks, and a dual-boot `ShengUfs` `"linux"` partition override in [.github/workflows/package.yml](.github/workflows/package.yml) *(fork-specific; remove that step when targeting standard `userdata`)*.
+
 ## Record and License
 
 See [porting.toml](porting.toml) for subsystem records. Licensed under [BSD-2-Clause-Patent](LICENSE).
