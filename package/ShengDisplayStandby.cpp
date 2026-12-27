@@ -1079,11 +1079,15 @@ extern "C" bool sheng_display_standby_wait_awake(void) {
 }
 
 // Lock-free, side-effect-free hardware MMIO readiness check for display flip/MMIO callers.
-// Never locks, sleeps, or clears wantOff; stays false during system sleep and across the
-// async wake window until clocks are restored and hardware audit confirms MDP/AHB/GDSC.
+// Never locks, sleeps, or clears wantOff. With disp-standby=0 the display clocks stay alive
+// during system sleep, so report the hardware as ready and let the last display-sleep swap
+// retire instead of stalling CoreAnimation for its 5 s SwapWait timeout. In standby modes the
+// sleep quiesce clears gMmioReady and arms gStandbyWaitNeeded before gating clocks.
 extern "C" bool sheng_display_standby_mmio_ready(void) {
-    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0)) return false;
-    return __atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) != 0u;
+    if (__builtin_expect(__atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) == 0u, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0))
+        return __atomic_load_n(&gStandbyWaitNeeded, __ATOMIC_ACQUIRE) == 0u;
+    return true;
 }
 
 extern "C" bool sheng_display_standby_clocks_gated(void) {
