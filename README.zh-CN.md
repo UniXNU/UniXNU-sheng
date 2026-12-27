@@ -36,9 +36,9 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 
 ### 1. Fork 并选择 Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**从 **`v1.0.0`** Release Tag 运行 CI（`main` 分支仍在开发中，暂不能刷入）。
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**从 **`v1.0.1`** Release Tag 运行 CI（`main` 分支仍在开发中，暂不能刷入）。
 
-> **`v1.0.0` 必填参数**：运行 `v1.0.0` 的 CI 时，**必须**手动填入 `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`（`v1.0.0` 发布早于 [configs/companion-pins.toml](configs/companion-pins.toml)；后续新 Release 将通过该文件自动固定 `UniXNU`、`NativeMetal` 与 `uefi-sheng` 提交）。
+> **`v1.0.1+` 说明**：[configs/companion-pins.toml](configs/companion-pins.toml) 已自动固定 `UniXNU`、`NativeMetal` 与 `uefi-sheng` 提交，`unixnu_ref` 和 `nativemetal_ref` 留空即可。（旧版 `v1.0.0` 需手动填入 `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`。）
 
 ### 2. 账号、Seed 与 Data 大小
 
@@ -55,7 +55,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**�
 
 1. 下载官方 `UniversalMac_27.3_26C5035r_Restore.ipsw` (链接见 `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`)。
 2. 按 [双系统分区指南](https://unixnu.com/porting/dual-system-partition) 分区 (或独占 `userdata`)。
-3. 将 `UniXNU` 检出到 `v1.0.0` 对应的提交 `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`（后续 Release 按 `configs/companion-pins.toml` 中固定的提交检出），并生成 `userdata-root.img`：
+3. 将 `UniXNU` 检出到 `configs/companion-pins.toml` 中固定的提交（旧版 `v1.0.0` 为 `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`），并生成 `userdata-root.img`：
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -64,7 +64,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**�
 
 ### 5. 运行 CI
 
-在 Fork 中进入 **Actions -> `package` -> Run workflow**，选择 **`v1.0.0`** Tag（不要选仍在开发中、暂不能刷入的 `main`），**必填 `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`**（后续带 `configs/companion-pins.toml` 的新 Release 留空即可），设置 `os=macos`、`page_size=16k`、`ram` (`8gb`/`12gb`/`16gb`/`all`)、`init_data=true` 及 `data_size_gib` (按需)。下载 `images-macos-16k-*` (建议备份 `installation-seed-macos-16k`)。
+在 Fork 中进入 **Actions -> `package` -> Run workflow**，选择 **`v1.0.1`** Tag（不要选仍在开发中、暂不能刷入的 `main`），`unixnu_ref` 和 `nativemetal_ref` 留空即可（由 `configs/companion-pins.toml` 自动固定；旧版 `v1.0.0` 需填 `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`），设置 `os=macos`、`page_size=16k`、`ram` (`8gb`/`12gb`/`16gb`/`all`)、`init_data=true` 及 `data_size_gib` (按需)。下载 `images-macos-16k-*` (建议备份 `installation-seed-macos-16k`)。
 
 ### 6. 刷入 (按内存 SKU 匹配 Boot)
 
