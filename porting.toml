@@ -196,6 +196,13 @@ revision = "58f8ebb380fc71c1c2833c94a9a616ba10edb5e5"
 command = "python3 scripts/check-gpu-power-host.py && python3 scripts/check-log-formats.py"
 result = "product-soc-name = Snapdragon 8 Gen 2 under adt.product.string. On sheng (12 GiB, macOS 27.3 26C5035r) the same change ran in a local image; this branch itself has not been built into an image. There, machdep.cpu.brand_string and the Chip line of system_profiler SPHardwareDataType read Snapdragon 8 Gen 2."
 
+[[area.evidence]]
+kind = "host"
+reference = "configs/companion-pins.toml"
+revision = "46b3bcfd634b5dfc3276d9299291d51598a9de23"
+command = "python3 scripts/check-companion-pins.py"
+result = "Updated companion-pins.toml for v1.0.1 to UniXNU e839161d2405ef2fcb4bea26ba72e6203aabc1bf (PR #457, including Adreno740 #48, GopFramebuffer #32, and NativeMetal #140) and NativeMetal 6e484f522ef620d1fa93a58a32f3f27ea054b43e (PR #140), keeping uefi-sheng f8cd5789f33614fabee0901fbb512b050efbaa58; check-companion-pins.py PASS."
+
 [[area]]
 id = "firmware"
 status = "implemented"
