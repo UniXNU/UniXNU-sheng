@@ -208,6 +208,16 @@ jobs:
           print("Patched RootLayout.h -> linux")
           PY
 
+      - name: patch QcomCamera with PR #1 10-bit BT.709 ISP overhaul
+        run: |
+          if git -C device/drivers/QcomCamera apply --check ../../patches/qcom-camera-bt709-isp.patch; then
+            git -C device/drivers/QcomCamera apply ../../patches/qcom-camera-bt709-isp.patch
+            echo "Applied qcom-camera-bt709-isp.patch cleanly"
+          else
+            echo "QcomCamera ISP patch failed check" >&2
+            exit 1
+          fi
+
       - name: patch UniXNU runtime for focus_pen
         run: |
           python3 - <<'PY'

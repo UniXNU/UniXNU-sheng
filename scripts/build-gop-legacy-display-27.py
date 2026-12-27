@@ -206,8 +206,10 @@ header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 if MACOS:
-    # Route B1 Phase R0: advertise truthful (zero hardware transform) capabilities to macOS
-    # WindowServer so it performs 100% GPU rotation and submits native-resolution full-frame swaps.
+    # Match UniXNU/GopFramebuffer#31: advertise truthful zero-hardware-rotation/flip capabilities
+    # and FullFrameRequired=1 while keeping RGBLayer_MinScaleFraction=4 / RGBLayer_MaxScale=4 so
+    # macOS System Settings -> Displays exposes all scaled HiDPI resolutions (1524x1016..3048x2032)
+    # and WindowServer rotates full-frame output on the GPU (paired with QuartzCore use_assembly_surface).
     # Patch only the build-local copy; the shared UniXNU checkout is never modified.
     r0_text = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
     r0_edits = [
@@ -220,14 +222,6 @@ if MACOS:
             '        OSNumber *count=OSNumber::withNumber(1ULL,32),*full=OSNumber::withNumber(1ULL,32);\n'
             '        if(layers && count && full && layers->setObject("MaxNumLayers",count) && layers->setObject("FullFrameRequired",full))setProperty("IOMFBNumLayers",layers);\n'
             '        OSSafeReleaseNULL(full);OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);',
-        ),
-        (
-            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);',
-            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(4);',
-        ),
-        (
-            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
-            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) || !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;',
         ),
         (
             # GopFramebuffer mainline publishes PreferredTimingElements and the digital output mode in this chain.
@@ -243,8 +237,12 @@ if MACOS:
         ),
     ]
     for old_s, new_s in r0_edits:
-        require(r0_text.count(old_s) == 1, f'R0 replacement anchor unique: {old_s[:60]}')
-        r0_text = r0_text.replace(old_s, new_s)
+        if new_s not in r0_text:
+            require(r0_text.count(old_s) == 1, f'GopFramebuffer#31 replacement anchor unique: {old_s[:60]}')
+            r0_text = r0_text.replace(old_s, new_s)
+    r0_flip_strip = 'publishOneLayer();removeProperty("IOMFBDisableFlip");'
+    if r0_flip_strip in r0_text:
+        r0_text = r0_text.replace(r0_flip_strip, 'publishOneLayer();')
     r0_dir = OUT / 'r0'
     r0_dir.mkdir(exist_ok=True)
     r0_cpp = r0_dir / 'NativeLegacyDisplay.cpp'
@@ -253,7 +251,7 @@ if MACOS:
     r0_cmd = [str(r0_cpp) if a.endswith('NativeLegacyDisplay.cpp') else a for a in r0_cmd]
     r0_cmd += ['-I', str(ROOT / 'drivers/GopFramebuffer')]
     run(r0_cmd, cwd=json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))['directory'])
-    print('R0 display: NativeLegacyDisplay.o rebuilt with GPU-only rotation/full-frame capabilities')
+    print('Display: NativeLegacyDisplay.o rebuilt with GopFramebuffer#31 full-frame rotation + full HiDPI scaling')
 
 
 

@@ -70,19 +70,23 @@ static uint64_t nowMs(void) {
 }
 static NSDictionary *powerSnapshot(void) {
     io_iterator_t iterator = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("ShengBattery"), &iterator)) return @{};
     NSDictionary *result = nil;
-    io_service_t service;
     unsigned count = 0;
-    while ((service = IOIteratorNext(iterator))) {
-        CFTypeRef raw = IORegistryEntryCreateCFProperty(service, CFSTR("ShengPenState"), kCFAllocatorDefault, 0);
-        IOObjectRelease(service);
-        if (raw) {
-            id value = CFBridgingRelease(raw);
-            if ([value isKindOfClass:[NSDictionary class]]) { result = value; ++count; }
+    const char *const classes[] = { "AppleSmartBattery", "ShengBattery" };
+    for (unsigned c = 0; c < 2 && count == 0; ++c) {
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(classes[c]), &iterator)) continue;
+        io_service_t service;
+        while ((service = IOIteratorNext(iterator))) {
+            CFTypeRef raw = IORegistryEntryCreateCFProperty(service, CFSTR("ShengPenState"), kCFAllocatorDefault, 0);
+            IOObjectRelease(service);
+            if (raw) {
+                id value = CFBridgingRelease(raw);
+                if ([value isKindOfClass:[NSDictionary class]]) { result = value; ++count; }
+            }
         }
+        IOObjectRelease(iterator);
+        iterator = IO_OBJECT_NULL;
     }
-    IOObjectRelease(iterator);
     return count == 1 ? result : @{}; // Do not merge different power sources into one identity.
 }
 static uint64_t number(NSDictionary *dict, NSString *key) {
@@ -636,10 +640,17 @@ static void powerInterestChanged(void *context,io_service_t service,natural_t me
     if(!automatic || !item || powerNotifyActive || nowMs()<nextPowerNotifySetupMs)return;
     nextPowerNotifySetupMs=nowMs()+30000;
     io_iterator_t iterator=IO_OBJECT_NULL;
-    if(IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("ShengBattery"),&iterator))return;
-    io_service_t service=IOIteratorNext(iterator),other=IOIteratorNext(iterator);
-    IOObjectRelease(iterator);
-    if(!service || other) {if(service)IOObjectRelease(service);if(other)IOObjectRelease(other);return;}
+    io_service_t service=IO_OBJECT_NULL,other=IO_OBJECT_NULL;
+    const char *const classes[]={"AppleSmartBattery","ShengBattery"};
+    for(unsigned c=0;c<2 && !service;++c) {
+        if(IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching(classes[c]),&iterator))continue;
+        service=IOIteratorNext(iterator);
+        other=IOIteratorNext(iterator);
+        IOObjectRelease(iterator);
+        iterator=IO_OBJECT_NULL;
+        if(other) {if(service)IOObjectRelease(service);IOObjectRelease(other);return;}
+    }
+    if(!service)return;
     powerNotifyPort=IONotificationPortCreate(kIOMainPortDefault);
     if(powerNotifyPort) {
         IONotificationPortSetDispatchQueue(powerNotifyPort,dispatch_get_main_queue());

@@ -72,9 +72,11 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var previewLayer: AVCaptureVideoPreviewLayer!
     private var flashOverlay: NSView!
     private var statusLabel: NSTextField!
+    private var emptyCard: NSVisualEffectView!
     private var emptyMessageLabel: NSTextField!
     private var settingsButton: NSButton!
     private var refreshButton: NSButton!
+    private var photoBoothButton: NSButton!
     private var modeControl: NSSegmentedControl!
     private var shutterButton: ShutterButtonView!
     private var flipButton: NSButton!
@@ -95,12 +97,21 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var recordStartUptime: TimeInterval = 0
     private var recordTimer: Timer?
     private var lastSavedURL: URL?
+    private var permissionRequestInFlight: Bool = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
         buildWindow()
         installDeviceObservers()
-        requestPermissionsAndStart()
+        DispatchQueue.main.async { [weak self] in
+            self?.requestPermissionsAndStart()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if !session.isRunning && !permissionRequestInFlight {
+            requestPermissionsAndStart()
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -127,6 +138,7 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let appMenu = NSMenu(title: "Camera")
         appMenu.addItem(NSMenuItem(title: "Open Captures Folder", action: #selector(openCapturesFolder), keyEquivalent: "o"))
         appMenu.addItem(NSMenuItem(title: "Switch Camera", action: #selector(switchCamera), keyEquivalent: "s"))
+        appMenu.addItem(NSMenuItem(title: "Open Photo Booth", action: #selector(openPhotoBooth), keyEquivalent: "p"))
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "Quit Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
@@ -200,37 +212,48 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         timerLabel.isHidden = true
         topBar.addSubview(timerLabel)
 
-        // Center empty/permission overlay
-        let emptyStack = NSStackView()
-        emptyStack.translatesAutoresizingMaskIntoConstraints = false
-        emptyStack.orientation = .vertical
-        emptyStack.alignment = .centerX
-        emptyStack.spacing = 12
-        root.addSubview(emptyStack)
+        // Center empty/permission overlay card with explicit AutoLayout constraints so buttons never clip
+        emptyCard = NSVisualEffectView()
+        emptyCard.translatesAutoresizingMaskIntoConstraints = false
+        emptyCard.material = .hudWindow
+        emptyCard.blendingMode = .withinWindow
+        emptyCard.state = .active
+        emptyCard.wantsLayer = true
+        emptyCard.layer?.cornerRadius = 18
+        emptyCard.layer?.masksToBounds = true
+        emptyCard.layer?.borderWidth = 0.75
+        emptyCard.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        emptyCard.isHidden = true
+        root.addSubview(emptyCard)
 
         emptyMessageLabel = NSTextField(wrappingLabelWithString: "")
-        emptyMessageLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
-        emptyMessageLabel.textColor = NSColor.white.withAlphaComponent(0.88)
+        emptyMessageLabel.translatesAutoresizingMaskIntoConstraints = false
+        emptyMessageLabel.font = NSFont.systemFont(ofSize: 14.5, weight: .medium)
+        emptyMessageLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         emptyMessageLabel.alignment = .center
         emptyMessageLabel.maximumNumberOfLines = 4
-        emptyMessageLabel.isHidden = true
-        emptyStack.addArrangedSubview(emptyMessageLabel)
-
-        let btnRow = NSStackView()
-        btnRow.orientation = .horizontal
-        btnRow.spacing = 10
+        emptyCard.addSubview(emptyMessageLabel)
 
         settingsButton = NSButton(title: "Open Camera Privacy Settings", target: self, action: #selector(openCameraPrivacySettings))
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
         settingsButton.bezelStyle = .rounded
-        settingsButton.isHidden = true
-        btnRow.addArrangedSubview(settingsButton)
+        settingsButton.keyEquivalent = "\r"
 
         refreshButton = NSButton(title: "Retry Camera", target: self, action: #selector(retryCameraDiscovery))
+        refreshButton.translatesAutoresizingMaskIntoConstraints = false
         refreshButton.bezelStyle = .rounded
-        refreshButton.isHidden = true
-        btnRow.addArrangedSubview(refreshButton)
 
-        emptyStack.addArrangedSubview(btnRow)
+        photoBoothButton = NSButton(title: "Open Photo Booth", target: self, action: #selector(openPhotoBooth))
+        photoBoothButton.translatesAutoresizingMaskIntoConstraints = false
+        photoBoothButton.bezelStyle = .rounded
+
+        let btnRow = NSStackView(views: [settingsButton, refreshButton, photoBoothButton])
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
+        btnRow.orientation = .horizontal
+        btnRow.alignment = .centerY
+        btnRow.spacing = 10
+        btnRow.detachesHiddenViews = true
+        emptyCard.addSubview(btnRow)
 
         // Bottom Apple-style camera control dock
         let bottomDock = NSVisualEffectView()
@@ -297,9 +320,21 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             timerLabel.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -14),
             timerLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
 
-            emptyStack.centerXAnchor.constraint(equalTo: root.centerXAnchor),
-            emptyStack.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -20),
-            emptyMessageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
+            emptyCard.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            emptyCard.centerYAnchor.constraint(equalTo: root.centerYAnchor, constant: -24),
+            emptyCard.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+
+            emptyMessageLabel.topAnchor.constraint(equalTo: emptyCard.topAnchor, constant: 20),
+            emptyMessageLabel.leadingAnchor.constraint(equalTo: emptyCard.leadingAnchor, constant: 24),
+            emptyMessageLabel.trailingAnchor.constraint(equalTo: emptyCard.trailingAnchor, constant: -24),
+            emptyMessageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 500),
+
+            btnRow.topAnchor.constraint(equalTo: emptyMessageLabel.bottomAnchor, constant: 16),
+            btnRow.centerXAnchor.constraint(equalTo: emptyCard.centerXAnchor),
+            btnRow.leadingAnchor.constraint(greaterThanOrEqualTo: emptyCard.leadingAnchor, constant: 20),
+            btnRow.trailingAnchor.constraint(lessThanOrEqualTo: emptyCard.trailingAnchor, constant: -20),
+            btnRow.bottomAnchor.constraint(equalTo: emptyCard.bottomAnchor, constant: -20),
+            btnRow.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
 
             bottomDock.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             bottomDock.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -20),
@@ -344,17 +379,27 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         case .authorized:
             discoverAndConfigure(preferKeepCurrent: false)
         case .notDetermined:
+            guard !permissionRequestInFlight else { return }
+            permissionRequestInFlight = true
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.permissionRequestInFlight = false
                     if granted {
-                        self?.discoverAndConfigure(preferKeepCurrent: false)
+                        self.discoverAndConfigure(preferKeepCurrent: false)
                     } else {
-                        self?.showOverlay("Camera permission is required.\nEnable Camera in System Settings → Privacy & Security → Camera.", showSettings: true)
+                        self.showOverlay(
+                            "Camera permission is required.\nEnable Camera in System Settings → Privacy & Security → Camera, then click Retry Camera (or open Photo Booth).",
+                            showSettings: true
+                        )
                     }
                 }
             }
         default:
-            showOverlay("Camera access is blocked.\nEnable Camera in System Settings → Privacy & Security → Camera.", showSettings: true)
+            showOverlay(
+                "Camera access is blocked.\nEnable Camera in System Settings → Privacy & Security → Camera, then click Retry Camera (or open Photo Booth).",
+                showSettings: true
+            )
         }
     }
 
@@ -367,6 +412,30 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         let discovery = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .unspecified)
         return discovery.devices
+    }
+
+    private func selectHighestResolutionFormat(for device: AVCaptureDevice) -> String {
+        var bestFormat: AVCaptureDevice.Format?
+        var bestPixels: Int64 = 0
+        for fmt in device.formats {
+            let dim = CMVideoFormatDescriptionGetDimensions(fmt.formatDescription)
+            let pixels = Int64(dim.width) * Int64(dim.height)
+            if pixels > bestPixels {
+                bestPixels = pixels
+                bestFormat = fmt
+            }
+        }
+        if let best = bestFormat {
+            do {
+                try device.lockForConfiguration()
+                device.activeFormat = best
+                device.unlockForConfiguration()
+            } catch {
+                // Keep default activeFormat if device refuses format lock.
+            }
+        }
+        let cur = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+        return cur.width > 0 && cur.height > 0 ? "\(cur.width)×\(cur.height)" : ""
     }
 
     private func discoverAndConfigure(preferKeepCurrent: Bool) {
@@ -416,6 +485,8 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 return
             }
 
+            let resLabel = self.selectHighestResolutionFormat(for: device)
+
             if self.currentAudioInput == nil,
                AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
                let mic = AVCaptureDevice.default(for: .audio),
@@ -436,21 +507,25 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             if !self.session.isRunning {
                 self.session.startRunning()
             }
+            DispatchQueue.main.async {
+                if !resLabel.isEmpty {
+                    self.statusLabel.stringValue = "\(device.localizedName) · \(resLabel)"
+                }
+            }
         }
     }
 
     private func showOverlay(_ text: String, showSettings: Bool) {
         statusLabel.stringValue = "Camera Unavailable"
         emptyMessageLabel.stringValue = text
-        emptyMessageLabel.isHidden = false
+        emptyCard.isHidden = false
         settingsButton.isHidden = !showSettings
         refreshButton.isHidden = false
+        photoBoothButton.isHidden = false
     }
 
     private func hideOverlay() {
-        emptyMessageLabel.isHidden = true
-        settingsButton.isHidden = true
-        refreshButton.isHidden = true
+        emptyCard.isHidden = true
     }
 
     private func capturesDirectory() -> URL {
@@ -630,6 +705,18 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func openPhotoBooth() {
+        let candidates = [
+            "/System/Applications/Photo Booth.app",
+            "/Applications/Photo Booth.app",
+        ]
+        for path in candidates where FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
+        statusLabel.stringValue = "Photo Booth not found"
     }
 }
 

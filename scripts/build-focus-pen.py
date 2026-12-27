@@ -258,8 +258,9 @@ def main():
         '--entitlements', ROOT / 'scripts/pen/status.entitlements', app)
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--identifier', 'org.unixnu.touch-keyboard', kb_app)
+    cam_entitlements = ROOT / 'scripts/camera/camera.entitlements'
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
-        '--identifier', 'org.unixnu.camera', cam_app)
+        '--identifier', 'org.unixnu.camera', '--entitlements', cam_entitlements, cam_app)
     verify_targets = [pressure, app, kb_app, cam_app] + ([appex] if appex is not None else [])
     for target in verify_targets:
         run('codesign', '--verify', '--strict', target)
@@ -277,7 +278,7 @@ def main():
     (agents / 'org.unixnu.touch-keyboard.plist').write_bytes(plistlib.dumps(kb_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
-    sources = [ROOT / 'scripts/focus-pen.c', kb_source, cam_source, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = [ROOT / 'scripts/focus-pen.c', kb_source, cam_source, cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard', 'org.unixnu.camera']

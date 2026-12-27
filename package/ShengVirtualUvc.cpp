@@ -25,6 +25,17 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 
+extern "C" void sheng_led_refresh(void) __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_camera_active = 0;   // 1 while a camera sensor streams to the UVC host
+
+static void setCameraActive(bool active)
+{
+    const uint32_t next = active ? 1u : 0u;
+    if (__atomic_exchange_n(&sheng_camera_active, next, __ATOMIC_ACQ_REL) != next) {
+        if (sheng_led_refresh) sheng_led_refresh();
+    }
+}
+
 namespace {
 
 using sheng_uvc::kCamRear;
@@ -704,10 +715,12 @@ public:
                         openCam = qr.camIdx;
                         failedCam = UINT32_MAX;
                         gUvcStats.streamOpens++;
+                        setCameraActive(true);
                     } else {
                         openCam = UINT32_MAX;
                         failedCam = qr.camIdx;
                         lastRetryNs = nowNs;
+                        setCameraActive(false);
                     }
                     frameOff = kFrameBytes;
                     lastSeq = 0;
@@ -757,6 +770,7 @@ public:
             qcom_camera_stop(openCam);
             gUvcStats.streamCloses++;
         }
+        setCameraActive(false);
 
         IOLockLock(qLock);
         streamerRunning = false;
