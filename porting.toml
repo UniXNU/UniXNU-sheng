@@ -2815,6 +2815,13 @@ revision = "7c485ee60c0c84b1e1d18d5a2df44dba04babfef"
 command = "python3 scripts/check-lid-clamshell-host.py && python3 scripts/check-sheng-sleep-host.py && python3 scripts/check-panel-power-host.py && python3 scripts/check-display-standby-host.py && python3 scripts/check-log-formats.py"
 result = "Added C++ integration host harnesses covering weak/strong AppleARMBacklight wake gating, KeyboardProbe publishLid deferral, ShengSleep generation/intent reconciliation, and ShengPanelPower half-rail abort handling; all 11 host suites pass under ASan/UBSan with -Werror. Not run on hardware from this branch."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/display_standby_host.c"
+revision = "a1622b05998251b495c1bd7f4837340d0676bd72"
+command = "python3 scripts/check-display-standby-host.py"
+result = "Added 11 sheng_disp_mmio_ready_state() checks across all standby states, in_system_sleep, clocks_gated, and audit_mmio_ready combinations plus lock-free/clearing wiring assertions in scripts/check-display-standby-host.py (223 C + 223 C++ checks pass under ASan/UBSan). Not run on hardware."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
