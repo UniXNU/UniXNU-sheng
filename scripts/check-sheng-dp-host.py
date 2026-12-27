@@ -28,6 +28,20 @@ with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
         if res.returncode != 0:
             raise SystemExit(f'FAIL: sheng dp host tests ({compiler} run)')
         print(f'{compiler}: {res.stdout.strip()}')
+    reg_exe = tmp_path / 'sheng-ext-display-reg-host'
+    reg_build = subprocess.run(
+        ['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+         '-fsanitize=address,undefined', '-pthread',
+         str(PACKAGE / 'tests/sheng_ext_display_reg_host.cpp'), '-o', str(reg_exe)],
+        capture_output=True, text=True)
+    if reg_build.returncode != 0:
+        sys.stderr.write(reg_build.stderr)
+        raise SystemExit('FAIL: sheng ext display reg host test (c++ build)')
+    reg_res = subprocess.run([str(reg_exe)], capture_output=True, text=True)
+    sys.stderr.write(reg_res.stderr)
+    if reg_res.returncode != 0:
+        raise SystemExit('FAIL: sheng ext display reg host test (c++ run)')
+    print(f'c++: {reg_res.stdout.strip()}')
 
 # Verify Phase 1 & Phase 2 wiring and safety invariants across board files.
 dp_src = (PACKAGE / 'ShengDp.cpp').read_text()
@@ -81,7 +95,9 @@ for marker in ('sheng_i2c_hub2_xfer', 'addr == kAddress', 'hub2XferAction', 'loo
         raise SystemExit(f'FAIL: AppleARMBacklight.cpp missing {marker!r}')
 
 ldp_src = (PACKAGE / 'LegacyDisplayProbe.cpp').read_text()
-for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach', 'dispext0'):
+for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ext_display_attach',
+               'sheng_ext_display_publish_dt', 'sheng_ext_display_is_registered',
+               'detachFromParent(dtParent, gIODTPlane)', 'dispext0'):
     if marker not in ldp_src:
         raise SystemExit(f'FAIL: LegacyDisplayProbe.cpp missing {marker!r}')
 
@@ -160,9 +176,16 @@ for marker in (
     'native_dpu_ubwc_companion_matches',
     'sheng_dp_ubwc_covers',
     'sheng_dp_dpu_flip_ubwc',
+    'dp-always-reg',
+    'ensureServiceRegistered',
+    'sheng_ext_display_publish_dt',
+    'sheng_ext_display_is_registered',
 ):
     if marker not in ext_src:
         raise SystemExit(f'FAIL: ShengExternalDisplay.cpp missing {marker!r}')
+ensure_fn = ext_src[ext_src.index('void ensureServiceRegistered('):ext_src.index('bool start(IOService *provider)')]
+if ensure_fn.index('sheng_ext_display_publish_dt()') > ensure_fn.index('IOService::registerService(options)'):
+    raise SystemExit('FAIL: ensureServiceRegistered() must publish dispext0 in gIODTPlane BEFORE IOService::registerService()')
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
