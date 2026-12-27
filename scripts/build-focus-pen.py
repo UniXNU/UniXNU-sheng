@@ -276,6 +276,33 @@ def main():
     )
     (cam_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(cam_info))
 
+    # Build native Focus Notes.app (GoodNotes/Noteshelf-style Pro handwriting + PDF annotation app for Focus Pen).
+    notes_source = ROOT / 'scripts/notes/FocusNotesApp.swift'
+    notes_icon_script = ROOT / 'scripts/notes/draw-icon.swift'
+    notes_app = out / 'Applications/Focus Notes.app'
+    notes_bin = notes_app / 'Contents/MacOS'
+    notes_bin.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sheng-focus-notes-') as notes_tmp:
+        notes_main = Path(notes_tmp) / 'main.swift'
+        shutil.copy2(notes_source, notes_main)
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
+            '-framework', 'AppKit', '-framework', 'PDFKit', '-framework', 'QuartzCore',
+            '-framework', 'UniformTypeIdentifiers', notes_main, '-o', notes_bin / 'FocusNotes')
+    build_icns(notes_icon_script, notes_app / 'Contents/Resources/AppIcon.icns')
+    notes_info = dict(
+        CFBundleIdentifier='org.unixnu.focus-notes',
+        CFBundleName='Focus Notes',
+        CFBundleDisplayName='Focus Notes',
+        CFBundleExecutable='FocusNotes',
+        CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL',
+        CFBundleVersion='1',
+        CFBundleShortVersionString='1.0',
+        LSMinimumSystemVersion='13.0',
+        NSHighResolutionCapable=True,
+    )
+    (notes_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(notes_info))
+
     # Native clients require system Bluetooth permissions, qualified on the target separately.
     # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
     pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384')
@@ -293,7 +320,9 @@ def main():
     cam_entitlements = ROOT / 'scripts/camera/camera.entitlements'
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--identifier', 'org.unixnu.camera', '--entitlements', cam_entitlements, cam_app)
-    verify_targets = [pressure, app, kb_app, cam_app] + ([appex] if appex is not None else [])
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', 'org.unixnu.focus-notes', notes_app)
+    verify_targets = [pressure, app, kb_app, cam_app, notes_app] + ([appex] if appex is not None else [])
     for target in verify_targets:
         run('codesign', '--verify', '--strict', target)
 
@@ -331,11 +360,13 @@ def main():
     (agents / 'org.unixnu.lsregister-extensions.agent.plist').write_bytes(plistlib.dumps(lsreg_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
-    sources = [ROOT / 'scripts/focus-pen.c', kb_source, kb_icon_script, cam_source, cam_icon_script, cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = [ROOT / 'scripts/focus-pen.c', kb_source, kb_icon_script, cam_source, cam_icon_script,
+               cam_entitlements, notes_source, notes_icon_script, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard',
-                   'org.unixnu.camera', 'org.unixnu.lsregister-extensions', 'org.unixnu.lsregister-extensions.agent']
+                   'org.unixnu.camera', 'org.unixnu.focus-notes',
+                   'org.unixnu.lsregister-extensions', 'org.unixnu.lsregister-extensions.agent']
     if live_activity_enabled:
         runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
     manifest = dict(
@@ -353,7 +384,7 @@ def main():
         sdk=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip(),
     )
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps(dict(out=str(out), target=args.target, compiled=5 if live_activity_enabled else 4,
+    print(json.dumps(dict(out=str(out), target=args.target, compiled=6 if live_activity_enabled else 5,
                           live_activity_enabled=live_activity_enabled,
                           live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
                           installed=False)))
