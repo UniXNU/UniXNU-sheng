@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cream notebook page card -->
+    <path
+        android:fillColor="#FFFDF7"
+        android:pathData="M28,22 L72,22 C76,22 79,25 79,29 L79,79 C79,83 76,86 72,86 L28,86 C24,86 21,83 21,79 L21,29 C21,25 24,22 28,22 Z" />
+    <!-- Red margin line -->
+    <path
+        android:strokeColor="#E11D48"
+        android:strokeWidth="1.4"
+        android:pathData="M34,24 L34,84" />
+    <!-- Ruled lines -->
+    <path
+        android:strokeColor="#93C5FD"
+        android:strokeWidth="1.2"
+        android:pathData="M38,37 L73,37 M38,47 L73,47 M38,57 L73,57 M38,67 L66,67 M38,77 L60,77" />
+    <!-- Golden yellow highlighter ribbon -->
+    <path
+        android:fillColor="#99FDE047"
+        android:pathData="M38,43 L68,43 L68,50 L38,50 Z" />
+    <!-- Handwritten signature wave -->
+    <path
+        android:strokeColor="#1D4ED8"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M40,55 Q46,49 52,55 T64,55" />
+    <!-- Stylish Focus Pen body -->
+    <path
+        android:fillColor="#1E293B"
+        android:pathData="M78,24 L86,32 L58,60 L50,52 Z" />
+    <!-- Pen gold collar -->
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M58,60 L50,52 L47,55 L55,63 Z" />
+    <!-- Pen nib -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M47,55 L55,63 L44,66 Z" />
+</vector>
