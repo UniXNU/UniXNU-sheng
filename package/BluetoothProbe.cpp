@@ -514,6 +514,12 @@ void worker(void *,wait_result_t) {
 #endif
         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
             sleepQuiesceOnWorker();
+            // Answer pending power requests without waking the quiesced UART/WCN rails so
+            // bluetoothd does not block waiting for a reply during lid-closed boot or sleep.
+            uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
+            if(command==1u && bt.powered) powerResult(true,0);
+            else if(command==2u) { e=powerOff(); bt.sleep_gated_by_us=false; powerResult(false,e); }
+            else if(command==1u) powerResult(true,-EAGAIN);
             waitUntil(nullptr, UINT64_MAX);
             continue;
         }
