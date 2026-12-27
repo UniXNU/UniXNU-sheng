@@ -193,8 +193,35 @@ def main():
     if ble_header.is_file():
         shutil.copy2(ble_header, motion_source / ble_header.name)
 
-    # Build iOS/Android-style floating popup Touch Keyboard (no private APIs; uses Accessibility for auto-popup).
+    def build_icns(draw_script, dest_icns):
+        dest_icns.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='sheng-icon-') as icon_tmp:
+            tmp_dir = Path(icon_tmp)
+            png = tmp_dir / 'icon-1024.png'
+            iconset = tmp_dir / 'AppIcon.iconset'
+            iconset.mkdir()
+            run('xcrun', 'swift', draw_script, png)
+            for name, px in (
+                ('icon_16x16.png', 16),
+                ('icon_16x16@2x.png', 32),
+                ('icon_32x32.png', 32),
+                ('icon_32x32@2x.png', 64),
+                ('icon_128x128.png', 128),
+                ('icon_128x128@2x.png', 256),
+                ('icon_256x256.png', 256),
+                ('icon_256x256@2x.png', 512),
+                ('icon_512x512.png', 512),
+                ('icon_512x512@2x.png', 1024),
+            ):
+                if px == 1024:
+                    shutil.copy2(png, iconset / name)
+                else:
+                    run('sips', '-z', str(px), str(px), png, '--out', iconset / name)
+            run('iconutil', '-c', 'icns', iconset, '-o', dest_icns)
+
+    # Build Gboard-style floating popup Touch Keyboard (Bangla Phonetic, suggestions, emoji, clipboard, Writing Tools).
     kb_source = ROOT / 'scripts/keyboard/TouchKeyboard.swift'
+    kb_icon_script = ROOT / 'scripts/keyboard/draw-icon.swift'
     kb_app = out / 'Applications/Touch Keyboard.app'
     kb_bin = kb_app / 'Contents/MacOS'
     kb_bin.mkdir(parents=True, exist_ok=True)
@@ -204,14 +231,16 @@ def main():
         run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
             '-framework', 'AppKit', '-framework', 'ApplicationServices', '-framework', 'IOKit',
             '-framework', 'QuartzCore', kb_main, '-o', kb_bin / 'TouchKeyboard')
+    build_icns(kb_icon_script, kb_app / 'Contents/Resources/AppIcon.icns')
     kb_info = dict(
         CFBundleIdentifier='org.unixnu.touch-keyboard',
         CFBundleName='Touch Keyboard',
         CFBundleDisplayName='Touch Keyboard',
         CFBundleExecutable='TouchKeyboard',
+        CFBundleIconFile='AppIcon',
         CFBundlePackageType='APPL',
-        CFBundleVersion='1',
-        CFBundleShortVersionString='1.0',
+        CFBundleVersion='2',
+        CFBundleShortVersionString='1.1',
         LSMinimumSystemVersion='13.0',
         LSUIElement=True,
         NSHighResolutionCapable=True,
@@ -220,6 +249,7 @@ def main():
 
     # Build native Apple-style AVFoundation Camera.app for Sheng Rear/Front UVC cameras.
     cam_source = ROOT / 'scripts/camera/CameraApp.swift'
+    cam_icon_script = ROOT / 'scripts/camera/draw-icon.swift'
     cam_app = out / 'Applications/Camera.app'
     cam_bin = cam_app / 'Contents/MacOS'
     cam_bin.mkdir(parents=True, exist_ok=True)
@@ -229,14 +259,16 @@ def main():
         run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
             '-framework', 'AppKit', '-framework', 'AVFoundation', '-framework', 'CoreMedia',
             '-framework', 'QuartzCore', cam_main, '-o', cam_bin / 'Camera')
+    build_icns(cam_icon_script, cam_app / 'Contents/Resources/AppIcon.icns')
     cam_info = dict(
         CFBundleIdentifier='org.unixnu.camera',
         CFBundleName='Camera',
         CFBundleDisplayName='Camera',
         CFBundleExecutable='Camera',
+        CFBundleIconFile='AppIcon',
         CFBundlePackageType='APPL',
-        CFBundleVersion='1',
-        CFBundleShortVersionString='1.0',
+        CFBundleVersion='2',
+        CFBundleShortVersionString='1.1',
         LSMinimumSystemVersion='13.0',
         NSHighResolutionCapable=True,
         NSCameraUsageDescription='Camera captures photos and videos using the built-in front and rear cameras.',
@@ -299,7 +331,7 @@ def main():
     (agents / 'org.unixnu.lsregister-extensions.agent.plist').write_bytes(plistlib.dumps(lsreg_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
-    sources = [ROOT / 'scripts/focus-pen.c', kb_source, cam_source, cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+    sources = [ROOT / 'scripts/focus-pen.c', kb_source, kb_icon_script, cam_source, cam_icon_script, cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard',
