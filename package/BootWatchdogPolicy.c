@@ -90,7 +90,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
+    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,system_profiler"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
 #endif
     ;
@@ -98,7 +98,7 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.ReportMemoryException";
 #endif
-static char policy[6144],jobs[200],enable_jobs[200];
+static char policy[16384],existing[8192],updates[8192],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -122,10 +122,10 @@ static int sheng_boot_setup_reset(proc_t p,uint64_t scratch) {
 static int append_job_state(const char **cursor,int disabled) {
  const char *c=*cursor,*e=c;while(*e && *e!=',')++e;
  if(e>c) {
-  if(strlcat(policy,"<key>",sizeof(policy))>=sizeof(policy))return EINVAL;
-  size_t at=strlen(policy);if(at+(size_t)(e-c)+1>=sizeof(policy))return EINVAL;
-  memcpy(policy+at,c,(size_t)(e-c));policy[at+(size_t)(e-c)]=0;
-  if(strlcat(policy,disabled?"</key><true/>":"</key><false/>",sizeof(policy))>=sizeof(policy))return EINVAL;
+  if(strlcat(updates,"<key>",sizeof(updates))>=sizeof(updates))return EINVAL;
+  size_t at=strlen(updates);if(at+(size_t)(e-c)+1>=sizeof(updates))return EINVAL;
+  memcpy(updates+at,c,(size_t)(e-c));updates[at+(size_t)(e-c)]=0;
+  if(strlcat(updates,disabled?"</key><true/>":"</key><false/>",sizeof(updates))>=sizeof(updates))return EINVAL;
  }
  *cursor=*e?e+1:e;return 0;
 }
@@ -141,13 +141,86 @@ static int job_in_list(const char *list,const char *start,size_t len) {
  return 0;
 }
 
+static char *sheng_find_substr(const char *s,const char *needle) {
+ size_t n=strlen(needle);
+ if(!n)return (char *)s;
+ for(;*s;++s) {
+  size_t i=0;
+  while(i<n && s[i] && s[i]==needle[i])++i;
+  if(i==n)return (char *)s;
+ }
+ return NULL;
+}
+
+// Merge one required <key>label</key><true|false/> pair into an existing XML
+// plist: replace the value of an existing key in place, or insert the pair
+// before the root </dict>. Every other entry is left exactly as it was.
+static int merge_job_state(char *out,size_t cap,const char *label,size_t label_len,int disabled) {
+ if(label_len+12>256)return EINVAL;
+ char needle[256];
+ memcpy(needle,"<key>",5);
+ memcpy(needle+5,label,label_len);
+ memcpy(needle+5+label_len,"</key>",7);
+ size_t needle_len=11+label_len;
+ const char *want=disabled?"<true/>":"<false/>";
+ size_t want_len=disabled?7:8;
+ int found=0;
+ char *p=out;
+ while((p=sheng_find_substr(p,needle))) {
+  char *v=p+needle_len;
+  while(*v==' '||*v=='\t'||*v=='\r'||*v=='\n')++v;
+  int current;size_t current_len;
+  if(!strncmp(v,"<true/>",7)){current=1;current_len=7;}
+  else if(!strncmp(v,"<false/>",8)){current=0;current_len=8;}
+  else return EINVAL;
+  found=1;
+  if(current!=disabled) {
+   size_t out_len=strlen(out);
+   size_t delta=want_len>current_len?want_len-current_len:0;
+   if(out_len+delta+1>cap)return ENOSPC;
+   if(current_len!=want_len)memmove(v+want_len,v+current_len,out_len-(size_t)(v-out)-current_len+1);
+   memcpy(v,want,want_len);
+  }
+  p=v+want_len;
+ }
+ if(found)return 0;
+ char *end=NULL;
+ for(char *q=out;(q=sheng_find_substr(q,"</dict>"))!=NULL;++q)end=q;
+ if(!end)return EINVAL;
+ size_t out_len=strlen(out);
+ if(out_len+needle_len+want_len+1>cap)return ENOSPC;
+ memmove(end+needle_len+want_len,end,out_len-(size_t)(end-out)+1);
+ memcpy(end,needle,needle_len);
+ memcpy(end+needle_len,want,want_len);
+ return 0;
+}
+
+static int merge_updates(char *out,size_t cap) {
+ const char *u=updates;
+ while(*u) {
+  if(strncmp(u,"<key>",5))return EINVAL;
+  const char *label=u+5;
+  const char *end=sheng_find_substr(label,"</key>");
+  if(!end)return EINVAL;
+  size_t label_len=(size_t)(end-label);
+  const char *value=end+6;
+  int disabled,error;size_t value_len;
+  if(!strncmp(value,"<true/>",7)){disabled=1;value_len=7;}
+  else if(!strncmp(value,"<false/>",8)){disabled=0;value_len=8;}
+  else return EINVAL;
+  if((error=merge_job_state(out,cap,label,label_len,disabled)))return error;
+  u=value+value_len;
+ }
+ return 0;
+}
+
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
 #ifdef KERNEL
  extern void sheng_wait_display_ready(uint32_t timeout_ms) __attribute__((weak_import));
  if (&sheng_wait_display_ready) sheng_wait_display_ready(3000u);
 #endif
  proc_t p=process;
- int enabled=0,error=0,fd=-1;int32_t result=0;
+ int enabled=0,error=0,fd=-1,read_fd=-1;int32_t result=0;
  PE_parse_boot_argn("disable-watchdogd",&enabled,sizeof(enabled));
  if(!PE_parse_boot_argn("disable-jobs",jobs,sizeof(jobs)))jobs[0]=0;jobs[sizeof(jobs)-1]=0;
  if(!PE_parse_boot_argn("enable-jobs",enable_jobs,sizeof(enable_jobs)))enable_jobs[0]=0;enable_jobs[sizeof(enable_jobs)-1]=0;
@@ -171,8 +244,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  const int has_macos_defaults=0;
 #endif
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !has_macos_defaults)return 0;
- policy[0]=0;if(strlcat(policy,policy_head,sizeof(policy))>=sizeof(policy))return EINVAL;
- if(enabled && strlcat(policy,policy_watchdogd,sizeof(policy))>=sizeof(policy))return EINVAL;
+ updates[0]=0;
+ if(enabled && strlcat(updates,policy_watchdogd,sizeof(updates))>=sizeof(updates))return EINVAL;
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
@@ -191,21 +264,59 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   if((error=append_job(&c)))return error;
  }
  for(const char *c=enable_jobs;*c;) {if((error=append_job_state(&c,0)))return error;}
- if(strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy))return EINVAL;
  const char *directory="/private/var/db/com.apple.xpc.launchd";
  const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ const char *temp_path="/private/var/db/com.apple.xpc.launchd/disabled.plist.policy.tmp";
  if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
  struct mkdir_args md={.path=scratch,.mode=0755};
  error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
  if(error && error!=EEXIST)goto done;
  if((error=copyout(path,scratch,strlen(path)+1)))goto done;
- // With persistent Data the previous boot's file is there: this policy is rewritten in place on every boot (it must follow the
- // boot arguments). Symlinks are still refused (O_NOFOLLOW) and the fstat check below insists on a root-owned regular file.
+ // Read the previous file first: with persistent Data its entries are owned by launchd and the system settings.
+ int have_existing=0;
+ struct open_args ro={.path=scratch,.flags=O_RDONLY|O_NOFOLLOW,.mode=0};
+ error=POLICY_CALL("launch policy read open", open(p,&ro,&result));
+ if(error==ENOENT)error=0;
+ else if(error)goto done;
+ else {
+  read_fd=result;
+  struct fstat64_args rsa={.fd=read_fd,.ub=scratch+0x800};struct stat64 rst={0};
+  if((error=POLICY_CALL("launch policy read stat", sys_fstat64(p,&rsa,&result))) || (error=copyin(rsa.ub,&rst,sizeof(rst))))goto done;
+  if((uint64_t)rst.st_size>=sizeof(existing)){error=ENOSPC;goto done;}
+  if(rst.st_uid!=0 || rst.st_gid!=0 || !S_ISREG(rst.st_mode) || (rst.st_mode&0777)!=0644 || rst.st_size<0){error=EINVAL;goto done;}
+  size_t have=0;
+  if(rst.st_size>0) {
+   while(have<(size_t)rst.st_size) {
+    size_t left=(size_t)rst.st_size-have;
+    size_t piece=left<0x1f0?left:0x1f0;
+    struct read_args rd={.fd=read_fd,.cbuf=scratch+0x200,.nbyte=piece};
+    user_ssize_t got=0;
+    if((error=POLICY_CALL("launch policy read", read(p,&rd,&got))))goto done;
+    if(got<=0 || (size_t)got>piece || copyin(scratch+0x200,existing+have,(size_t)got)){error=EIO;goto done;}
+    have+=(size_t)got;
+   }
+   have_existing=1;
+  }
+  existing[have]=0;
+  struct close_args rcl={.fd=read_fd};error=POLICY_CALL("launch policy read close", sys_close(p,&rcl,&result));
+  read_fd=-1;
+  if(error)goto done;
+  if(have_existing && strlen(existing)!=have){error=EINVAL;goto done;}
+ }
+ // Only merge the keys this policy requires; leave every existing override untouched.
+ if(have_existing) {
+  memcpy(policy,existing,strlen(existing)+1);
+  if((error=merge_updates(policy,sizeof(policy))))goto done;
+ } else {
+  policy[0]=0;
+  if(strlcat(policy,policy_head,sizeof(policy))>=sizeof(policy) || strlcat(policy,updates,sizeof(policy))>=sizeof(policy) || strlcat(policy,policy_tail,sizeof(policy))>=sizeof(policy)){error=ENOSPC;goto done;}
+ }
+ // Write the merged file to a temporary file and rename it into place, so a partial write cannot destroy the old file.
+ if((error=copyout(temp_path,scratch,strlen(temp_path)+1)))goto done;
  struct open_args op={.path=scratch,.flags=O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,.mode=0644};
  if((error=POLICY_CALL("launch policy open", open(p,&op,&result))))goto done;
  fd=result;
- // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
- // out in pieces through the 0x200 bytes at +0x200.
+ // The scratch page keeps the cache-mount environment slots at +0x400, so the policy goes out in pieces through +0x200.
  for(size_t sent=0,total=strlen(policy);sent<total;) {
   size_t piece=total-sent<0x1f0?total-sent:0x1f0;
   if((error=copyout(policy+sent,scratch+0x200,piece)))goto done;
@@ -225,7 +336,13 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  struct fstat64_args sa={.fd=fd,.ub=scratch+0x800};struct stat64 st={0};
  if((error=POLICY_CALL("launch policy stat", sys_fstat64(p,&sa,&result))) || (error=copyin(sa.ub,&st,sizeof(st))))goto done;
  if(st.st_uid!=0 || st.st_gid!=0 || !S_ISREG(st.st_mode) || (st.st_mode&0777)!=0644 || st.st_size!=(off_t)(strlen(policy)))error=EINVAL;
+ if(error)goto done;
+ {struct close_args cl={.fd=fd};error=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));fd=-1;if(error)goto done;}
+ if((error=copyout(path,scratch+0x100,strlen(path)+1)) || (error=copyout(temp_path,scratch+0x200,strlen(temp_path)+1)))goto done;
+ struct rename_args rn={.from=scratch+0x200,.to=scratch+0x100};
+ error=POLICY_CALL("launch policy rename", rename(p,&rn,&result));
  done:
+ if(read_fd>=0){struct close_args rcl={.fd=read_fd};int e=POLICY_CALL("launch policy read close", sys_close(p,&rcl,&result));if(!error)error=e;}
  if(fd>=0){struct close_args cl={.fd=fd};int e=POLICY_CALL("launch policy close", sys_close(p,&cl,&result));if(!error)error=e;}
  // A real empty migration marker selects the qualified modern override loader.
  if(!error) {

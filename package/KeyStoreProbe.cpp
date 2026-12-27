@@ -22,6 +22,7 @@
 #endif
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" int proc_selfpid(void) __attribute__((weak_import));
+extern "C" unsigned kauth_getuid(void);
 #if defined(SHENG_HAVE_AKS_IDENTITY_FILE) || defined(SHENG_HAVE_AKS_KEYBAG_FILE)
 extern "C" volatile dev_t native_owner_data_device __attribute__((weak_import));
 extern "C" volatile int native_owner_data_stage __attribute__((weak_import));
@@ -332,6 +333,7 @@ void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_
         __atomic_store_n(&slot->seq, seq, __ATOMIC_RELEASE);
     }
 }
+uint32_t native_aks_caller_uid(void) { return kauth_getuid(); }
 static void native_keyevents_probe(void) {
     unsigned enabled = 0, original = 0;
     if (!PE_parse_boot_argn("offline-key-events", &enabled, sizeof(enabled)) || enabled != 1 ||

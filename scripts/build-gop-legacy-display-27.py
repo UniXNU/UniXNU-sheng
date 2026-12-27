@@ -681,7 +681,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
-                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('ShengOrientRegistry', ()),
+                    ('FingerprintProbe', ('-Oz',)),
                     # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
                     *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
@@ -710,10 +711,10 @@ if USE_NATIVE_IOA2_AUDIO:
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
     board_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
     print('Audio: pure-kernel NativeIOA2Audio bound for iPadOS 27 (24A446)')
-for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
+for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengOrient', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ('LegacyDisplaySupport27',)):
     # Cold graph/DSP-init builders shrink dramatically under -Oz (~19.6 KiB saved in __PRELINK_TEXT).
-    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp', 'ShengBattmgr') else ()
+    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengOrient', 'ShengTftp', 'ShengBattmgr') else ()
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Local stock tuning is consumed by this existing board builder, never by a
@@ -1208,6 +1209,7 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
+            'ShengOrientCore.h', 'ShengOrient.c', 'ShengOrientRegistry.cpp',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]

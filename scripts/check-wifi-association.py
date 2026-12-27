@@ -62,6 +62,7 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
+struct { uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES]; uint32_t count; bool wildcard, success; unsigned active; } gScanPending;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;

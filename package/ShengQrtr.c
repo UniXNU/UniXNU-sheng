@@ -34,12 +34,30 @@ static const QcomPdDomain kDomainsAls[] = {
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
 extern int sheng_als_enabled(void) __attribute__((weak_import));
+extern void sheng_orient_attach(void) __attribute__((weak_import));
+extern int sheng_orient_enabled(void) __attribute__((weak_import));
 extern void sheng_tftp_attach(void) __attribute__((weak_import));
 extern void sheng_fastrpc_start(void) __attribute__((weak_import));
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
 static volatile uint32_t gServlocAns;
+
+#define SHENG_QRTR_SERVICE_HOOKS 4u
+static struct {
+    QcomQrtrServiceEvent hook;
+    void *context;
+} gServiceHooks[SHENG_QRTR_SERVICE_HOOKS];
+
+static void serviceHookDispatch(void *context, QcomQrtr *q, uint32_t service, uint32_t instance,
+                                uint32_t node, uint32_t port, int added)
+{
+    (void)context;
+    for (unsigned i = 0; i < SHENG_QRTR_SERVICE_HOOKS; ++i) {
+        const QcomQrtrServiceEvent hook = gServiceHooks[i].hook;
+        if (hook) hook(gServiceHooks[i].context, q, service, instance, node, port, added);
+    }
+}
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
 {
@@ -146,7 +164,23 @@ int sheng_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_
 
 void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context)
 {
-    qcom_qrtr_set_service_hook(&gQrtr, hook, context);
+    if (!hook) {
+        for (unsigned i = 0; i < SHENG_QRTR_SERVICE_HOOKS; ++i) {
+            gServiceHooks[i].hook = NULL;
+            gServiceHooks[i].context = NULL;
+        }
+        qcom_qrtr_set_service_hook(&gQrtr, NULL, NULL);
+        return;
+    }
+    unsigned slot = SHENG_QRTR_SERVICE_HOOKS;
+    for (unsigned i = 0; i < SHENG_QRTR_SERVICE_HOOKS; ++i) {
+        if (gServiceHooks[i].hook == hook && gServiceHooks[i].context == context) return;
+        if (!gServiceHooks[i].hook && slot == SHENG_QRTR_SERVICE_HOOKS) slot = i;
+    }
+    if (slot == SHENG_QRTR_SERVICE_HOOKS) slot = SHENG_QRTR_SERVICE_HOOKS - 1u;
+    gServiceHooks[slot].hook = hook;
+    gServiceHooks[slot].context = context;
+    qcom_qrtr_set_service_hook(&gQrtr, serviceHookDispatch, NULL);
 }
 
 void sheng_qrtr_set_data_hook(QcomQrtrReceive hook, void *context)
@@ -171,7 +205,9 @@ void sheng_qrtr_start(void)
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
     if (&sheng_als_attach) sheng_als_attach();
-    if (&sheng_als_enabled && sheng_als_enabled()) {
+    if (&sheng_orient_attach) sheng_orient_attach();
+    if ((&sheng_als_enabled && sheng_als_enabled()) ||
+        (&sheng_orient_enabled && sheng_orient_enabled())) {
         if (&sheng_tftp_attach) sheng_tftp_attach();
         if (&sheng_fastrpc_start) sheng_fastrpc_start();
     }
