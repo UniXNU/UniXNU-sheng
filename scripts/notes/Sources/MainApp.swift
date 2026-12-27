@@ -1425,13 +1425,14 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("nbCell")
+        let dotID = NSUserInterfaceItemIdentifier("dot")
         let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? {
             let v = NSTableCellView(frame: NSRect(x: 0, y: 0, width: 216, height: 50))
             v.identifier = id
             let dot = NSView(frame: NSRect(x: 6, y: 18, width: 10, height: 10))
             dot.wantsLayer = true
             dot.layer?.cornerRadius = 5
-            dot.tag = 10
+            dot.identifier = dotID
             let title = NSTextField(labelWithString: "")
             title.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
             title.lineBreakMode = .byTruncatingTail
@@ -1449,10 +1450,11 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
             return v
         }()
 
+        let dotView = cell.subviews.first(where: { $0.identifier == dotID })
         if isSearching {
             guard row < searchResults.count else { return cell }
             let hit = searchResults[row]
-            cell.viewWithTag(10)?.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
+            dotView?.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
             (cell.viewWithTag(11) as? NSTextField)?.stringValue = hit.notebook.title
             (cell.viewWithTag(12) as? NSTextField)?.stringValue = hit.snippet
             return cell
@@ -1461,7 +1463,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         guard row < NotesStore.shared.notebooks.count else { return cell }
         let nb = NotesStore.shared.notebooks[row]
         let folderColor = NotesStore.shared.colorForFolder(nb.folder, fallbackHex: nb.coverHex)
-        cell.viewWithTag(10)?.layer?.backgroundColor = folderColor.cgColor
+        dotView?.layer?.backgroundColor = folderColor.cgColor
         (cell.viewWithTag(11) as? NSTextField)?.stringValue = nb.title
         (cell.viewWithTag(12) as? NSTextField)?.stringValue = "\(nb.folder) • \(nb.pages.count)p"
         return cell
