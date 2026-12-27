@@ -1,0 +1,782 @@
+From a2792adaff7b216daeeee464578a5e910872b112 Mon Sep 17 00:00:00 2001
+From: thirjp <15990919+thirjp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:29:00 +0100
+Subject: [PATCH 1/5] fix(aks): read the selector 9 passcode from its scalar
+ inputs
+
+aks_unlock_device() in macOS 27.3 (26C5035r) calls selector 9 with four
+scalars (handle, user pointer, length, is-ACM) and no structure input.
+The keybag branch only looked at the structure input, so every password
+unlock was treated as an empty one: after the first screen lock or
+restart the bag stayed locked, and secd failed every data-protection
+keychain item with errSecInteractionNotAllowed.
+
+aks_unlock_device_with_acm() uses the same selector with the fourth
+scalar set and passes an ACM handle instead of a passcode.
+---
+ NativeKeyStoreEvents.cpp | 29 ++++++++++++++++++++++++++---
+ README.md                |  2 +-
+ test_keybag_crypto.py    | 33 +++++++++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index bfadcd9..6f4ee80 100644
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -696,7 +696,28 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+                 KeybagSnapshot snap = snapshotKeybag();
+                 if (snap.initialized && snap.hasPasscode) {
+                     const uint8_t *pass = static_cast<const uint8_t *>(args->structureInput);
+-                    const size_t passLen = args->structureInputSize;
++                    size_t passLen = args->structureInputSize;
++                    uint8_t passBuf[kMaxPasscodeBytes];
++                    const bool scalarPass = (!pass || passLen == 0u) && args->scalarInput &&
++                                            args->scalarInputCount >= 3 && args->scalarInput[2] != 0;
++                    if (scalarPass) {
++                        if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {
++                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.
++                            rc = kAksUnsupported;
++                            break;
++                        }
++                        if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {
++                            rc = kIOReturnBadArgument;
++                            break;
++                        }
++                        passLen = static_cast<size_t>(args->scalarInput[2]);
++                        if (native_aks_keybag_copyin(args->scalarInput[1], passBuf, passLen) != 0) {
++                            unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
++                            rc = kIOReturnBadArgument;
++                            break;
++                        }
++                        pass = passBuf;
++                    }
+                     if (!pass || passLen == 0u) {
+                         KeybagLockGuard guard;
+                         rc = gKeybag.isLocked() ? kAksNotPermitted : kIOReturnSuccess;
+@@ -704,8 +725,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+                     }
+                     auto cb = makeKeybagCallbacks();
+                     unixnu::aks_keybag::PreparedKey prep;
+-                    if (!unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
+-                            cb, pass, passLen, snap.salt, snap.kdf, prep)) {
++                    const bool derived = unixnu::aks_keybag::KeybagEngine::derivePasscodeKey(
++                        cb, pass, passLen, snap.salt, snap.kdf, prep);
++                    if (scalarPass) unixnu::aks_crypto::wipeMemory(passBuf, sizeof passBuf);
++                    if (!derived) {
+                         rc = kIOReturnBadArgument;
+                         break;
+                     }
+diff --git a/README.md b/README.md
+index 088f9bd..d1eec28 100644
+--- a/README.md
++++ b/README.md
+@@ -20,7 +20,7 @@ Pure-integer, constant-time software keybag and passcode verification support (o
+ - `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (`akpu`), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations), ownership enrollment state, and `'UXKW'` RFC 3394 wrapping with transparent legacy blob unwrap compatibility.
+ - `NativeKeyStoreKeybagFile.h` provides the `/private/var/.unixnu-aks-keybag-v1` persistence safeguard (`VNODE_LOOKUP_NOFOLLOW_ANY`, expected Data device check, root-owned `0600` single-link validation, `F_FULLFSYNC` with `VNOP_FSYNC` fallback only on `EINVAL`/`ENOTTY`/`ENOTSUP`).
+ - `NativeKeyStorePasscodePolicy.h` provides a bounded passcode-only credential context and policy evaluator that rejects biometry, companion, SEP, TRM, and restricted environment keys with `-14` and zeroizes secrets on removal or expiry.
+-- Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
++- Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `9` (`aks_unlock_device`) unlocks it with the passcode from its scalar inputs (handle, user pointer, length, ACM flag; an ACM handle returns `kIOReturnUnsupported`), selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
+ 
+ Run host tests with `python3 test_closed_boundary.py` and `python3 test_keybag_crypto.py`.
+ 
+diff --git a/test_keybag_crypto.py b/test_keybag_crypto.py
+index 95e3270..d3c264b 100644
+--- a/test_keybag_crypto.py
++++ b/test_keybag_crypto.py
+@@ -604,6 +604,39 @@ def main() -> None:
+     assert(c->externalMethod(11, &uKbOk) == kIOReturnSuccess && uKbOk.structureOutputSize == 32);
+     assert(memcmp(plain, key, 32) == 0);
+ 
++    // sel=9 (aks_unlock_device, macOS 27.3 ABI: handle, user pointer, length, is-ACM flag; no structure input).
++    auto unlockScalars = [&](int64_t bag, const void *p, uint64_t n, uint64_t isAcm) {
++        uint64_t in[4] = {static_cast<uint64_t>(bag), reinterpret_cast<uintptr_t>(p), n, isAcm};
++        IOExternalMethodArguments a{in, 4, nullptr, 0, nullptr, 0};
++        return c->externalMethod(9, &a);
++    };
++    auto expectState = [&](bool wantLocked, uint32_t wantFails) {
++        native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
++        assert(hasPw && locked == wantLocked && fails == wantFails);
++    };
++    const int64_t unlockBags[] = {-3, -501};
++    for (int64_t bag : unlockBags) {
++        assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
++        assert(unlockScalars(bag, nullptr, 0, 0) == (IOReturn)0xe00002e2);
++        expectState(true, 0);
++        assert(unlockScalars(bag, "nope", 4, 0) == (IOReturn)0xe00002ce);
++        expectState(true, 1);
++        assert(unlockScalars(bag, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
++        expectState(false, 0);
++    }
++    // Unreadable, malformed and ACM-handle inputs are not passcode guesses: still locked, no failure recorded.
++    assert(c->externalMethod(8, &lk) == kIOReturnSuccess);
++    test_set_fail_copyin(true);
++    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnBadArgument);
++    test_set_fail_copyin(false);
++    assert(unlockScalars(-3, nullptr, sizeof pw - 1, 0) == kIOReturnBadArgument);
++    assert(unlockScalars(-3, pw, 257, 0) == kIOReturnBadArgument);
++    assert(unlockScalars(-3, pw, static_cast<uint64_t>(int64_t{-1}), 0) == kIOReturnBadArgument);
++    const uint8_t acmHandle[16] = {1, 2, 3};
++    assert(unlockScalars(-3, acmHandle, sizeof acmHandle, 1) == (IOReturn)0xe00002c7);
++    expectState(true, 0);
++    assert(unlockScalars(-3, pw, sizeof pw - 1, 0) == kIOReturnSuccess);
++
+     // Verify passcode hook + sel=42 (macOS 27.3 ABI: 5 scalar inputs, packed user buffer in in[2]/in[3]).
+     assert(native_aks_verify_passcode_kernel(pw, sizeof pw - 1) == 0);
+     assert(native_aks_verify_passcode_kernel(reinterpret_cast<const uint8_t *>("nope"), 4) == (int32_t)0xe00002ce);
+
+From ec6b33fb8d749d9302d1843809798fadae3d3de9 Mon Sep 17 00:00:00 2001
+From: thirjp <15990919+thirjp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:29:00 +0100
+Subject: [PATCH 2/5] fix(aks): map keychain classes to their AppleKeyStore
+ protection class
+
+keyclass_t numbers the keychain classes ak=6, ck=7, dk=8, aku=9, cku=10,
+dku=11 and akpu=12. The keybag table read 6-9 as file classes A-D and had
+no entry for 10 and 11, so once a passcode existed secd could not store
+AfterFirstUnlockThisDeviceOnly or AlwaysThisDeviceOnly items
+(errSecNotAvailable), and AfterFirstUnlock items closed on screen lock.
+
+Classes 7-9 now use another class key, so new envelopes carry version 2.
+Version 1 envelopes are still opened with the table that wrapped them;
+existing keychains stay readable.
+---
+ NativeKeyStoreKeybag.h | 56 ++++++++++++++++--------
+ README.md              |  2 +-
+ test_keybag_crypto.py  | 98 ++++++++++++++++++++++++++++++++++++++----
+ 3 files changed, 128 insertions(+), 28 deletions(-)
+
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index c5bd81d..45289c1 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -44,20 +44,23 @@ constexpr uint32_t kLockUnlocked = 0u;
+ constexpr uint32_t kLockLocked = 1u;
+ constexpr uint32_t kLockDisabled = 3u;  // no passcode set
+ 
+-// Protection classes (AppleKeyStore numeric class IDs 6..12 mapped onto 5 internal slots).
++// Protection classes (AppleKeyStore numeric class IDs mapped onto 5 internal slots).
+ enum ClassIndex : uint32_t {
+-    kIdxA = 0,  // Complete (6) - unavailable while locked
+-    kIdxB = 1,  // CompleteUnlessOpen (7) - unwrap denied while locked
+-    kIdxC = 2,  // AfterFirstUnlock (8) - unlocked after first unlock since boot
+-    kIdxD = 3,  // Always (9) - always unlocked once loaded
++    kIdxA = 0,  // Complete / WhenUnlocked (1, 6, 9) - unavailable while locked
++    kIdxB = 1,  // CompleteUnlessOpen (2) - unwrap denied while locked
++    kIdxC = 2,  // AfterFirstUnlock (3, 7, 10) - unlocked after first unlock since boot
++    kIdxD = 3,  // Always (4, 5, 8, 11) - always unlocked once loaded
+     kIdxP = 4,  // WhenPasscodeSetThisDeviceOnly (12) - requires passcode, locked when locked
+     kNumClasses = 5,
+ };
+ 
+-constexpr uint32_t kKeyClassA = 6u;
+-constexpr uint32_t kKeyClassB = 7u;
+-constexpr uint32_t kKeyClassC = 8u;
+-constexpr uint32_t kKeyClassD = 9u;
++// Keychain classes from keyclass_t; the "u" variants are ThisDeviceOnly.
++constexpr uint32_t kKeyClassAk = 6u;
++constexpr uint32_t kKeyClassCk = 7u;
++constexpr uint32_t kKeyClassDk = 8u;
++constexpr uint32_t kKeyClassAku = 9u;
++constexpr uint32_t kKeyClassCku = 10u;
++constexpr uint32_t kKeyClassDku = 11u;
+ constexpr uint32_t kKeyClassAkpu = 12u;
+ 
+ // Disk slot geometry (2 x 4 KiB = 8 KiB).
+@@ -82,7 +85,8 @@ constexpr size_t kVerifierBytes = 32u;
+ 
+ // Wrapped key envelope emitted by wrapKey() when keybag passcode mode is active.
+ constexpr uint32_t kWrapMagic = 0x574b5855u;  // 'UXKW' LE
+-constexpr uint8_t kWrapVersion = 1u;
++constexpr uint8_t kWrapVersion = 2u;
++constexpr uint8_t kWrapVersion1 = 1u;         // read only: wrapped with mapVersion1Class()
+ constexpr size_t kWrapHeaderBytes = 8u;       // magic(4) + ver(1) + class(1) + reserved(2)
+ constexpr size_t kWrapMaxPlainBytes = 256u;
+ constexpr size_t kWrapMaxBlobBytes = kWrapHeaderBytes + 8u + 8u + kWrapMaxPlainBytes;  // hdr + KW_IV + len_block(8) + max
+@@ -112,12 +116,23 @@ inline uint32_t backoffSecondsForFailures(uint32_t failures) {
+ 
+ inline bool mapProtectionClass(uint32_t rawClass, ClassIndex &outIdx) {
+     switch (rawClass) {
+-    case 6u:  case 1u:  outIdx = kIdxA; return true;  // Complete (ak / aku)
+-    case 7u:  case 2u:  outIdx = kIdxB; return true;  // CompleteUnlessOpen (ck / cku)
+-    case 8u:  case 3u:  outIdx = kIdxC; return true;  // AfterFirstUnlock (dk / dku)
+-    case 9u:  case 4u:  case 5u: outIdx = kIdxD; return true;  // Always
+-    case 12u: outIdx = kIdxP; return true;            // WhenPasscodeSetThisDeviceOnly (akpu)
+-    default:  return false;
++    case 1u: case kKeyClassAk: case kKeyClassAku: outIdx = kIdxA; return true;
++    case 2u: outIdx = kIdxB; return true;
++    case 3u: case kKeyClassCk: case kKeyClassCku: outIdx = kIdxC; return true;
++    case 4u: case 5u: case kKeyClassDk: case kKeyClassDku: outIdx = kIdxD; return true;
++    case kKeyClassAkpu: outIdx = kIdxP; return true;
++    default: return false;
++    }
++}
++
++// Not migrated to the current table: a version 1 blob is only readable with the class key that wrapped it.
++inline bool mapVersion1Class(uint32_t rawClass, ClassIndex &outIdx) {
++    switch (rawClass) {
++    case 7u: outIdx = kIdxB; return true;
++    case 8u: outIdx = kIdxC; return true;
++    case 9u: outIdx = kIdxD; return true;
++    case kKeyClassCku: case kKeyClassDku: return false;
++    default: return mapProtectionClass(rawClass, outIdx);
+     }
+ }
+ 
+@@ -874,9 +889,11 @@ class KeybagEngine {
+         outLen = 0;
+         if (!initialized_ || corrupted_) return kStatusNotPermitted;
+         if (!blob || blobLen < kWrapHeaderBytes + 24u || !out) return kStatusBadArgument;
+-        if (aks_crypto::loadLe32(blob) != kWrapMagic || blob[4] != kWrapVersion) return kStatusError;
++        if (!isKeybagBlob(blob, blobLen)) return kStatusError;
+         ClassIndex idx;
+-        if (!mapProtectionClass(rawClass, idx)) return kStatusNotFound;
++        if (!(blob[4] == kWrapVersion1 ? mapVersion1Class(rawClass, idx) : mapProtectionClass(rawClass, idx))) {
++            return kStatusNotFound;
++        }
+         if (blob[5] != static_cast<uint8_t>(rawClass & 0xffu)) return kStatusError;
+         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
+         if (!classLoaded_[idx]) return kStatusNotPermitted;
+@@ -907,7 +924,8 @@ class KeybagEngine {
+ 
+     static bool isKeybagBlob(const uint8_t *blob, size_t blobLen) {
+         return blob && blobLen >= kWrapHeaderBytes &&
+-               aks_crypto::loadLe32(blob) == kWrapMagic && blob[4] == kWrapVersion;
++               aks_crypto::loadLe32(blob) == kWrapMagic &&
++               (blob[4] == kWrapVersion || blob[4] == kWrapVersion1);
+     }
+ 
+     // Serializes the active 4 KiB slot image (no plaintext keys exposed) for aks_save_bag.
+diff --git a/README.md b/README.md
+index d1eec28..b602c76 100644
+--- a/README.md
++++ b/README.md
+@@ -17,7 +17,7 @@ Optional weak callbacks `native_aks_per_user_not_found`, `native_aks_soft_screen
+ Pure-integer, constant-time software keybag and passcode verification support (opt-in via `aks-keybag=1`; recovery wipe via `passcode-reset=1`):
+ 
+ - `NativeKeyStoreCrypto.h` provides freestanding SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, algebraic constant-time AES-256, RFC 3394 AES-256 Key Wrap/Unwrap, BLAKE2b-512, and single-lane Argon2id v1.3 (zero lookup tables, zero heap allocations, zero FP/NEON instructions).
+-- `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (`akpu`), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations), ownership enrollment state, and `'UXKW'` RFC 3394 wrapping with transparent legacy blob unwrap compatibility.
++- `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (keychain classes `ak`/`aku` use A, `ck`/`cku` use C, `dk`/`dku` use D, `akpu` uses P), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations), ownership enrollment state, and `'UXKW'` version 2 RFC 3394 wrapping that also unwraps version 1 envelopes and pre-keybag blobs.
+ - `NativeKeyStoreKeybagFile.h` provides the `/private/var/.unixnu-aks-keybag-v1` persistence safeguard (`VNODE_LOOKUP_NOFOLLOW_ANY`, expected Data device check, root-owned `0600` single-link validation, `F_FULLFSYNC` with `VNOP_FSYNC` fallback only on `EINVAL`/`ENOTTY`/`ENOTSUP`).
+ - `NativeKeyStorePasscodePolicy.h` provides a bounded passcode-only credential context and policy evaluator that rejects biometry, companion, SEP, TRM, and restricted environment keys with `-14` and zeroizes secrets on removal or expiry.
+ - Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `9` (`aks_unlock_device`) unlocks it with the passcode from its scalar inputs (handle, user pointer, length, ACM flag; an ACM handle returns `kIOReturnUnsupported`), selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
+diff --git a/test_keybag_crypto.py b/test_keybag_crypto.py
+index d3c264b..87f4eeb 100644
+--- a/test_keybag_crypto.py
++++ b/test_keybag_crypto.py
+@@ -282,8 +282,8 @@ def main() -> None:
+     uint8_t plainOut[kb::kWrapMaxPlainBytes];
+     size_t lenA = 0, lenC = 0, lenP = 0, pLen = 0;
+ 
+-    assert(engine.wrapKey(kb::kKeyClassA, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
+-    assert(engine.wrapKey(kb::kKeyClassC, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
++    assert(engine.wrapKey(kb::kKeyClassAk, sampleKey, sizeof sampleKey, blobA, sizeof blobA, lenA) == kb::kStatusSuccess);
++    assert(engine.wrapKey(kb::kKeyClassCk, sampleKey, sizeof sampleKey, blobC, sizeof blobC, lenC) == kb::kStatusSuccess);
+     assert(engine.wrapKey(kb::kKeyClassAkpu, sampleKey, sizeof sampleKey, blobP, sizeof blobP, lenP) == kb::kStatusNotFound);
+ 
+     // 3. Enable passcode with Argon2id (small 32 KiB x 2 passes for fast unit test)
+@@ -300,9 +300,9 @@ def main() -> None:
+     // 4. Lock -> A, B, P blocked (0xe00002e2), C and D still readable
+     assert(engine.lock() == kb::kStatusSuccess);
+     assert(engine.isLocked() && engine.lockState() == kb::kLockLocked);
+-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
++    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+-    assert(engine.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
++    assert(engine.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+     assert(pLen == sizeof sampleKey && memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+ 
+     // 5. Wrong passcode escalation & backoff; bag wrap/unwrap NEVER returns 0xe007c008
+@@ -317,7 +317,7 @@ def main() -> None:
+     assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
+     assert(engine.blockedRemainingSec(cb) == 60);
+     // While blocked, bag unwrap MUST return 0xe00002e2, NEVER 0xe007c008.
+-    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen);
++    int32_t unwrapRc = engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen);
+     assert(unwrapRc == kb::kStatusNotPermitted && unwrapRc != kb::kStatusBlocked);
+     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusBlocked);  // even right passcode blocked during backoff
+ 
+@@ -333,7 +333,7 @@ def main() -> None:
+     env.now += 61;
+     assert(engine.unlockWithPrepared(prep1, cb) == kb::kStatusSuccess);
+     assert(!engine.isLocked() && engine.failedAttempts() == 0);
+-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
++    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+@@ -353,7 +353,7 @@ def main() -> None:
+ 
+     // Now succeed change -> existing blobs remain decryptable!
+     assert(engine.commitPasscodeChange(&prep1, prep2, cb) == kb::kStatusSuccess);
+-    assert(engine.unwrapKey(kb::kKeyClassA, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
++    assert(engine.unwrapKey(kb::kKeyClassAk, blobA, lenA, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+     assert(engine.unwrapKey(kb::kKeyClassAkpu, blobP, lenP, plainOut, sizeof plainOut, pLen) == kb::kStatusSuccess);
+     assert(memcmp(plainOut, sampleKey, sizeof sampleKey) == 0);
+@@ -378,7 +378,7 @@ def main() -> None:
+     kb::KeybagEngine corrupt;
+     assert(corrupt.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusNotPermitted);
+     assert(corrupt.isCorrupted() && corrupt.isLocked());
+-    assert(corrupt.unwrapKey(kb::kKeyClassC, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
++    assert(corrupt.unwrapKey(kb::kKeyClassCk, blobC, lenC, plainOut, sizeof plainOut, pLen) == kb::kStatusNotPermitted);
+ 
+     // Restore intact slots and test passcode_reset=1 wipe
+     memcpy(env.slots[0], savedSlot0, kb::kSlotSize);
+@@ -451,9 +451,81 @@ def main() -> None:
+     assert(st.policiesPassed == 1 && st.policiesFailed == 2 && st.biometryRejected == 2 && st.sepRejected == 3);
+ }
+ 
++// Class IDs follow keyclass_t: ak=6 ck=7 dk=8, this-device-only aku=9 cku=10 dku=11, akpu=12.
++static void testKeyClassMapping() {
++    MockEnv env;
++    auto cb = makeCb(env);
++    kb::KeybagEngine engine;
++    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
++    const uint8_t pw[] = "class-map-pass";
++    uint8_t salt[kb::kSaltBytes];
++    mockRng(&env, salt, sizeof salt);
++    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
++    kb::PreparedKey prep;
++    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
++    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
++
++    uint8_t key[16], out[kb::kWrapMaxPlainBytes];
++    for (unsigned i = 0; i < sizeof key; ++i) key[i] = static_cast<uint8_t>(0xa0 + i);
++    size_t outLen = 0;
++
++    // Version 1 envelopes for the same bag, recorded before the class table changed.
++    struct V1Blob { uint32_t cls; const char *hex; };
++    const V1Blob v1[] = {
++        {6, "55584b570106000051d3a0245cb3041f2f70230d5bb9b71f267b2a30012ec84db212e48f9a7b263c"},
++        {7, "55584b5701070000c41fd56b49b9104ca19725c05447269ef8700e62a9c6d52fc107ee0244659cd1"},
++        {8, "55584b5701080000e78e59673126350015f442e5e751f322ea1ad8925c8d8e725e788f4823c478b0"},
++        {9, "55584b57010900006043daf5a06fbf9a16182c0f3446830de55693fc1954b1eb872714335fc185bf"},
++        {12, "55584b57010c0000e347ec1ba80a51a47c1f88a413a066b6725c7afee436b4ca612a15e91a337333"},
++    };
++    auto openV1 = [&](kb::KeybagEngine &e) {
++        for (const V1Blob &b : v1) {
++            uint8_t raw[40];
++            for (size_t i = 0; i < sizeof raw; ++i) {
++                const char byteHex[3] = {b.hex[2 * i], b.hex[2 * i + 1], 0};
++                raw[i] = static_cast<uint8_t>(strtoul(byteHex, nullptr, 16));
++            }
++            assert(kb::KeybagEngine::isKeybagBlob(raw, sizeof raw));
++            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) == kb::kStatusSuccess);
++            assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
++        }
++    };
++    openV1(engine);
++
++    uint8_t blobs[13][kb::kWrapMaxBlobBytes];
++    size_t lens[13] = {};
++    for (uint32_t c = 6; c <= 12; ++c) {
++        assert(engine.wrapKey(c, key, sizeof key, blobs[c], sizeof blobs[c], lens[c]) == kb::kStatusSuccess);
++        assert(kb::KeybagEngine::isKeybagBlob(blobs[c], lens[c]));
++    }
++    assert(engine.wrapKey(13, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotFound);
++    auto expectOpen = [&](kb::KeybagEngine &e, uint32_t c, bool readable) {
++        const int32_t rc = e.unwrapKey(c, blobs[c], lens[c], out, sizeof out, outLen);
++        assert(rc == (readable ? kb::kStatusSuccess : kb::kStatusNotPermitted));
++        if (readable) assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
++        uint8_t tmp[kb::kWrapMaxBlobBytes];
++        size_t tmpLen = 0;
++        assert(e.wrapKey(c, key, sizeof key, tmp, sizeof tmp, tmpLen) == rc);
++    };
++    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, true);
++
++    // Screen lock: only the WhenUnlocked classes (ak, aku, akpu) close.
++    assert(engine.lock() == kb::kStatusSuccess);
++    for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, c != 6 && c != 9 && c != 12);
++
++    // Restart: everything is closed until the first unlock, then both envelope versions open.
++    kb::KeybagEngine rebooted;
++    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
++    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, false);
++    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
++    for (uint32_t c = 6; c <= 12; ++c) expectOpen(rebooted, c, true);
++    openV1(rebooted);
++}
++
+ int main() {
+     testCryptoVectors();
+     testKeybagLifecycle();
++    testKeyClassMapping();
+     puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
+     return 0;
+ }
+@@ -588,6 +660,16 @@ def main() -> None:
+     assert(c->externalMethod(10, &wKb) == kIOReturnSuccess);
+     assert(unixnu::aks_keybag::KeybagEngine::isKeybagBlob(kbBlob, wKb.structureOutputSize));
+ 
++    // secd's ThisDeviceOnly classes (cku=10, dku=11) wrap through sel=10 as well.
++    for (uint64_t cls = 10; cls <= 11; ++cls) {
++        uint64_t wInU[2] = {0, cls};
++        uint8_t blobU[512];
++        IOExternalMethodArguments wU{wInU, 2, wOut, 1, blobU, sizeof blobU, nullptr, 0, key, sizeof key};
++        assert(c->externalMethod(10, &wU) == kIOReturnSuccess && wOut[0] == cls);
++        IOExternalMethodArguments uU{wInU, 2, nullptr, 0, plain, sizeof plain, nullptr, 0, blobU, wU.structureOutputSize};
++        assert(c->externalMethod(11, &uU) == kIOReturnSuccess && memcmp(plain, key, 32) == 0);
++    }
++
+     // Lock via sel=8 -> unwrap Class A fails (0xe00002e2), empty unlock sel=9 fails (0xe00002e2).
+     uint64_t devBag[1] = {static_cast<uint64_t>(static_cast<int64_t>(-3))};
+     IOExternalMethodArguments lk{devBag, 1, nullptr, 0, nullptr, 0};
+
+From 6edf30c84439799ef2a70f0bca208677e51fca08 Mon Sep 17 00:00:00 2001
+From: thirjp <15990919+thirjp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:29:00 +0100
+Subject: [PATCH 3/5] fix(aks): do not count selector 42 ACM handles as
+ passcode guesses
+
+aks_verify_password_with_acm() calls selector 42 with the fifth scalar
+set and packs an ACM handle where the passcode normally is. The handle
+was hashed as a passcode, so it always failed and moved the bag toward
+backoff although nobody had entered a wrong passcode.
+---
+ NativeKeyStoreEvents.cpp |  5 +++++
+ README.md                |  2 +-
+ test_keybag_crypto.py    | 11 +++++++++++
+ 3 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index 6f4ee80..f1181dd 100644
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -907,6 +907,11 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+                 rc = kAksNotFound;
+                 break;
+             }
++            if (args->scalarInput[4] != 0) {
++                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.
++                rc = kAksUnsupported;
++                break;
++            }
+             const uint64_t packedAddr = args->scalarInput[2];
+             const uint64_t packedLen = args->scalarInput[3];
+             if (packedAddr == 0 || packedLen < 4u || packedLen > kMaxPackedVerifyBytes) {
+diff --git a/README.md b/README.md
+index b602c76..3299ea0 100644
+--- a/README.md
++++ b/README.md
+@@ -20,7 +20,7 @@ Pure-integer, constant-time software keybag and passcode verification support (o
+ - `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (keychain classes `ak`/`aku` use A, `ck`/`cku` use C, `dk`/`dku` use D, `akpu` uses P), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations), ownership enrollment state, and `'UXKW'` version 2 RFC 3394 wrapping that also unwraps version 1 envelopes and pre-keybag blobs.
+ - `NativeKeyStoreKeybagFile.h` provides the `/private/var/.unixnu-aks-keybag-v1` persistence safeguard (`VNODE_LOOKUP_NOFOLLOW_ANY`, expected Data device check, root-owned `0600` single-link validation, `F_FULLFSYNC` with `VNOP_FSYNC` fallback only on `EINVAL`/`ENOTTY`/`ENOTSUP`).
+ - `NativeKeyStorePasscodePolicy.h` provides a bounded passcode-only credential context and policy evaluator that rejects biometry, companion, SEP, TRM, and restricted environment keys with `-14` and zeroizes secrets on removal or expiry.
+-- Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `9` (`aks_unlock_device`) unlocks it with the passcode from its scalar inputs (handle, user pointer, length, ACM flag; an ACM handle returns `kIOReturnUnsupported`), selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
++- Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `9` (`aks_unlock_device`) unlocks it with the passcode from its scalar inputs (handle, user pointer, length, ACM flag; an ACM handle returns `kIOReturnUnsupported`), selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnUnsupported` for an ACM handle and `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
+ 
+ Run host tests with `python3 test_closed_boundary.py` and `python3 test_keybag_crypto.py`.
+ 
+diff --git a/test_keybag_crypto.py b/test_keybag_crypto.py
+index 87f4eeb..837ebdf 100644
+--- a/test_keybag_crypto.py
++++ b/test_keybag_crypto.py
+@@ -733,6 +733,17 @@ def main() -> None:
+                            reinterpret_cast<uintptr_t>(packedBad), packedBadLen, 0};
+     IOExternalMethodArguments vpBad{vpInBad, 5, nullptr, 0, nullptr, 0};
+     assert(c->externalMethod(42, &vpBad) == (IOReturn)0xe00002ce);
++    // An ACM handle (in[4] != 0) is not a passcode guess: no failure is recorded.
++    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
++    const uint32_t failsBeforeAcm = fails;
++    uint8_t packedAcm[256] = {};
++    size_t packedAcmLen = packVerifyItem(packedAcm, acmHandle, sizeof acmHandle);
++    uint64_t vpInAcm[5] = {static_cast<uint64_t>(static_cast<int64_t>(-3)), 0,
++                           reinterpret_cast<uintptr_t>(packedAcm), packedAcmLen, 1};
++    IOExternalMethodArguments vpAcm{vpInAcm, 5, nullptr, 0, nullptr, 0};
++    assert(c->externalMethod(42, &vpAcm) == (IOReturn)0xe00002c7);
++    native_aks_query_keybag_state(&hasPw, &locked, &fails, &blocked);
++    assert(fails == failsBeforeAcm);
+     // Malformed / copyin failure / per-user checks on sel=42.
+     test_set_fail_copyin(true);
+     assert(c->externalMethod(42, &vpOk) == kIOReturnBadArgument);
+
+From f8e849a6d811420ed4bb25324364f833d147789c Mon Sep 17 00:00:00 2001
+From: thirjp <15990919+thirjp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:29:00 +0100
+Subject: [PATCH 4/5] fix(aks): restart the passcode backoff at boot instead of
+ storing its deadline
+
+The deadline was saved as uptime and compared with the uptime of the next
+boot. A sheng that recorded its seventh failure 2173 s into one boot
+refused the correct passcode for the first 3073 s of the next one, so the
+login unlock always failed with 0xe007c008. The same comparison let a
+short stored deadline expire early.
+
+Only the failure count is stored now. Loading the bag starts the wait for
+that count again, and the old deadline bytes stay reserved.
+---
+ NativeKeyStoreKeybag.h | 23 +++++++++-------------
+ README.md              |  2 +-
+ test_keybag_crypto.py  | 43 ++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 15 deletions(-)
+
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index 45289c1..2b16c08 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -166,7 +166,7 @@ struct SlotOffsets {
+     static constexpr size_t kKdfMemKiB = 28;
+     static constexpr size_t kPbkdf2Iters = 32;
+     static constexpr size_t kFailedAttempts = 36;
+-    static constexpr size_t kBlockedUntilSec = 40;
++    // Bytes 40..47 are reserved (zero).
+     static constexpr size_t kSalt = 48;            // 32 B
+     static constexpr size_t kWrappedMaster = 80;   // 40 B
+     static constexpr size_t kWrappedClass = 120;   // 5 * 40 = 200 B
+@@ -182,7 +182,6 @@ struct SlotImage {
+     uint32_t kdfMemKiB = 0;
+     uint32_t pbkdf2Iters = 0;
+     uint32_t failedAttempts = 0;
+-    uint64_t blockedUntilSec = 0;
+     uint8_t salt[kSaltBytes] = {};
+     uint8_t wrappedMaster[kWrappedKeyBytes] = {};
+     uint8_t wrappedClass[kNumClasses][kWrappedKeyBytes] = {};
+@@ -203,7 +202,6 @@ struct SlotImage {
+         aks_crypto::storeLe32(out + SlotOffsets::kKdfMemKiB, kdfMemKiB);
+         aks_crypto::storeLe32(out + SlotOffsets::kPbkdf2Iters, pbkdf2Iters);
+         aks_crypto::storeLe32(out + SlotOffsets::kFailedAttempts, failedAttempts);
+-        aks_crypto::storeLe64(out + SlotOffsets::kBlockedUntilSec, blockedUntilSec);
+         memcpy(out + SlotOffsets::kSalt, salt, kSaltBytes);
+         memcpy(out + SlotOffsets::kWrappedMaster, wrappedMaster, kWrappedKeyBytes);
+         memcpy(out + SlotOffsets::kWrappedClass, wrappedClass, sizeof wrappedClass);
+@@ -231,7 +229,6 @@ struct SlotImage {
+         kdfMemKiB = aks_crypto::loadLe32(in + SlotOffsets::kKdfMemKiB);
+         pbkdf2Iters = aks_crypto::loadLe32(in + SlotOffsets::kPbkdf2Iters);
+         failedAttempts = aks_crypto::loadLe32(in + SlotOffsets::kFailedAttempts);
+-        blockedUntilSec = aks_crypto::loadLe64(in + SlotOffsets::kBlockedUntilSec);
+         if (generation == 0u) return false;
+         memcpy(salt, in + SlotOffsets::kSalt, kSaltBytes);
+         memcpy(wrappedMaster, in + SlotOffsets::kWrappedMaster, kWrappedKeyBytes);
+@@ -443,7 +440,8 @@ class KeybagEngine {
+         hasPasscode_ = (slot_.flags & kSlotFlagHasPasscode) != 0u;
+         hasOwnership_ = (slot_.flags & kSlotFlagHasOwnership) != 0u;
+         failedAttempts_ = slot_.failedAttempts;
+-        blockedUntilSec_ = slot_.blockedUntilSec;
++        // Not a stored deadline: the clock is uptime, so one recorded before a restart could block for hours or not at all.
++        startBackoffLocked(cb);
+         initialized_ = true;
+ 
+         if (!hasPasscode_) {
+@@ -646,7 +644,6 @@ class KeybagEngine {
+             SlotImage next = slot_;
+             next.generation = generation_ + 1u;
+             next.failedAttempts = 0u;
+-            next.blockedUntilSec = 0u;
+             uint32_t target = 0;
+             if (persistLocked(cb, next, target)) {
+                 slot_ = next;
+@@ -684,7 +681,6 @@ class KeybagEngine {
+             SlotImage next = slot_;
+             next.generation = generation_ + 1u;
+             next.failedAttempts = 0u;
+-            next.blockedUntilSec = 0u;
+             uint32_t target = 0;
+             if (persistLocked(cb, next, target)) {
+                 slot_ = next;
+@@ -742,7 +738,6 @@ class KeybagEngine {
+         next.pbkdf2Iters = newPrepared.pbkdf2Iters;
+         next.generation = generation_ + 1u;
+         next.failedAttempts = 0u;
+-        next.blockedUntilSec = 0u;
+         memcpy(next.salt, newPrepared.salt, kSaltBytes);
+         const bool wrapOk = aks_crypto::aes256KeyWrap(newComposite, masterKey_, kKeyBytes, next.wrappedMaster);
+         aks_crypto::wipeMemory(newComposite, sizeof newComposite);
+@@ -794,7 +789,6 @@ class KeybagEngine {
+         next.pbkdf2Iters = 0u;
+         next.generation = generation_ + 1u;
+         next.failedAttempts = 0u;
+-        next.blockedUntilSec = 0u;
+         memset(next.salt, 0, kSaltBytes);
+         const bool wrapOk = aks_crypto::aes256KeyWrap(devKek, verifiedMaster, kKeyBytes, next.wrappedMaster);
+         aks_crypto::wipeMemory(devKek, sizeof devKek);
+@@ -945,16 +939,17 @@ class KeybagEngine {
+     }
+ 
+ private:
++    void startBackoffLocked(const KeybagCallbacks &cb) {
++        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
++        blockedUntilSec_ = (wait > 0u && cb.nowSeconds) ? cb.nowSeconds(cb.ctx) + wait : 0u;
++    }
++
+     void recordFailureLocked(const KeybagCallbacks &cb) {
+         ++failedAttempts_;
+-        const uint32_t wait = backoffSecondsForFailures(failedAttempts_);
+-        if (wait > 0u && cb.nowSeconds) {
+-            blockedUntilSec_ = cb.nowSeconds(cb.ctx) + wait;
+-        }
++        startBackoffLocked(cb);
+         SlotImage next = slot_;
+         next.generation = generation_ + 1u;
+         next.failedAttempts = failedAttempts_;
+-        next.blockedUntilSec = blockedUntilSec_;
+         uint32_t target = 0;
+         if (persistLocked(cb, next, target)) {
+             slot_ = next;
+diff --git a/README.md b/README.md
+index 3299ea0..a1ae32d 100644
+--- a/README.md
++++ b/README.md
+@@ -17,7 +17,7 @@ Optional weak callbacks `native_aks_per_user_not_found`, `native_aks_soft_screen
+ Pure-integer, constant-time software keybag and passcode verification support (opt-in via `aks-keybag=1`; recovery wipe via `passcode-reset=1`):
+ 
+ - `NativeKeyStoreCrypto.h` provides freestanding SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, algebraic constant-time AES-256, RFC 3394 AES-256 Key Wrap/Unwrap, BLAKE2b-512, and single-lane Argon2id v1.3 (zero lookup tables, zero heap allocations, zero FP/NEON instructions).
+-- `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (keychain classes `ak`/`aku` use A, `ck`/`cku` use C, `dk`/`dku` use D, `akpu` uses P), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations), ownership enrollment state, and `'UXKW'` version 2 RFC 3394 wrapping that also unwraps version 1 envelopes and pre-keybag blobs.
++- `NativeKeyStoreKeybag.h` provides a non-encrypting dual-slot 4 KiB keybag covering protection classes A/B/C/D/P (keychain classes `ak`/`aku` use A, `ck`/`cku` use C, `dk`/`dku` use D, `akpu` uses P), monotonic generations with SHA-256 integrity, torn-write recovery, fail-closed dual corruption (`0xe00002e2`), two-phase passcode changes, backoff (`0,0,0,0,60,300,900,900,3600` seconds returning `0xe007c008` strictly on passcode operations; a restart begins the current step again), ownership enrollment state, and `'UXKW'` version 2 RFC 3394 wrapping that also unwraps version 1 envelopes and pre-keybag blobs.
+ - `NativeKeyStoreKeybagFile.h` provides the `/private/var/.unixnu-aks-keybag-v1` persistence safeguard (`VNODE_LOOKUP_NOFOLLOW_ANY`, expected Data device check, root-owned `0600` single-link validation, `F_FULLFSYNC` with `VNOP_FSYNC` fallback only on `EINVAL`/`ENOTTY`/`ENOTSUP`).
+ - `NativeKeyStorePasscodePolicy.h` provides a bounded passcode-only credential context and policy evaluator that rejects biometry, companion, SEP, TRM, and restricted environment keys with `-14` and zeroizes secrets on removal or expiry.
+ - Exported C entry points: `native_aks_keybag_load_slots`, `native_aks_verify_passcode_kernel`, `native_aks_set_passcode_kernel`, `native_aks_remove_passcode_kernel`, `native_aks_enroll_ownership_kernel`, and `native_aks_query_keybag_state`. When `aks-keybag=1` is enabled and the keybag is initialized, selector `9` (`aks_unlock_device`) unlocks it with the passcode from its scalar inputs (handle, user pointer, length, ACM flag; an ACM handle returns `kIOReturnUnsupported`), selector `42` (`aks_verify_password`) verifies device passcodes (returning `kIOReturnUnsupported` for an ACM handle and `kIOReturnNotFound` on per-user handles when `perUserNotFoundEnabled()` is active) and selector `84` (`aks_fv_owners_exist`, sub-op `17`) reports ownership status.
+diff --git a/test_keybag_crypto.py b/test_keybag_crypto.py
+index 837ebdf..685b03f 100644
+--- a/test_keybag_crypto.py
++++ b/test_keybag_crypto.py
+@@ -522,9 +522,52 @@ def main() -> None:
+     openV1(rebooted);
+ }
+ 
++// The clock is uptime, so a deadline recorded in one boot means nothing in the next.
++static void testBackoffAcrossRestart() {
++    MockEnv env;
++    env.now = 3000;
++    auto cb = makeCb(env);
++    kb::KeybagEngine engine;
++    assert(engine.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
++    const uint8_t pw[] = "restart-pass", bad[] = "restart-typo";
++    uint8_t salt[kb::kSaltBytes];
++    mockRng(&env, salt, sizeof salt);
++    kb::KdfParams params{kb::kKdfPbkdf2Sha256, 0, 0, 1000};
++    kb::PreparedKey prep, badPrep;
++    assert(kb::KeybagEngine::derivePasscodeKey(cb, pw, sizeof pw - 1, salt, params, prep));
++    assert(kb::KeybagEngine::derivePasscodeKey(cb, bad, sizeof bad - 1, salt, params, badPrep));
++    assert(engine.commitPasscodeChange(nullptr, prep, cb) == kb::kStatusSuccess);
++
++    auto restartAt = [&](uint64_t uptime, uint32_t wantFailures, uint32_t wantWait) {
++        env.now = uptime;
++        kb::KeybagEngine e;
++        assert(e.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
++        assert(e.isLocked() && e.failedAttempts() == wantFailures);
++        assert(e.blockedRemainingSec(cb) == wantWait);
++    };
++    for (int i = 0; i < 4; ++i) assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusWrongPasscode);
++    restartAt(30, 4, 0);
++    env.now = 3000;
++    assert(engine.unlockWithPrepared(badPrep, cb) == kb::kStatusBlocked);
++    assert(engine.blockedRemainingSec(cb) == 60);
++
++    // An early restart waits the full step once, not until the previous boot's uptime; a late one cannot skip it.
++    restartAt(30, 5, 60);
++    restartAt(90000, 5, 60);
++
++    env.now = 30;
++    kb::KeybagEngine rebooted;
++    assert(rebooted.loadFromSlots(env.slots[0], env.slots[1], cb) == kb::kStatusSuccess);
++    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusBlocked && rebooted.failedAttempts() == 5);
++    env.now = 90;
++    assert(rebooted.unlockWithPrepared(prep, cb) == kb::kStatusSuccess);
++    restartAt(30, 0, 0);
++}
++
+ int main() {
+     testCryptoVectors();
+     testKeybagLifecycle();
++    testBackoffAcrossRestart();
+     testKeyClassMapping();
+     puts("PASS: crypto vectors (SHA-256, HMAC, PBKDF2, AES-256 FIPS197, RFC3394, BLAKE2b, Argon2id p=1), dual-slot keybag, and passcode policy");
+     return 0;
+
+From 92c5580977106e923b4ba6cf4b9c48564b2f57b7 Mon Sep 17 00:00:00 2001
+From: thirjp <15990919+thirjp@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:33:22 +0100
+Subject: [PATCH 5/5] fix(aks): keep version 1 AfterFirstUnlock items open at
+ screen lock
+
+Version 1 envelopes hold AfterFirstUnlock items (ck) under the class B
+key, and a screen lock wiped that key. Keychain items saved before the
+class table was corrected therefore failed with kIOReturnNotPermitted
+until the next unlock.
+
+Keep the class B key at lock and refuse class 2 itself while locked.
+---
+ NativeKeyStoreKeybag.h | 13 ++++++++-----
+ test_keybag_crypto.py  | 10 ++++++++--
+ 2 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index 2b16c08..e851df2 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -322,16 +322,19 @@ class KeybagEngine {
+     }
+ 
+     void lockVolatileClassesLocked() {
+-        // Class A, B, and P keys are wiped from RAM while locked; C and D remain available after first unlock.
++        // Class A and P keys are wiped from RAM while locked; C and D remain available after first unlock. B is not wiped:
++        // version 1 wrapped AfterFirstUnlock items (ck) with it. classAvailable() closes class 2 instead.
+         aks_crypto::wipeMemory(classKey_[kIdxA], kKeyBytes);
+-        aks_crypto::wipeMemory(classKey_[kIdxB], kKeyBytes);
+         aks_crypto::wipeMemory(classKey_[kIdxP], kKeyBytes);
+         classLoaded_[kIdxA] = false;
+-        classLoaded_[kIdxB] = false;
+         classLoaded_[kIdxP] = false;
+         aks_crypto::wipeMemory(masterKey_, sizeof masterKey_);
+     }
+ 
++    bool classAvailable(ClassIndex idx, uint32_t rawClass) const {
++        return classLoaded_[idx] && !(locked_ && rawClass == 2u);
++    }
++
+     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
+         if (!cb.writeSlot) return false;
+         targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
+@@ -849,7 +852,7 @@ class KeybagEngine {
+         ClassIndex idx;
+         if (!mapProtectionClass(rawClass, idx)) return kStatusNotFound;
+         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
+-        if (!classLoaded_[idx]) return kStatusNotPermitted;
++        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
+ 
+         // Plaintext payload: [len_le16, reserved(6)] + plain + zero pad to 8-byte boundary.
+         uint8_t buf[8u + kWrapMaxPlainBytes];
+@@ -890,7 +893,7 @@ class KeybagEngine {
+         }
+         if (blob[5] != static_cast<uint8_t>(rawClass & 0xffu)) return kStatusError;
+         if (idx == kIdxP && !hasPasscode_) return kStatusNotFound;
+-        if (!classLoaded_[idx]) return kStatusNotPermitted;
++        if (!classAvailable(idx, rawClass)) return kStatusNotPermitted;
+ 
+         const size_t wrappedLen = blobLen - kWrapHeaderBytes;
+         if ((wrappedLen % 8u) != 0u || wrappedLen > 8u + 8u + kWrapMaxPlainBytes) return kStatusError;
+diff --git a/test_keybag_crypto.py b/test_keybag_crypto.py
+index 685b03f..4e06030 100644
+--- a/test_keybag_crypto.py
++++ b/test_keybag_crypto.py
+@@ -478,7 +478,7 @@ def main() -> None:
+         {9, "55584b57010900006043daf5a06fbf9a16182c0f3446830de55693fc1954b1eb872714335fc185bf"},
+         {12, "55584b57010c0000e347ec1ba80a51a47c1f88a413a066b6725c7afee436b4ca612a15e91a337333"},
+     };
+-    auto openV1 = [&](kb::KeybagEngine &e) {
++    auto openV1 = [&](kb::KeybagEngine &e, bool locked = false) {
+         for (const V1Blob &b : v1) {
+             uint8_t raw[40];
+             for (size_t i = 0; i < sizeof raw; ++i) {
+@@ -486,7 +486,10 @@ def main() -> None:
+                 raw[i] = static_cast<uint8_t>(strtoul(byteHex, nullptr, 16));
+             }
+             assert(kb::KeybagEngine::isKeybagBlob(raw, sizeof raw));
+-            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) == kb::kStatusSuccess);
++            const bool closed = locked && (b.cls == 6 || b.cls == 12);
++            assert(e.unwrapKey(b.cls, raw, sizeof raw, out, sizeof out, outLen) ==
++                   (closed ? kb::kStatusNotPermitted : kb::kStatusSuccess));
++            if (closed) continue;
+             assert(outLen == sizeof key && memcmp(out, key, sizeof key) == 0);
+         }
+     };
+@@ -512,6 +515,9 @@ def main() -> None:
+     // Screen lock: only the WhenUnlocked classes (ak, aku, akpu) close.
+     assert(engine.lock() == kb::kStatusSuccess);
+     for (uint32_t c = 6; c <= 12; ++c) expectOpen(engine, c, c != 6 && c != 9 && c != 12);
++    // Version 1 wrapped ck (7) with the class B key, which file class 2 loses at screen lock.
++    openV1(engine, true);
++    assert(engine.wrapKey(2, key, sizeof key, out, sizeof out, outLen) == kb::kStatusNotPermitted);
+ 
+     // Restart: everything is closed until the first unlock, then both envelope versions open.
+     kb::KeybagEngine rebooted;

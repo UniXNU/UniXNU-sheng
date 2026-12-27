@@ -218,6 +218,26 @@ jobs:
             exit 1
           fi
 
+      - name: patch AppleKeyStoreState with PR #10 keybag unlock fix
+        run: |
+          if git -C UniXNU/drivers/AppleKeyStoreState apply --check ../../../device/patches/aks-keybag-unlock-pr10.patch; then
+            git -C UniXNU/drivers/AppleKeyStoreState apply ../../../device/patches/aks-keybag-unlock-pr10.patch
+            echo "Applied aks-keybag-unlock-pr10.patch cleanly"
+          else
+            echo "AppleKeyStoreState PR #10 patch failed check" >&2
+            exit 1
+          fi
+
+      - name: patch UniXNU with PR #452 APFS volume group and PowerLog unlock
+        run: |
+          if git -C UniXNU apply --check ../device/patches/unixnu-macos-volgroup-pr452.patch; then
+            git -C UniXNU apply ../device/patches/unixnu-macos-volgroup-pr452.patch
+            echo "Applied unixnu-macos-volgroup-pr452.patch cleanly"
+          else
+            echo "UniXNU PR #452 patch failed check" >&2
+            exit 1
+          fi
+
       - name: patch UniXNU runtime for focus_pen
         run: |
           python3 - <<'PY'
