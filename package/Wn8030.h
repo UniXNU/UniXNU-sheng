@@ -135,6 +135,13 @@ int wn8030_parse(const uint8_t frame[WN8030_FRAME_BYTES], Wn8030Frame *out);
 unsigned wn8030_touchpad_report(const uint8_t in[WN8030_TOUCHPAD_REPORT], uint8_t out[WN8030_TOUCHPAD_REPORT]);
 extern int wn8030_keep_lone_contact;   /* 1: keep a report's only touching contact without confidence (boot argument keyboard-lone=1) */
 
+/* Remaps a 9-byte keyboard report (report ID 0x05) when wn8030_mac_layout is non-zero so the cover's bottom-row modifiers
+ * flanking Space match an Apple MacBook layout (CapsLock, Control, Option, Command, Space, Command, Option): Left Alt (0x04) and
+ * Left GUI (0x08) swap, Right Alt (0x40) becomes Right Command (0x80), and Right Control (0x10), Right GUI (0x80) or the physical
+ * Menu key (usage 0x65 in bytes 3..8, compacted out of the key array) becomes Right Option (0x40). */
+void wn8030_keyboard_report(const uint8_t in[WN8030_KEYBOARD_REPORT], uint8_t out[WN8030_KEYBOARD_REPORT]);
+extern int wn8030_mac_layout;          /* 1: MacBook modifier layout (default on macOS; boot argument keyboard-mac-layout=0|1) */
+
 /* What the touchpad's reports carried, for the boot log. A touching contact without confidence is one the controller itself takes for
  * a palm, so a report whose touching contacts all lack confidence moves nothing on the host: whether those contacts lie still (a hand
  * at rest) or travel like a finger is what the pairs, their travel and the kept reports show. */

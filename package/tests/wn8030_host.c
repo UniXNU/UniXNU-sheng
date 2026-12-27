@@ -638,6 +638,69 @@ int main(int argc, char **argv)
         const uint8_t key_a[WN8030_KEYBOARD_REPORT]    = {WN8030_KEYBOARD_ID, 0x00, 0, 0x04, 0, 0, 0, 0, 0};
         CHECK(!wn8030_is_typing_key(mod_only) && wn8030_is_typing_key(key_a));
     }
+    /* MacBook modifier layout remapping (keyboard-mac-layout): enabled vs disabled across left and right modifiers flanking Space. */
+    {
+        const int initial_mac_layout = wn8030_mac_layout;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        CHECK(initial_mac_layout == 1);
+#else
+        CHECK(initial_mac_layout == 0);
+#endif
+        static const struct {
+            uint8_t in[WN8030_KEYBOARD_REPORT];
+            uint8_t mac[WN8030_KEYBOARD_REPORT];
+        } cases[] = {
+            /* Preserved modifiers and keys: LCtrl (0x01), LShift (0x02), RShift (0x20), CapsLock (0x39), Space (0x2c) */
+            {{5, 0x01, 0, 0x06, 0, 0, 0, 0, 0}, {5, 0x01, 0, 0x06, 0, 0, 0, 0, 0}},
+            {{5, 0x02, 0, 0x39, 0, 0, 0, 0, 0}, {5, 0x02, 0, 0x39, 0, 0, 0, 0, 0}},
+            {{5, 0x20, 0, 0x2c, 0, 0, 0, 0, 0}, {5, 0x20, 0, 0x2c, 0, 0, 0, 0, 0}},
+            /* Left of Space: LAlt (0x04) -> LCmd (0x08), LGUI (0x08) -> LOpt (0x04) */
+            {{5, 0x04, 0, 0x06, 0, 0, 0, 0, 0}, {5, 0x08, 0, 0x06, 0, 0, 0, 0, 0}},
+            {{5, 0x08, 0, 0x2b, 0, 0, 0, 0, 0}, {5, 0x04, 0, 0x2b, 0, 0, 0, 0, 0}},
+            /* Right of Space: RAlt (0x40) -> RCmd (0x80), RCtrl (0x10) / RGUI (0x80) -> ROpt (0x40) */
+            {{5, 0x40, 0, 0x14, 0, 0, 0, 0, 0}, {5, 0x80, 0, 0x14, 0, 0, 0, 0, 0}},
+            {{5, 0x10, 0, 0x04, 0, 0, 0, 0, 0}, {5, 0x40, 0, 0x04, 0, 0, 0, 0, 0}},
+            {{5, 0x80, 0, 0x04, 0, 0, 0, 0, 0}, {5, 0x40, 0, 0x04, 0, 0, 0, 0, 0}},
+            /* Multi-modifier chords flanking Space */
+            {{5, 0x06, 0, 0x16, 0, 0, 0, 0, 0}, {5, 0x0a, 0, 0x16, 0, 0, 0, 0, 0}},
+            {{5, 0x0c, 0, 0x29, 0, 0, 0, 0, 0}, {5, 0x0c, 0, 0x29, 0, 0, 0, 0, 0}},
+            {{5, 0x65, 0, 0x07, 0, 0, 0, 0, 0}, {5, 0xa9, 0, 0x07, 0, 0, 0, 0, 0}},
+            {{5, 0xff, 0, 0x04, 0, 0, 0, 0, 0}, {5, 0xef, 0, 0x04, 0, 0, 0, 0, 0}},
+            /* Physical Menu/Application key (0x65) right of RAlt -> ROpt (0x40) + key slot compaction across bytes 3..8 */
+            {{5, 0x00, 0, 0x65, 0, 0, 0, 0, 0}, {5, 0x40, 0, 0, 0, 0, 0, 0, 0}},
+            {{5, 0x04, 0, 0x65, 0x04, 0x05, 0, 0, 0}, {5, 0x48, 0, 0x04, 0x05, 0, 0, 0, 0}},
+            {{5, 0x00, 0, 0x04, 0x65, 0x05, 0x06, 0, 0}, {5, 0x40, 0, 0x04, 0x05, 0x06, 0, 0, 0}},
+            {{5, 0x02, 0, 0x04, 0x05, 0x06, 0x07, 0x08, 0x65}, {5, 0x42, 0, 0x04, 0x05, 0x06, 0x07, 0x08, 0}},
+            {{5, 0x00, 0, 0x65, 0x09, 0x65, 0x0a, 0x65, 0x0b}, {5, 0x40, 0, 0x09, 0x0a, 0x0b, 0, 0, 0}},
+            /* ErrorRollOver {1,1,1,1,1,1} and non-keyboard report IDs */
+            {{5, 0x04, 0, 1, 1, 1, 1, 1, 1}, {5, 0x08, 0, 1, 1, 1, 1, 1, 1}},
+            {{6, 0x54, 0, 0x65, 0x04, 0, 0, 0, 0}, {6, 0x54, 0, 0x65, 0x04, 0, 0, 0, 0}},
+        };
+        uint8_t mapped[WN8030_KEYBOARD_REPORT];
+        wn8030_mac_layout = 0;
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+            memset(mapped, 0xaa, sizeof mapped);
+            wn8030_keyboard_report(cases[i].in, mapped);
+            CHECK(memcmp(mapped, cases[i].in, WN8030_KEYBOARD_REPORT) == 0);
+        }
+        wn8030_mac_layout = 1;
+        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+            memset(mapped, 0xaa, sizeof mapped);
+            wn8030_keyboard_report(cases[i].in, mapped);
+            CHECK(memcmp(mapped, cases[i].mac, WN8030_KEYBOARD_REPORT) == 0);
+            memcpy(mapped, cases[i].in, WN8030_KEYBOARD_REPORT);
+            wn8030_keyboard_report(mapped, mapped);
+            CHECK(memcmp(mapped, cases[i].mac, WN8030_KEYBOARD_REPORT) == 0);
+        }
+        /* Holding Right Option (physical 0x65 Menu key) alone leaves key slots 3..8 empty so Option+click is not treated as typing. */
+        const uint8_t menu_only[WN8030_KEYBOARD_REPORT] = {5, 0x00, 0, 0x65, 0, 0, 0, 0, 0};
+        wn8030_keyboard_report(menu_only, mapped);
+        CHECK(mapped[1] == 0x40u && !wn8030_is_typing_key(mapped));
+        wn8030_mac_layout = 0;
+        wn8030_keyboard_report(menu_only, mapped);
+        CHECK(mapped[1] == 0x00u && mapped[3] == 0x65u && wn8030_is_typing_key(mapped));
+        wn8030_mac_layout = initial_mac_layout;
+    }
     printf("PASS WN8030: %u checks\n", checks);
     return 0;
 }
