@@ -32,10 +32,16 @@ def expected(image):
 
 
 with tempfile.TemporaryDirectory() as tmp:
-    exe = Path(tmp) / 'wn8030-host'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
-                    str(PACKAGE / 'tests/wn8030_host.c'), str(PACKAGE / 'Wn8030.c'), '-o', str(exe)], check=True)
-    result = subprocess.run([str(exe)] + ([str(FIRMWARE)] if FIRMWARE.is_file() else []), capture_output=True, text=True)
+    for macos in (0, 1):
+        exe = Path(tmp) / f'wn8030-host-{macos}'
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+                        f'-DXNU_TARGET_OS_OSX={macos}', str(PACKAGE / 'tests/wn8030_host.c'), str(PACKAGE / 'Wn8030.c'),
+                        '-o', str(exe)], check=True)
+        result = subprocess.run([str(exe)] + ([str(FIRMWARE)] if (macos == 1 and FIRMWARE.is_file()) else []),
+                                capture_output=True, text=True)
+        if result.returncode != 0 or not result.stdout.rstrip().splitlines()[-1].startswith('PASS'):
+            sys.stderr.write(result.stderr)
+            sys.exit(1)
 sys.stderr.write(result.stderr)
 lines = dict(line.split(' ', 1) for line in result.stdout.splitlines() if ' ' in line)
 ok = result.returncode == 0 and result.stdout.rstrip().splitlines()[-1].startswith('PASS')
