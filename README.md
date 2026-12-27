@@ -110,6 +110,10 @@ This branch builds on upstream `UniXNU-sheng` (`macOS 27.3 / 26C5035r`) with the
 - **Wi-Fi Location Services & non-destructive launchd policy**: Applied PR `#328` (`APPLE80211_M_SCAN_CACHE_UPDATED` in `WifiNet.cpp`) for Wi-Fi Location Services and PR `#329`'s atomic `disabled.plist` merge in `BootWatchdogPolicy.c`.
 - **CI Packaging**: Added `macos-26-intel` runner support with prebuilt tools and fast Swift/fingerprint prechecks in [.github/workflows/package.yml](.github/workflows/package.yml) (standard `userdata` partition preserved).
 
+### Credits & Upstream References
+- **Xiaomi Focus Pen developer**: **[ianchb](https://github.com/ianchb)** — original Focus Pen dock/BLE/pressure reverse-engineering and implementations adapted into the native macOS stack ([`ianchb/xiaomi-pen-status`](https://github.com/ianchb/xiaomi-pen-status), `GPL-2.0-only`; [`ianchb/xiaomi-sheng-thp`](https://github.com/ianchb/xiaomi-sheng-thp), `Apache-2.0`; [`ianchb/sm8550-mainline`](https://github.com/ianchb/sm8550-mainline) `qcom_battmgr.c` wire IDs `0x53–0x5b`; full attribution and license texts in [scripts/pen/UPSTREAM.json](scripts/pen/UPSTREAM.json) and [scripts/pen/licenses](scripts/pen/licenses)).
+- **Original UniXNU platform & `sheng` macOS 27.3 port**: **[UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)** and **[UniXNU/UniXNU](https://github.com/UniXNU/UniXNU)** maintainers and contributors (including `rpone` for the `sheng` macOS 27.3 port and native macOS Focus Pen adaptation, and `lihaoyun6` for `UniXNU/QcomCamera#1` 10-bit BT.709 ISP improvements).
+
 ## Record and License
 
 See [porting.toml](porting.toml) for subsystem records. Licensed under [BSD-2-Clause-Patent](LICENSE).
