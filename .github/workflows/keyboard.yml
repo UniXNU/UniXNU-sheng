@@ -1,0 +1,24 @@
+name: keyboard
+
+# Build the ShengKeyboard touch keyboard app for UniXNU macOS on sheng.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ShengKeyboard.app
+        run: |
+          chmod +x tools/keyboard/build.sh
+          tools/keyboard/build.sh
+          cd tools/keyboard
+          ditto -c -k --keepParent ShengKeyboard.app ShengKeyboard.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShengKeyboard
+          path: tools/keyboard/ShengKeyboard.zip
