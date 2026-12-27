@@ -12,9 +12,11 @@ import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-directory = ROOT / '.cache/firmware/sheng'
-fingerprint_manifest = json.loads((ROOT / 'firmware/fingerprint/manifest.json').read_text())
-fingerprint_dir = ROOT / '.cache/firmware/qcom/sm8550/sheng'
+import os
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
+directory = DEVICE / '.cache/firmware/sheng'
+fingerprint_manifest = json.loads((DEVICE / 'firmware/fingerprint/manifest.json').read_text())
+fingerprint_dir = DEVICE / '.cache/firmware/qcom/sm8550/sheng'
 
 
 def fingerprint_tas_ready():
@@ -32,9 +34,8 @@ def fingerprint_tas_ready():
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--delete-archive', action='store_true')
 args = parser.parse_args()
-import os
 import tomllib
-board = Path(os.environ.get('UNIXNU_DEVICE') or ROOT) / 'board.toml'
+board = DEVICE / 'board.toml'
 image = tomllib.load(open(board, 'rb'))['firmware']['image']
 record_path = directory / 'porting-inputs.json'
 if record_path.is_file():

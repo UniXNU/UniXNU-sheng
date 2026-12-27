@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import mmap
+import os
 import struct
 import sys
 from pathlib import Path
@@ -175,9 +176,11 @@ class Fat16Image:
 
 def find_manifest(start: Path = Path.cwd()) -> Path | None:
     script_root = Path(__file__).resolve().parents[1]
+    device = Path(os.environ.get("UNIXNU_DEVICE") or start)
     candidates = [
         start / "firmware/fingerprint/manifest.json",
         start / "UniXNU-sheng/firmware/fingerprint/manifest.json",
+        device / "firmware/fingerprint/manifest.json",
         script_root / "UniXNU-sheng/firmware/fingerprint/manifest.json",
         script_root / "firmware/fingerprint/manifest.json",
     ]

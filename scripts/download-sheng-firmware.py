@@ -15,12 +15,13 @@ import urllib.request
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-directory = ROOT / '.cache/firmware/sheng'
-BOARD = Path(os.environ.get('UNIXNU_DEVICE') or ROOT) / 'board.toml'
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
+directory = DEVICE / '.cache/firmware/sheng'
+BOARD = DEVICE / 'board.toml'
 image = tomllib.load(open(BOARD, 'rb'))['firmware']['image']
 URL, MD5 = image['url'], image['md5']
-fingerprint_manifest = json.loads((ROOT / 'firmware/fingerprint/manifest.json').read_text())
-fingerprint_dir = ROOT / '.cache/firmware/qcom/sm8550/sheng'
+fingerprint_manifest = json.loads((DEVICE / 'firmware/fingerprint/manifest.json').read_text())
+fingerprint_dir = DEVICE / '.cache/firmware/qcom/sm8550/sheng'
 
 
 def fingerprint_tas_ready():
