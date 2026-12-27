@@ -107,7 +107,7 @@ This branch builds on upstream `UniXNU-sheng` (`macOS 27.3 / 26C5035r`) with the
 - **Apple Account & Data Protection Keychain unlock**: Applied `AppleKeyStoreState` PR `#10` ([patches/aks-keybag-unlock-pr10.patch](patches/aks-keybag-unlock-pr10.patch)) plus `native_aks_caller_uid()` in `KeyStoreProbe.cpp` and `vmm-hide` for `AppleIDSettings`, `followupd`, `FollowUpUI`, `cdpd`, `cloudd`, and `accountsd`, fixing `secd` `-25291` / `-25308` lockouts and "Update Apple Account Settings" sign-in loops.
 - **File Provider (Google Drive / OneDrive) & APFS Volume Group**: Bumped companion pins to `UniXNU 988d8af` (`csops-entitlements-teamid`, `AppleKeyStoreState 2051df3`) and `NativeMetal 100be55` (pure-GPU Turnip YCbCr CSC + persistent shader cache), and applied `UniXNU` PR `#452` ([patches/unixnu-macos-volgroup-pr452.patch](patches/unixnu-macos-volgroup-pr452.patch)) to expose `MNT_EXT_ROOT_DATA_VOL` and `VOL_CAP_FMT_VOL_GROUPS`.
 - **Wi-Fi Location Services & non-destructive launchd policy**: Applied PR `#328` (`APPLE80211_M_SCAN_CACHE_UPDATED` in `WifiNet.cpp`) for Wi-Fi Location Services and PR `#329`'s atomic `disabled.plist` merge in `BootWatchdogPolicy.c`.
-- **CI & Dual-Boot Packaging**: Added `macos-26-intel` runner support with prebuilt tools, fast Swift/fingerprint prechecks, and a dual-boot `ShengUfs` `"linux"` partition override in [.github/workflows/package.yml](.github/workflows/package.yml) *(fork-specific; remove that step when targeting standard `userdata`)*.
+- **CI Packaging**: Added `macos-26-intel` runner support with prebuilt tools and fast Swift/fingerprint prechecks in [.github/workflows/package.yml](.github/workflows/package.yml) (standard `userdata` partition preserved).
 
 ## Record and License
 
