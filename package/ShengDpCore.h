@@ -266,6 +266,9 @@ enum ShengPs5169Mode {
 #define SHENG_DPU_DMA4                  0x2d000u // SSPP_DMA4 (catalog 0x2c000 + 0x1000, len 0x344)
 #define SHENG_DPU_DMA5                  0x2f000u // SSPP_DMA5 (catalog 0x2e000 + 0x1000, len 0x344)
 #define SHENG_DPU_INTF0                 0x35000u // INTF_0 (INTF_DP, catalog 0x34000 + 0x1000)
+#define SHENG_DPU_INTF_TIMING_EN        0x000u   // INTF_TIMING_ENGINE_EN
+#define SHENG_DPU_INTF_STATUS           0x26cu   // INTF_STATUS (bit 0 = ACTIVE)
+#define SHENG_DPU_INTF_STATUS_ACTIVE    0x00000001u
 #define SHENG_DPU_LM4                   0x49000u // LM_4 (catalog 0x48000 + 0x1000)
 #define SHENG_DPU_LM5                   0x4a000u // LM_5 (catalog 0x49000 + 0x1000)
 #define SHENG_DPU_MERGE3D2              0x51000u // MERGE_3D_2 (catalog 0x50000 + 0x1000)

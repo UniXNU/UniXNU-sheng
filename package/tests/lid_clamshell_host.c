@@ -125,6 +125,73 @@ static void without_frame_counts(void)
     CHECK(lid_backlight_wake_ready(false, 0, 0, LID_BACKLIGHT_WAKE_BLIND_MS));
 }
 
+static void clamshell_wake_policy_gating(void)
+{
+    // WakeOnClamshell=0 defers open reports while system is sleeping so IOPMrootDomain's
+    // bare-open userActivityCount increment cannot promote DarkWake entry to full wake.
+    CHECK(lid_clamshell_should_defer_open(false, false, true));
+    CHECK(!lid_clamshell_should_defer_open(false, true, true));
+    CHECK(!lid_clamshell_should_defer_open(false, false, false));
+    CHECK(!lid_clamshell_should_defer_open(true, false, true));
+    CHECK(!lid_clamshell_should_defer_open(true, true, true));
+
+    // kIOPMSetValue bit is attached only when WakeOnClamshell is enabled.
+    const uint32_t openMsg = 0x10u;
+    const uint32_t setValue = 1u << 16;
+    CHECK(lid_clamshell_open_notification(openMsg, setValue, true) == (openMsg | setValue));
+    CHECK(lid_clamshell_open_notification(openMsg, setValue, false) == openMsg);
+}
+
+static void backlight_generation_wake_policy(void)
+{
+    // display(true) arms only when dark/waiting with lid open and neither PM-asleep nor sleeping.
+    CHECK(lid_backlight_should_arm_on_display(true, false, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(false, false, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, true, false, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, false, true, false));
+    CHECK(!lid_backlight_should_arm_on_display(true, false, false, true));
+    CHECK(!lid_backlight_should_arm_on_display(true, true, true, true));
+
+    // Revalidation rejects stale armSeq, mismatched wakeGen, or racing sleep/display-off/lid-close/!mmio_ready.
+    CHECK(lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 6u, 2u, 2u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 3u, false, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, true, true, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, false, false, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, true, false, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, true, true));
+    CHECK(!lid_backlight_can_commit_wake(5u, 5u, 2u, 2u, false, true, false, false, false));
+
+    // Stale timer generation cancels immediately.
+    CHECK(lid_backlight_wake_step(false, false, true, false, true, true, true, 2000u) == LidBacklightWakeCancel);
+
+    // 1500 ms timeout keeps waiting while sleeping, !mmio_ready, lid closed, or display off.
+    CHECK(lid_backlight_wake_step(true, false, true, true, true, false, true, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, false, false, true, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, true, true, false, true, true, true, 1500u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, false, false, true, true, true, 1500u) == LidBacklightWakeWait);
+
+    // Cycle-scoped confirmation API active: waits for confirmed presentation or 1500 ms idle fallback.
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, 20u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, LID_BACKLIGHT_WAKE_TIMEOUT_MS - 1u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, true, true, 0u) == LidBacklightWakeLight);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, true, LID_BACKLIGHT_WAKE_TIMEOUT_MS) == LidBacklightWakeLight);
+
+    // Without cycle-scoped confirmation API: explicit 600 ms blind fallback (never trusts raw swapstat[10], never stalls 1500 ms).
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, false, LID_BACKLIGHT_WAKE_BLIND_MS - 1u) == LidBacklightWakeWait);
+    CHECK(lid_backlight_wake_step(true, false, true, false, true, false, false, LID_BACKLIGHT_WAKE_BLIND_MS) == LidBacklightWakeLight);
+    CHECK(lid_backlight_wake_step(true, false, true, false, false, false, false, LID_BACKLIGHT_WAKE_BLIND_MS) == LidBacklightWakeWait);
+
+    // Cycle-mode selection: pre-wake cycle API applies even at liveGen == 0; wake-only API requires liveGen != 0.
+    CHECK(lid_backlight_select_cycle_mode(true, true, 0u));
+    CHECK(lid_backlight_select_cycle_mode(true, false, 0u));
+    CHECK(lid_backlight_select_cycle_mode(true, true, 3u));
+    CHECK(!lid_backlight_select_cycle_mode(false, true, 0u));
+    CHECK(lid_backlight_select_cycle_mode(false, true, 3u));
+    CHECK(!lid_backlight_select_cycle_mode(false, false, 0u));
+    CHECK(!lid_backlight_select_cycle_mode(false, false, 3u));
+}
+
 int main(void)
 {
     open_at_start_is_not_told();
@@ -140,6 +207,8 @@ int main(void)
     woken_panel_times_out();
     frame_count_wraps();
     without_frame_counts();
+    clamshell_wake_policy_gating();
+    backlight_generation_wake_policy();
     printf("checks %u\n", checks);
     return 0;
 }
