@@ -45,8 +45,10 @@ standby_src = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
 for marker in ('disp-standby', 'SHENG_DISP_MODE_AUDIT', 'sheng_disp_mmio_clocks_ready',
                'sheng_display_standby_probe', 'sheng_display_standby_diag_row',
                'sheng_display_standby_control', 'sheng_display_standby_notify',
-               'sheng_display_standby_wait_awake', 'sheng_display_standby_sleep_quiesce',
-               'sheng_display_standby_wake_async', 'sheng_disp_dma_pa_valid',
+               'sheng_display_standby_wait_awake', 'sheng_display_standby_mmio_ready',
+               'sheng_display_standby_sleep_quiesce', 'sheng_display_standby_wake_async',
+               'sheng_disp_mmio_ready_state', 'syncMmioReadyLocked', 'gMmioReady',
+               'sheng_disp_dma_pa_valid',
                'SHENG_MIPI_DCS_SET_DISPLAY_OFF', 'SHENG_MIPI_DCS_ENTER_SLEEP_MODE',
                'SHENG_MIPI_DCS_EXIT_SLEEP_MODE', 'SHENG_MIPI_DCS_SET_DISPLAY_ON',
                'sheng_touch_post_display_wake', 'gStandbyWaitNeeded'):
@@ -112,6 +114,22 @@ quiesce_end = standby_src.index('extern "C" void sheng_display_standby_wake_asyn
 quiesce_body = standby_src[quiesce_start:quiesce_end]
 if '__atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);' not in quiesce_body:
     raise SystemExit('FAIL: sheng_display_standby_sleep_quiesce() must arm gStandbyWaitNeeded')
+if '__atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);' not in quiesce_body:
+    raise SystemExit('FAIL: sheng_display_standby_sleep_quiesce() must clear gMmioReady')
+mmio_start = standby_src.index('extern "C" bool sheng_display_standby_mmio_ready(')
+mmio_end = standby_src.index('extern "C" void sheng_display_standby_sleep_quiesce(', mmio_start)
+mmio_body = standby_src[mmio_start:mmio_end]
+for marker in ('__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)',
+               '__atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE)'):
+    if marker not in mmio_body:
+        raise SystemExit(f'FAIL: sheng_display_standby_mmio_ready() missing {marker!r}')
+for forbidden in ('IOLockLock', 'IOSleep', 'thread_block', 'wantOff'):
+    if forbidden in mmio_body:
+        raise SystemExit(f'FAIL: sheng_display_standby_mmio_ready() must be lock-free and side-effect-free ({forbidden!r})')
+gate_start = standby_src.index('bool gateDispCcClocks(')
+gate_end = standby_src.index('bool ungateDispCcClocks(', gate_start)
+if '__atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);' not in standby_src[gate_start:gate_end]:
+    raise SystemExit('FAIL: gateDispCcClocks() must clear gMmioReady before gating clocks')
 # notify(true) must arm gStandbyWaitNeeded immediately so a flip calling wait_awake() during the 500 ms debounce
 # cancels wantOff instead of letting the worker blank an actively flipping display.
 notify_start = standby_src.index('extern "C" void sheng_display_standby_notify(')
