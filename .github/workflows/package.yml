@@ -268,8 +268,16 @@ jobs:
               trust_new = "or request.get('fingerprint') or request.get('focus_pen')):"
               assert trust_old in text, f"Expected trust-cache anchor not found in {bbr}"
               text = text.replace(trust_old, trust_new, 1)
+              cam_old = "        if body[:4] in (b'\\xcf\\xfa\\xed\\xfe', b'\\xca\\xfe\\xba\\xbe'):\n"
+              cam_new = (
+                  cam_old
+                  + "            if name == 'Applications/Camera.app/Contents/MacOS/Camera':\n"
+                  + "                continue  # Keep Camera.app non-platform so macOS tccd allows interactive Camera prompts\n"
+              )
+              assert cam_old in text, f"Expected addon_hashes Mach-O anchor not found in {bbr}"
+              text = text.replace(cam_old, cam_new, 1)
               bbr.write_text(text)
-              print("Patched build-boot-runtime.py -> focus_pen")
+              print("Patched build-boot-runtime.py -> focus_pen (Camera.app non-platform for TCC)")
 
           rt = Path("UniXNU/scripts/unixnu/runtime.py")
           rtext = rt.read_text()
