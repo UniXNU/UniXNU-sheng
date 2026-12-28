@@ -212,20 +212,25 @@ class NoteCanvasView(context: Context, private val store: NotesStore) : View(con
 
     fun fitPageToViewIfNeeded() {
         if (width <= 0 || height <= 0) return
-        val fitScale = min((width - 40f) / page.width, (height - 40f) / page.height)
-        zoomScale = max(0.4f, min(1.5f, fitScale))
+        val marginX = 24f
+        val marginY = 24f
+        val fitScale = min((width - marginX * 2f) / page.width, (height - marginY * 2f) / page.height)
+        zoomScale = max(0.25f, min(1.8f, fitScale))
         centerPageInView()
+        invalidateCache()
         hasInitializedViewport = true
     }
 
     private fun centerPageInView() {
-        panX = max(20f, (width - page.width * zoomScale) * 0.5f)
-        panY = max(20f, (height - page.height * zoomScale) * 0.5f)
+        panX = (width - page.width * zoomScale) * 0.5f
+        panY = max(16f, (height - page.height * zoomScale) * 0.5f)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (!hasInitializedViewport && w > 0 && h > 0) fitPageToViewIfNeeded()
+        if (w > 0 && h > 0 && (!hasInitializedViewport || abs(w - oldw) > 40)) {
+            fitPageToViewIfNeeded()
+        }
     }
 
     private fun screenToPage(sx: Float, sy: Float): PointF =
