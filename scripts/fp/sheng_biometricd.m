@@ -126,6 +126,9 @@ static uint32_t sheng_owner_uid(void)
 static pthread_mutex_t gDisplayLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gDisplayCond = PTHREAD_COND_INITIALIZER;
 static BOOL gDisplayAsleep = NO;
+static BOOL gSystemAsleep = NO;
+static BOOL gDeepWakePending = NO;
+static uint64_t gSystemSleepEpoch = 0;
 
 static BOOL sheng_display_read_asleep_from_system(void)
 {
@@ -134,12 +137,20 @@ static BOOL sheng_display_read_asleep_from_system(void)
     return CGDisplayIsAsleep(display) ? YES : NO;
 }
 
+static void sheng_display_broadcast_waiters(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    pthread_cond_broadcast(&gDisplayCond);
+    pthread_mutex_unlock(&gDisplayLock);
+}
+
 static void sheng_display_set_asleep(BOOL asleep)
 {
     BOOL changed = NO;
     pthread_mutex_lock(&gDisplayLock);
     changed = (gDisplayAsleep != asleep);
     gDisplayAsleep = asleep;
+    if (!asleep && !gSystemAsleep) gDeepWakePending = NO;
     pthread_cond_broadcast(&gDisplayCond);
     pthread_mutex_unlock(&gDisplayLock);
     if (changed) TLOG("display state event asleep=%d", asleep ? 1 : 0);
@@ -150,8 +161,36 @@ static void sheng_display_sync_state(void)
     BOOL asleep = sheng_display_read_asleep_from_system();
     pthread_mutex_lock(&gDisplayLock);
     gDisplayAsleep = asleep;
+    if (!asleep && !gSystemAsleep) gDeepWakePending = NO;
+    pthread_cond_broadcast(&gDisplayCond);
     pthread_mutex_unlock(&gDisplayLock);
     TLOG("display initial asleep=%d", asleep ? 1 : 0);
+}
+
+static void sheng_system_will_sleep(void)
+{
+    uint64_t epoch = 0;
+    pthread_mutex_lock(&gDisplayLock);
+    gDisplayAsleep = YES;
+    gSystemAsleep = YES;
+    gDeepWakePending = YES;
+    gSystemSleepEpoch++;
+    epoch = gSystemSleepEpoch;
+    pthread_cond_broadcast(&gDisplayCond);
+    pthread_mutex_unlock(&gDisplayLock);
+    TLOG("system sleep event epoch=%llu", (unsigned long long)epoch);
+}
+
+static void sheng_system_did_wake(void)
+{
+    BOOL asleep = sheng_display_read_asleep_from_system();
+    pthread_mutex_lock(&gDisplayLock);
+    gSystemAsleep = NO;
+    gDisplayAsleep = asleep;
+    if (!asleep) gDeepWakePending = NO;
+    pthread_cond_broadcast(&gDisplayCond);
+    pthread_mutex_unlock(&gDisplayLock);
+    TLOG("system wake event display_asleep=%d", asleep ? 1 : 0);
 }
 
 static bool sheng_display_is_asleep(void)
@@ -162,14 +201,100 @@ static bool sheng_display_is_asleep(void)
     return asleep ? true : false;
 }
 
+static BOOL sheng_system_is_asleep(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    BOOL asleep = gSystemAsleep;
+    pthread_mutex_unlock(&gDisplayLock);
+    return asleep;
+}
+
+static BOOL sheng_deep_wake_pending(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    BOOL pending = gDeepWakePending;
+    pthread_mutex_unlock(&gDisplayLock);
+    return pending;
+}
+
+static uint64_t sheng_system_sleep_epoch(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    uint64_t epoch = gSystemSleepEpoch;
+    pthread_mutex_unlock(&gDisplayLock);
+    return epoch;
+}
+
+static BOOL sheng_prewake_allowed(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    BOOL allowed = gDisplayAsleep && !gSystemAsleep && !gDeepWakePending;
+    pthread_mutex_unlock(&gDisplayLock);
+    return allowed;
+}
+
 static BOOL sheng_display_wait_until_awake(uint64_t seq, _Atomic uint64_t *activeSeq)
 {
     pthread_mutex_lock(&gDisplayLock);
-    while (gDisplayAsleep && atomic_load(activeSeq) == seq)
+    while ((gDisplayAsleep || gSystemAsleep || gDeepWakePending) &&
+           atomic_load(activeSeq) == seq)
         pthread_cond_wait(&gDisplayCond, &gDisplayLock);
-    BOOL awake = (!gDisplayAsleep && atomic_load(activeSeq) == seq);
+    BOOL awake = (!gDisplayAsleep && !gSystemAsleep && !gDeepWakePending &&
+                  atomic_load(activeSeq) == seq);
     pthread_mutex_unlock(&gDisplayLock);
     return awake;
+}
+
+static BOOL sheng_wait_deep_wake_display(uint64_t seq, uint32_t uid, _Atomic uint64_t *activeSeq)
+{
+    TLOG("match waiting display uid=%u", uid);
+    if (!sheng_display_wait_until_awake(seq, activeSeq)) return NO;
+    TLOG("match display awake uid=%u", uid);
+    return YES;
+}
+
+struct sheng_wait_cancel_ctx {
+    _Atomic uint64_t *seq;
+    uint64_t expected;
+    BOOL watchDisplay;
+};
+
+static int sheng_prewake_cancel_cb(void *ctx)
+{
+    struct sheng_wait_cancel_ctx *c = (struct sheng_wait_cancel_ctx *)ctx;
+    if (!c || !c->seq) return 1;
+    if (atomic_load(c->seq) != c->expected) return 1;
+    return sheng_prewake_allowed() ? 0 : 1;
+}
+
+static int sheng_awake_cancel_cb(void *ctx)
+{
+    struct sheng_wait_cancel_ctx *c = (struct sheng_wait_cancel_ctx *)ctx;
+    if (!c || !c->seq) return 1;
+    if (atomic_load(c->seq) != c->expected) return 1;
+    if (c->watchDisplay &&
+        (sheng_display_is_asleep() || sheng_system_is_asleep() || sheng_deep_wake_pending()))
+        return 1;
+    return 0;
+}
+
+/* While shallow asleep a matched result is held as pending. It is only
+ * released when the display wakes with the same finger still on the sensor. */
+static int sheng_hold_pending_match(sheng_fpc_client *c, uint64_t seq,
+                                    _Atomic uint64_t *activeSeq, uint64_t epoch)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    while (atomic_load(activeSeq) == seq && gDisplayAsleep && !gSystemAsleep &&
+           !gDeepWakePending && gSystemSleepEpoch == epoch) {
+        pthread_cond_wait(&gDisplayCond, &gDisplayLock);
+    }
+    BOOL valid = (atomic_load(activeSeq) == seq) && !gDisplayAsleep && !gSystemAsleep &&
+                 !gDeepWakePending && (gSystemSleepEpoch == epoch);
+    pthread_mutex_unlock(&gDisplayLock);
+    if (!valid) return 0;
+    int lost = 0;
+    if (sheng_fpc_check_lost(c, &lost, NULL) != 0) return 0;
+    return lost == 0 ? 1 : 0;
 }
 
 /* ---- AppleKeyStore state query helpers (selector 7 flags + selector 17 DER state) ---- */
@@ -1223,6 +1348,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 {
     BiometricOperation *previous = _currentOp;
     _currentOp = op;
+    sheng_display_broadcast_waiters();
     if (previous != nil && previous != op) {
         [self finishInterruptedOperation:previous];
     }
@@ -1234,6 +1360,16 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
         if (atomic_load(&_activeSeq) != seq) return;
         int rc = sheng_fpc_wait_release(&gFpc, 250u);
         if (rc == 0 || atomic_load(&_activeSeq) != seq) return;
+    }
+}
+
+- (void)waitForReleaseLowPowerWithSeq:(uint64_t)seq
+{
+    for (int i = 0; i < 120; i++) {
+        if (atomic_load(&_activeSeq) != seq || !sheng_prewake_allowed()) return;
+        int lost = 0;
+        if (sheng_fpc_check_lost(&gFpc, &lost, NULL) == 0 && lost) return;
+        usleep(250000);
     }
 }
 
@@ -1467,71 +1603,198 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
     dispatch_async(_hwQueue, ^{
         if (atomic_load(&_activeSeq) != seq) return;
-        /* Do not run unlock matching before the display wakes. This also lets a
-         * deep-sleep power-button wake with a finger resting on the sensor begin
-         * detection only after wake, instead of relying on a pre-sleep result. */
-        if (forUnlock && sheng_display_is_asleep()) {
-            TLOG("match waiting display uid=%u", uid);
-            if (!sheng_display_wait_until_awake(seq, &_activeSeq)) return;
-            TLOG("match display awake uid=%u", uid);
-        }
-        int lock_rc = fpc_session_begin();
+        int lock_rc = 0;
         uint32_t enrolled = 0;
         int32_t ta_status = -1;
-        int begin_rc = lock_rc ? lock_rc : sheng_fpc_begin_identify(&gFpc, &enrolled, &ta_status);
-        if (begin_rc != 0) {
-            TERR("match begin failed rc=%d ta=%d enrolled=%u", begin_rc, ta_status, enrolled);
-            fpc_session_end();
-            dispatch_async(cmdQ, ^{
-                if (atomic_load(&_activeSeq) == seq) {
-                    if (self->_currentOp == op) self->_currentOp = nil;
-                    uint32_t sks = 0;
-                    [self performGetSKSLockStateCommand:uid outState:&sks];
-                    NSDictionary *details = @{
-                        @"BKMatchDetailLockoutState": @(sks),
-                        @"BKMatchDetailUnlocked": @NO,
-                        @"BKMatchDetailCredentialAdded": @NO,
-                        @"BKMatchDetailResultIgnored": @NO,
-                    };
-                    [client matchResult:nil details:details];
-                    [self switchToNextBioOperation:YES];
-                }
-            });
-            return;
-        }
+        BOOL session_open = NO;
+        BOOL sensor_prepared = NO;
+        BOOL identify_begun = NO;
+        BOOL begin_failed = NO;
 
         while (atomic_load(&_activeSeq) == seq) {
-            int touch_rc = sheng_fpc_wait_touch(&gFpc, 500u, &ta_status);
-            if (atomic_load(&_activeSeq) != seq) break;
-            if (touch_rc == 1) continue;
-            if (touch_rc < 0) break;
-
-            dispatch_async(cmdQ, ^{
-                if (atomic_load(&_activeSeq) == seq)
-                    [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:client];
-            });
-            if (touch_rc == 2) {
-                dispatch_async(cmdQ, ^{
-                    if (atomic_load(&_activeSeq) == seq)
-                        [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:client];
-                });
-                [self waitForReleaseWithSeq:seq];
-                dispatch_async(cmdQ, ^{
-                    if (atomic_load(&_activeSeq) == seq)
-                        [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
-                });
-                continue;
-            }
-
+            uint64_t epoch = sheng_system_sleep_epoch();
             uint32_t matched_fid = 0, matched = 0;
             int32_t st = -1;
-            int irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
-            if (atomic_load(&_activeSeq) != seq) break;
+            int irc = -1;
+
+            if (forUnlock && sheng_display_is_asleep()) {
+                if (!sheng_prewake_allowed()) {
+                    /* Deep sleep: stop all sensor work, wait for the display
+                     * wake event, then run normal post-wake identification. */
+                    if (session_open) {
+                        sheng_fpc_cancel(&gFpc);
+                        fpc_session_end();
+                        session_open = NO;
+                        sensor_prepared = NO;
+                        identify_begun = NO;
+                    }
+                    if (!sheng_wait_deep_wake_display(seq, uid, &_activeSeq)) break;
+                    if (atomic_load(&_activeSeq) != seq) break;
+                    TLOG("match wake settle uid=%u ms=150", uid);
+                    usleep(150000);
+                    if (atomic_load(&_activeSeq) != seq) break;
+                    continue;
+                }
+
+                /* Shallow display sleep: arm the sensor and wait at a low
+                 * frequency for a real touch. DB loading and identify begin
+                 * happen only after a touch is detected. */
+                if (!session_open) {
+                    lock_rc = fpc_session_begin();
+                    if (lock_rc != 0) {
+                        TERR("match session failed rc=%d", lock_rc);
+                        begin_failed = YES;
+                        break;
+                    }
+                    session_open = YES;
+                }
+                if (!sensor_prepared) {
+                    if (sheng_fpc_prepare_sensor(&gFpc) != 0) {
+                        TERR("match prewake sensor init failed");
+                        begin_failed = YES;
+                        break;
+                    }
+                    sensor_prepared = YES;
+                }
+                struct sheng_wait_cancel_ctx pc = { &_activeSeq, seq, NO };
+                int frc = sheng_fpc_wait_finger_ex(&gFpc, 1000u, 250u,
+                                                   sheng_prewake_cancel_cb, &pc, &ta_status);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (!sheng_prewake_allowed()) continue;
+                if (frc == 1) continue;
+                if (frc < 0) {
+                    TERR("match prewake wait failed st=%d", ta_status);
+                    break;
+                }
+
+                if (!identify_begun) {
+                    int begin_rc = sheng_fpc_begin_identify(&gFpc, &enrolled, &ta_status);
+                    if (begin_rc != 0) {
+                        TERR("match prewake begin failed rc=%d ta=%d enrolled=%u",
+                             begin_rc, ta_status, enrolled);
+                        begin_failed = YES;
+                        break;
+                    }
+                    identify_begun = YES;
+                }
+                dispatch_async(cmdQ, ^{
+                    if (atomic_load(&_activeSeq) == seq)
+                        [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:client];
+                });
+                int cap_rc = sheng_fpc_capture_image(&gFpc, &ta_status);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (cap_rc == 2) {
+                    dispatch_async(cmdQ, ^{
+                        if (atomic_load(&_activeSeq) == seq)
+                            [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:client];
+                    });
+                    [self waitForReleaseLowPowerWithSeq:seq];
+                    dispatch_async(cmdQ, ^{
+                        if (atomic_load(&_activeSeq) == seq)
+                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                    });
+                    continue;
+                }
+                if (cap_rc < 0) break;
+                TLOG("match prewake touch uid=%u", uid);
+                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (irc == 0 && st == 0) {
+                    (void)sheng_fpc_identify_update(&gFpc, NULL);
+                    if (matched == 0) {
+                        TLOG("match premiss ignored uid=%u fid=%u", uid, matched_fid);
+                        [self waitForReleaseLowPowerWithSeq:seq];
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                        });
+                        continue;
+                    }
+                    if (sheng_display_is_asleep()) {
+                        if (!sheng_prewake_allowed()) continue;
+                        TLOG("match preheld uid=%u fid=%u", uid, matched_fid);
+                        if (!sheng_hold_pending_match(&gFpc, seq, &_activeSeq, epoch)) {
+                            TLOG("match preheld dropped uid=%u fid=%u", uid, matched_fid);
+                            continue;
+                        }
+                        TLOG("match preheld released uid=%u fid=%u", uid, matched_fid);
+                    }
+                } else {
+                    TLOG("match prewake error uid=%u irc=%d st=%d", uid, irc, st);
+                    [self waitForReleaseLowPowerWithSeq:seq];
+                    dispatch_async(cmdQ, ^{
+                        if (atomic_load(&_activeSeq) == seq)
+                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                    });
+                    continue;
+                }
+            } else {
+                /* Display awake: normal event-driven matching. */
+                if (!session_open) {
+                    lock_rc = fpc_session_begin();
+                    if (lock_rc != 0) {
+                        TERR("match session failed rc=%d", lock_rc);
+                        begin_failed = YES;
+                        break;
+                    }
+                    session_open = YES;
+                }
+                if (!identify_begun) {
+                    int begin_rc = sheng_fpc_begin_identify(&gFpc, &enrolled, &ta_status);
+                    if (begin_rc != 0) {
+                        TERR("match begin failed rc=%d ta=%d enrolled=%u",
+                             begin_rc, ta_status, enrolled);
+                        begin_failed = YES;
+                        break;
+                    }
+                    identify_begun = YES;
+                }
+                struct sheng_wait_cancel_ctx ac = { &_activeSeq, seq, forUnlock };
+                int touch_rc = sheng_fpc_wait_touch_ex(&gFpc, 500u, 25u,
+                                                       sheng_awake_cancel_cb, &ac, &ta_status);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (touch_rc == 1) continue;
+                if (touch_rc < 0) break;
+
+                dispatch_async(cmdQ, ^{
+                    if (atomic_load(&_activeSeq) == seq)
+                        [self sendStatusMessage:SHENG_BK_STATUS_FINGER_ON toClient:client];
+                });
+                if (touch_rc == 2) {
+                    dispatch_async(cmdQ, ^{
+                        if (atomic_load(&_activeSeq) == seq)
+                            [self sendStatusMessage:SHENG_BK_STATUS_CAPTURE_PARTIAL toClient:client];
+                    });
+                    if (forUnlock && sheng_display_is_asleep())
+                        [self waitForReleaseLowPowerWithSeq:seq];
+                    else
+                        [self waitForReleaseWithSeq:seq];
+                    dispatch_async(cmdQ, ^{
+                        if (atomic_load(&_activeSeq) == seq)
+                            [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                    });
+                    continue;
+                }
+
+                irc = sheng_fpc_identify(&gFpc, &matched_fid, &matched, &st);
+                if (atomic_load(&_activeSeq) != seq) break;
+                if (irc == 0 && st == 0) {
+                    (void)sheng_fpc_identify_update(&gFpc, NULL);
+                    if (forUnlock && matched != 0 && sheng_display_is_asleep()) {
+                        if (!sheng_prewake_allowed() ||
+                            !sheng_hold_pending_match(&gFpc, seq, &_activeSeq, epoch)) {
+                            TLOG("match ignored uid=%u fid=%u display_asleep=1", uid, matched_fid);
+                            continue;
+                        }
+                        TLOG("match preheld released uid=%u fid=%u", uid, matched_fid);
+                    }
+                }
+            }
+
             /* The FPC TA returns a non-zero matched value for one or more matching
              * templates (a finger enrolled twice can yield matched=2); accept any
              * non-zero match and resolve the returned FID in the identity catalog. */
             if (irc == 0 && st == 0 && matched != 0) {
-                (void)sheng_fpc_identify_update(&gFpc, NULL);
                 __block BOOL shouldStop = stopOnSuccess;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
@@ -1614,6 +1877,11 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 __block BOOL lockedNow = NO;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { lockedNow = YES; return; }
+                    if (forUnlock && sheng_display_is_asleep()) {
+                        TLOG("match premiss ignored uid=%u irc=%d st=%d matched=%u fid=%u",
+                             uid, irc, st, matched, matched_fid);
+                        return;
+                    }
                     BOOL lockedOutNow = NO;
                     @synchronized (self) {
                         if (!noBioLockout) {
@@ -1651,14 +1919,37 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                 });
                 if (lockedNow) break;
             }
-            [self waitForReleaseWithSeq:seq];
+            if (forUnlock && sheng_display_is_asleep())
+                [self waitForReleaseLowPowerWithSeq:seq];
+            else
+                [self waitForReleaseWithSeq:seq];
             dispatch_async(cmdQ, ^{
                 if (atomic_load(&_activeSeq) == seq)
                     [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
             });
         }
+
+        if (begin_failed) {
+            if (session_open) fpc_session_end();
+            dispatch_async(cmdQ, ^{
+                if (atomic_load(&_activeSeq) == seq) {
+                    if (self->_currentOp == op) self->_currentOp = nil;
+                    uint32_t sks = 0;
+                    [self performGetSKSLockStateCommand:uid outState:&sks];
+                    NSDictionary *details = @{
+                        @"BKMatchDetailLockoutState": @(sks),
+                        @"BKMatchDetailUnlocked": @NO,
+                        @"BKMatchDetailCredentialAdded": @NO,
+                        @"BKMatchDetailResultIgnored": @NO,
+                    };
+                    [client matchResult:nil details:details];
+                    [self switchToNextBioOperation:YES];
+                }
+            });
+            return;
+        }
         if (atomic_load(&_activeSeq) == seq) sheng_fpc_cancel(&gFpc);
-        fpc_session_end();
+        if (session_open) fpc_session_end();
     });
     return 0;
 }
@@ -1698,6 +1989,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 - (int)performCancelCommand
 {
     atomic_fetch_add(&_activeSeq, 1);
+    sheng_display_broadcast_waiters();
     sheng_fpc_cancel(&gFpc);
     BiometricOperation *op = _currentOp;
     if (op != nil && op.status == 4) {
@@ -1722,6 +2014,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 - (void)shutdown
 {
     atomic_fetch_add(&_activeSeq, 1);
+    sheng_display_broadcast_waiters();
     @synchronized (self) { _lockoutWatchActive = NO; }
     _currentOp = nil;
     _extendEnrollOp = nil;
@@ -1792,12 +2085,12 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 - (void)systemWillSleep:(NSNotification *)notification
 {
     (void)notification;
-    sheng_display_set_asleep(YES);
+    sheng_system_will_sleep();
 }
 - (void)systemDidWake:(NSNotification *)notification
 {
     (void)notification;
-    sheng_display_sync_state();
+    sheng_system_did_wake();
 }
 @end
 

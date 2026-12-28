@@ -499,6 +499,12 @@ int sheng_fpc_save_db(sheng_fpc_client *c)
     return ok == 0 ? 0 : -1;
 }
 
+int sheng_fpc_prepare_sensor(sheng_fpc_client *c)
+{
+    if (!c || c->fd < 0) return -1;
+    return sheng_fp_bio_ready(c->fd, fpc_fp_send_ta);
+}
+
 int sheng_fpc_ensure_ready(sheng_fpc_client *c)
 {
     if (!c || c->fd < 0) return -1;
@@ -529,7 +535,9 @@ int sheng_fpc_ensure_ready(sheng_fpc_client *c)
     return 0;
 }
 
-int sheng_fpc_wait_touch(sheng_fpc_client *c, unsigned timeout_ms, int32_t *ta_status)
+int sheng_fpc_wait_finger_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned poll_ms,
+                             sheng_fpc_cancel_cb cancelled, void *cancel_ctx,
+                             int32_t *ta_status)
 {
     if (!c || c->fd < 0) return -1;
     uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
@@ -537,37 +545,70 @@ int sheng_fpc_wait_touch(sheng_fpc_client *c, unsigned timeout_ms, int32_t *ta_s
     ShengFpCtlStatus st0;
     if (fpc_get_status(c->fd, &st0) != 0) return -1;
     if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_WAKEUP_SETUP, buf,
-                   sizeof(buf), &st) != 0 || st != 0) return -1;
-    int detected = 0;
+                   sizeof(buf), &st) != 0 || st != 0) {
+        if (ta_status) *ta_status = st;
+        return -1;
+    }
+    const unsigned sleep_ms = poll_ms ? poll_ms : 25u;
     uint64_t started = fpc_monotonic_ms();
     while (fpc_monotonic_ms() - started < timeout_ms) {
+        if (cancelled && cancelled(cancel_ctx)) return 1;
         ShengFpCtlStatus cur;
         if (fpc_get_status(c->fd, &cur) == 0 &&
             (cur.irq_level != 0 || cur.irq_edges != st0.irq_edges)) {
-            detected = 1;
-            break;
+            return 0;
         }
-        usleep(25000);
+        usleep(sleep_ms * 1000u);
     }
-    if (!detected) return 1;
-    st = -1;
+    return 1;
+}
+
+int sheng_fpc_capture_image(sheng_fpc_client *c, int32_t *ta_status)
+{
+    if (!c || c->fd < 0) return -1;
+    uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
+    int32_t st = -1;
     if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CAPTURE_IMAGE, buf,
                    sizeof(buf), &st) != 0) return -1;
     if (ta_status) *ta_status = st;
     return st == 0 ? 0 : 2;
 }
 
+int sheng_fpc_wait_touch_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned poll_ms,
+                            sheng_fpc_cancel_cb cancelled, void *cancel_ctx,
+                            int32_t *ta_status)
+{
+    int frc = sheng_fpc_wait_finger_ex(c, timeout_ms, poll_ms, cancelled, cancel_ctx, ta_status);
+    if (frc != 0) return frc;
+    if (cancelled && cancelled(cancel_ctx)) return 1;
+    return sheng_fpc_capture_image(c, ta_status);
+}
+
+int sheng_fpc_wait_touch(sheng_fpc_client *c, unsigned timeout_ms, int32_t *ta_status)
+{
+    return sheng_fpc_wait_touch_ex(c, timeout_ms, 25u, NULL, NULL, ta_status);
+}
+
+int sheng_fpc_check_lost(sheng_fpc_client *c, int *lost, int32_t *ta_status)
+{
+    if (lost) *lost = 0;
+    if (!c || c->fd < 0) return -1;
+    uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
+    int32_t st = -1;
+    if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, buf,
+                   sizeof(buf), &st) != 0) return -1;
+    if (ta_status) *ta_status = st;
+    if (lost) *lost = (st == 1) ? 1 : 0;
+    return 0;
+}
+
 int sheng_fpc_wait_release(sheng_fpc_client *c, unsigned max_ms)
 {
     if (!c || c->fd < 0) return 1;
-    uint8_t buf[SHENG_FP_TA_SENSOR_MIN_SIZE];
-    int32_t st = -1;
     uint64_t started = fpc_monotonic_ms();
     while (fpc_monotonic_ms() - started < max_ms) {
-        if (fpc_ta_cmd(c->fd, SHENG_FP_TA_TARGET_SENSOR, SHENG_FP_TA_SENSOR_CHECK_LOST, buf,
-                       sizeof(buf), &st) == 0 && st == 1) {
-            return 0;
-        }
+        int lost = 0;
+        if (sheng_fpc_check_lost(c, &lost, NULL) == 0 && lost) return 0;
         usleep(50000);
     }
     return 1;
