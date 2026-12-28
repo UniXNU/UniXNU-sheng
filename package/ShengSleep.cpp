@@ -251,8 +251,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
-        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
-        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity.
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -260,6 +258,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (root && sheng_sleep_should_request_user_active(ShengWakeNone, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
             root->requestUserActive(root, "sheng lid");
         }
+        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
+        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         IOLog("sheng sleep: will-not-sleep (gen=%u intent=%d lid=%s)\n",
               wakeGen, matchedIntent, lidNowClosed ? "closed" : "open");
         break;
@@ -276,15 +276,16 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
         const uint32_t wakeGen = sheng_display_standby_wake_gen();
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
-        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
-        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
-        // Resample live lid and WakeOnClamshell policy immediately before requesting user activity (zero logging between).
+        // Resample live lid and WakeOnClamshell policy and request user activity BEFORE Wi-Fi/DP wake
+        // so display/backlight always come up promptly after long sleep.
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         const int matchedIntent = sheng_sleep_reconcile_wake_intent(active, intent, lidNowClosed ? 1 : 0);
         if (root && sheng_sleep_should_request_user_active(gSource, matchedIntent, lidNowClosed ? 1 : 0, wakeOnLid ? 1 : 0)) {
             root->requestUserActive(root, gSource == ShengWakePower ? "sheng power" : "sheng lid");
         }
+        if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
+        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
         const volatile struct armcpu_sleep_stats &st = armcpu_sleep_stats;
         sheng_sleep_stats[7] = sheng_sleep_stats[7] + 1;
         // asleep_ticks are counter ticks (CNTFRQ), not the Mach timebase.

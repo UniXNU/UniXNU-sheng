@@ -62,11 +62,17 @@ install -d -o root -g wheel -m 755 "$plugin"
 codesign --verify --strict "$base/ShengFingerprint.bundle"
 ditto "$base/ShengFingerprint.bundle" "$plugin/ShengFingerprint.bundle"
 chown -R root:wheel "$plugin/ShengFingerprint.bundle"; chmod -R go-w "$plugin/ShengFingerprint.bundle"
-# Clear stale screensaver opt-in on macOS 27.3 so SecurityAgent's legacy modal cannot flicker;
-# keep sheng_fp_screensaver_action intact so host policy tests continue to pass.
-rm -f /var/db/sheng-fp/screensaver_enabled
-printf 'disabled\n' > /var/db/sheng-fp/lockscreen_disabled
-chmod 600 /var/db/sheng-fp/lockscreen_disabled
+# One-time migration from earlier builds that wrote lockscreen_disabled to work around use-login-window-ui flicker.
+if [ ! -e /var/db/sheng-fp/lockscreen_v2_migrated ] && [ ! -L /var/db/sheng-fp/lockscreen_v2_migrated ]; then
+ rm -f /var/db/sheng-fp/lockscreen_disabled
+ printf 'migrated\n' > /var/db/sheng-fp/lockscreen_v2_migrated
+ chmod 600 /var/db/sheng-fp/lockscreen_v2_migrated
+fi
+# Enable Lock Screen fingerprint automatically once fingers are enrolled unless explicitly opted out.
+if [ -s /var/db/sheng-fp/db.bin ] && [ ! -L /var/db/sheng-fp/db.bin ] && [ ! -e /var/db/sheng-fp/lockscreen_disabled ] && [ ! -L /var/db/sheng-fp/lockscreen_disabled ] && [ ! -e /var/db/sheng-fp/screensaver_enabled ] && [ ! -L /var/db/sheng-fp/screensaver_enabled ]; then
+ printf 'enabled\n' > /var/db/sheng-fp/screensaver_enabled
+ chmod 600 /var/db/sheng-fp/screensaver_enabled
+fi
 sheng_fp_screensaver_action() {
  fp_dir=$1
  fp_expected_uid=${2:-0}

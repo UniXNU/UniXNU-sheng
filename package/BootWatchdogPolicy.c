@@ -93,14 +93,17 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=250 thermal-level=1 cpufreq-boost=0 cpufreq-cap=2054 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,followupd,FollowUpUI,cdpd,cloudd,accountsd"
-    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 cpufreq-bright-save=1 cpufreq-panel-off-park=1 gop-timed-present=1 kernel_stack_pages=2"
-    " armcpu-psci-idle=2 native-ufs-ah8=15 wifi-aspm=1 wifi-sleep-off=2 disp-standby=3 gpu-ifpc=1 vsync-fixed=0"
+    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=500 thermal-level=1 cpufreq-boost=0 cpufreq-cap=1800 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,followupd,FollowUpUI,cdpd,cloudd,accountsd"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 cpufreq-bright-save=1 cpufreq-panel-off-park=2 gop-timed-present=1 kernel_stack_pages=2"
+    " armcpu-psci-idle=2 native-ufs-ah8=20 wifi-sleep-off=1 disp-standby=2 gpu-ifpc=1 vsync-fixed=0 power-mode=1"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
- "com.apple.ReportMemoryException";
+ "com.apple.ReportMemoryException,com.apple.photoanalysisd,com.apple.mediaanalysisd,"
+ "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,com.apple.modelcatalogd,"
+ "com.apple.analyticsd,com.apple.osanalyticshelper,com.apple.SubmitDiagInfo,"
+ "com.apple.spindump,com.apple.tailspind";
 #endif
 static char policy[16384],existing[8192],updates[8192],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
