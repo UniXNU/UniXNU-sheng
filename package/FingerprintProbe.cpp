@@ -6,6 +6,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <libkern/c++/OSData.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
@@ -15,9 +18,14 @@
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/errno.h>
+#include <libkern/OSKextLibPrivate.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <string.h>
 #include "AppsSmmuLock.h"
 extern "C" {
+int native_aks_bio_unlocked(void) __attribute__((weak_import));
 #include "TouchBoard.h"
 #include "QcomRpmh.h"
 #include "QcomTeeWire.h"
@@ -747,6 +755,208 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
     return 0;
 }
 
+struct ShengFpAcmApi {
+    uintptr_t contextCreateWithExternalForm;
+    uintptr_t contextDelete;
+    uintptr_t contextAddCredentialWithScope;
+    uintptr_t credentialCreate;
+    uintptr_t credentialDelete;
+    uintptr_t credentialSetProperty;
+    uintptr_t processRawCommand;
+    uintptr_t envSetVariable;
+};
+
+static ShengFpAcmApi gAcmApi;
+
+// 26C5035r com.apple.driver.AppleCredentialManager __TEXT_EXEC offsets.
+static constexpr uint64_t kAcmContextCreateWithExternalFormOff = 0x7b340;
+static constexpr uint64_t kAcmContextDeleteOff = 0x7b420;
+static constexpr uint64_t kAcmCredentialCreateOff = 0x7bc68;
+static constexpr uint64_t kAcmCredentialDeleteOff = 0x7bd20;
+static constexpr uint64_t kAcmCredentialSetPropertyOff = 0x74680;
+static constexpr uint64_t kAcmLibCallAddCredentialWithScopeOff = 0x73110;
+static constexpr uint64_t kAcmProcessRawCommandOff = 0xd280;
+static constexpr uint64_t kAcmEnvSetVariableOff = 0x374f0;
+
+static uint64_t sheng_fp_call4(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     : "r"(x16)
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+static uint64_t sheng_fp_call5(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
+                     : "r"(x16)
+                     : "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+typedef int (*ShengFpAcmTransport)(void *transportCtx, uint8_t opcode, void *reserved,
+                                   const void *inData, size_t inLen, void *outData, size_t *ioOutLen);
+
+static int sheng_fp_acm_transport(void *transportCtx, uint8_t opcode, void *reserved,
+                                  const void *inData, size_t inLen, void *outData, size_t *ioOutLen) {
+    (void)transportCtx;
+    (void)reserved;
+    if (inLen > 4096u) return -3;
+    const size_t total = 8u + inLen;
+    uint8_t *cmd = static_cast<uint8_t *>(IOMalloc(total));
+    if (!cmd) return -5;
+    const uint32_t magic = 0x53435244u;
+    memcpy(cmd, &magic, 4u);
+    cmd[4] = opcode;
+    cmd[5] = 0u;
+    cmd[6] = 0u;
+    cmd[7] = 0x02u;
+    if (inData && inLen > 0u) memcpy(cmd + 8u, inData, inLen);
+    uint32_t outLen32 = ioOutLen ? static_cast<uint32_t>(*ioOutLen) : 0u;
+    int rc = static_cast<int>(sheng_fp_call5(gAcmApi.processRawCommand,
+                                             reinterpret_cast<uintptr_t>(cmd), total,
+                                             reinterpret_cast<uintptr_t>(outData),
+                                             reinterpret_cast<uintptr_t>(&outLen32),
+                                             0xFFFFFFFFFFFFFFFFull));
+    if (ioOutLen) *ioOutLen = outLen32;
+    IOFree(cmd, total);
+    return rc;
+}
+
+static uint64_t sheng_fp_acm_transport_bits(void) {
+#if __has_feature(ptrauth_calls)
+    // LibCall_ACMContexAddCredentialWithScope authenticates the callback with
+    // blraa x21, x17 where x17 = 0xc82. C function pointers are signed with a
+    // type-derived discriminator, so strip and re-sign with ACM's modifier.
+    void *transport = ptrauth_strip(reinterpret_cast<void *>(&sheng_fp_acm_transport),
+                                    ptrauth_key_function_pointer);
+    transport = ptrauth_sign_unauthenticated(transport, ptrauth_key_function_pointer, 0xc82);
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#else
+    ShengFpAcmTransport transport = &sheng_fp_acm_transport;
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#endif
+}
+
+static bool sheng_fp_resolve_acm_api(void) {
+    if (gAcmApi.contextCreateWithExternalForm) return true;
+    OSKextLoadedKextSummaryHeader *summaries = gLoadedKextSummaries;
+    if (!summaries) {
+        IOLog("[fingerprint] ACM kext summaries unavailable\n");
+        return false;
+    }
+    uintptr_t textExec = 0;
+    size_t textExecSize = 0;
+    for (uint32_t i = 0; i < summaries->numSummaries; i++) {
+        OSKextLoadedKextSummary *summary = &summaries->summaries[i];
+        if (strncmp(summary->name, "com.apple.driver.AppleCredentialManager", sizeof(summary->name)) == 0) {
+            textExec = (uintptr_t)summary->text_exec_address;
+            textExecSize = (size_t)summary->text_exec_size;
+            break;
+        }
+    }
+    if (!textExec) {
+        IOLog("[fingerprint] AppleCredentialManager kext not found\n");
+        return false;
+    }
+    struct Entry { uintptr_t *slot; uint64_t offset; };
+    ShengFpAcmApi api{};
+    const Entry entries[] = {
+        {&api.contextCreateWithExternalForm, kAcmContextCreateWithExternalFormOff},
+        {&api.contextDelete, kAcmContextDeleteOff},
+        {&api.contextAddCredentialWithScope, kAcmLibCallAddCredentialWithScopeOff},
+        {&api.credentialCreate, kAcmCredentialCreateOff},
+        {&api.credentialDelete, kAcmCredentialDeleteOff},
+        {&api.credentialSetProperty, kAcmCredentialSetPropertyOff},
+        {&api.processRawCommand, kAcmProcessRawCommandOff},
+        {&api.envSetVariable, kAcmEnvSetVariableOff},
+    };
+    for (const Entry &entry : entries) {
+        if (entry.offset >= textExecSize) {
+            IOLog("[fingerprint] ACM symbol offset 0x%llx outside kext\n", entry.offset);
+            return false;
+        }
+        uintptr_t addr = textExec + (uintptr_t)entry.offset;
+        if (*(volatile uint32_t *)addr != 0xd503245fu) {
+            IOLog("[fingerprint] ACM symbol offset 0x%llx failed prologue check at %p\n", entry.offset, (void *)addr);
+            return false;
+        }
+        *entry.slot = addr;
+    }
+    gAcmApi = api;
+    return true;
+}
+
+static int sheng_fp_acm_add_match(const ShengFpAcmMatch *in) {
+    if (!in || in->acm_context_len == 0u || in->acm_context_len > sizeof(in->acm_context)) return EINVAL;
+    if (!sheng_fp_resolve_acm_api()) return ENOTSUP;
+    void *ctx = (void *)(uintptr_t)sheng_fp_call4(gAcmApi.contextCreateWithExternalForm,
+                                                  (uintptr_t)in->acm_context, in->acm_context_len, 0, 0);
+    if (!ctx) {
+        IOLog("[fingerprint] ACM context external form rejected len=%u\n", in->acm_context_len);
+        return EINVAL;
+    }
+    void *cred = nullptr;
+    int rc = (int)sheng_fp_call4(gAcmApi.credentialCreate, SHENG_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED,
+                                 (uintptr_t)&cred, 0, 0);
+    if (rc != 0 || !cred) {
+        if (cred) (void)sheng_fp_call4(gAcmApi.credentialDelete, (uintptr_t)cred, 0, 0, 0);
+        (void)sheng_fp_call4(gAcmApi.contextDelete, (uintptr_t)ctx, false, 0, 0);
+        return rc ? rc : ENOMEM;
+    }
+    uint32_t bioFlags = SHENG_FP_ACM_BIO_FLAG_TOUCHID;
+    uint32_t uid = in->user_id;
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_FLAGS, (uintptr_t)&bioFlags, sizeof(bioFlags));
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_IDENTITY_UUID, (uintptr_t)in->identity_uuid, 16u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_CATACOMB_UUID, (uintptr_t)in->catacomb_uuid, 16u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_DB_HASH, (uintptr_t)in->db_hash, 32u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_USER_ID, (uintptr_t)&uid, sizeof(uid));
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_KEYBAG_UUID, (uintptr_t)in->keybag_uuid, 16u);
+    if (rc == 0) {
+        // ACM environment variable 6 is the available biometry type bitmask
+        // (bit 0 = Touch ID). Without it verifyPolicyBiometrics skips all
+        // credential checks. The Touch ID permission domain allows bit 0.
+        uint8_t biometryMask = 1u;
+        int envRc = (int)sheng_fp_call4(gAcmApi.envSetVariable, 0x10000000000ull, 6u,
+                                        (uintptr_t)&biometryMask, sizeof(biometryMask));
+        if (envRc != 0) IOLog("[fingerprint] ACM biometry availability set failed rc=%d\n", envRc);
+    }
+    if (rc == 0) {
+        uint32_t scope = in->acm_scope ? in->acm_scope : SHENG_FP_ACM_SCOPE_CONTEXT;
+        uint32_t dummyTransportCtx = 0;
+        rc = (int)sheng_fp_call5(gAcmApi.contextAddCredentialWithScope, sheng_fp_acm_transport_bits(),
+                                 (uintptr_t)&dummyTransportCtx, (uintptr_t)ctx, (uintptr_t)cred, scope);
+    }
+    (void)sheng_fp_call4(gAcmApi.credentialDelete, (uintptr_t)cred, 0, 0, 0);
+    (void)sheng_fp_call4(gAcmApi.contextDelete, (uintptr_t)ctx, false, 0, 0);
+    if (rc != 0) IOLog("[fingerprint] ACM biometry credential add failed rc=%d uid=%u len=%u\n",
+                       rc, uid, in->acm_context_len);
+    return rc;
+}
+
 errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
     if (opt == SHENG_FP_CTL_RESET) {
         if (!gFp.cmdLock) return ENXIO;
@@ -767,6 +977,10 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
     if (opt == SHENG_FP_CTL_LOAD_KM) {
         return loadKmTa();
     }
+    if (opt == SHENG_FP_CTL_BIO_UNLOCKED) {
+        if (!&native_aks_bio_unlocked) return ENOTSUP;
+        return native_aks_bio_unlocked() == 0 ? 0 : EPERM;
+    }
     if (opt == SHENG_FP_CTL_SELECT_TA) {
         if (!unitinfo || !data || len < sizeof(uint32_t)) return EINVAL;
         uint32_t sel = 0;
@@ -774,6 +988,12 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (sel != SHENG_FP_TA_SEL_FPC && sel != SHENG_FP_TA_SEL_KM) return EINVAL;
         static_cast<FpCtlClient *>(unitinfo)->taSel = sel;
         return 0;
+    }
+    if (opt == SHENG_FP_CTL_ACM_MATCH) {
+        if (!data || len < sizeof(ShengFpAcmMatch)) return EINVAL;
+        ShengFpAcmMatch match{};
+        memcpy(&match, data, sizeof match);
+        return sheng_fp_acm_add_match(&match) == 0 ? 0 : EIO;
     }
     return ENOPROTOOPT;
 }
@@ -1013,9 +1233,40 @@ extern "C" int sheng_fp_status_text(char *out, size_t cap) {
     return sheng_fp_format_status(&gFp.state, out, cap);
 }
 
+static IORegistryEntry *gShengMesaNode;
+static void sheng_fingerprint_publish_mesa_node(void)
+{
+    if (gShengMesaNode) return;
+    IORegistryEntry *armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!armio) {
+        IOLog("[fingerprint] /arm-io missing; cannot publish mesa node\n");
+        return;
+    }
+    IOService *node = new IOService;
+    if (node && node->init()) {
+        // IOKit's device-tree queries (MobileGestalt HasMesa/MGIOKitHelper) match
+        // IORegistryEntryGetName(), which reads the entry's global name, while
+        // the node must also stay reachable as IODeviceTree:/arm-io/mesa.
+        node->setName("mesa");
+        node->setName("mesa", gIODTPlane);
+        OSData *name = OSData::withBytes("mesa", 5);
+        if (name) { node->setProperty("name", name); name->release(); }
+        if (node->attachToParent(armio, gIODTPlane)) {
+            gShengMesaNode = node;
+            IOLog("[fingerprint] published /arm-io/mesa\n");
+        } else {
+            node->release();
+        }
+    } else if (node) {
+        node->release();
+    }
+    armio->release();
+}
+
 extern "C" void sheng_fingerprint_probe(void) {
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("fingerprint", &enabled, sizeof enabled) || enabled != 1 || native_fp_stats[0]) return;
+    sheng_fingerprint_publish_mesa_node();
     thread_t thread = nullptr;
     if (kernel_thread_start(fpThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

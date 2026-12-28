@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <assert.h>
 #include <stdio.h>
-#include "../../scripts/fp/FingerprintEnroll.h"
+#include "../../drivers/NativeTouchID/FingerprintEnroll.h"
 int main(void){
  ShengFpEnrollIdle s;sheng_fp_enroll_activity(&s,0);
  assert(!sheng_fp_enroll_idle(&s,29999));assert(sheng_fp_enroll_idle(&s,30000));

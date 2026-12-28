@@ -4,11 +4,11 @@
 
 [companion.unixnu]
 repository = "UniXNU/UniXNU"
-commit = "e839161d2405ef2fcb4bea26ba72e6203aabc1bf"
+commit = "45d3308c932cc32ee3b604900ed4e347a4ba59d1"
 
 [companion.nativemetal]
 repository = "UniXNU/NativeMetal"
-commit = "6e484f522ef620d1fa93a58a32f3f27ea054b43e"
+commit = "19d7e705ad716b3659908a7bc2eb7536de0b65e0"
 
 [companion.uefi]
 repository = "UniXNU/uefi-sheng"

@@ -32,6 +32,20 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
+### Checking internal display layers
+
+On macOS 27.3 (`26C5035r`), take two snapshots with
+`sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
+panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
+Four is the limit. The compositor can combine several windows into one surface.
+
+The `[dpu9 video]` row counts video submissions and transitions off video.
+After a flush, `done` requires the CTL bits to clear and both DSI links to
+advance. `wait_left` and `wait_right` count submissions that waited on one
+link. `catchup` counts cases where the slower link caught up while its peer
+stayed still. Check `superseded` when a stop replaces a pending flush.
+Dedicated cursor and CPU video writeback support depend on the GOP frontend.
+
 ## Setup, CI Build, and Flashing
 
 ### 1. Fork and Pin Release
