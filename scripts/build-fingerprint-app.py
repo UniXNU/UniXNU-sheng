@@ -16,7 +16,7 @@ run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintI
 flags=['-Wall','-Wextra','-Werror','-O2','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package')]
 run('xcrun','clang',*flags,root/'scripts/sheng-fp-cli.c','-o',out/'sheng-fp-cli')
 run('xcrun','clang',*flags,'-bundle',source/'pam_sheng_fp.c','-lpam','-o',out/'pam_sheng_fp.so')
-run('xcrun','clang','-O2','-fobjc-arc','-Wall','-Wextra','-Werror','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package'),'-I'+str(root/'scripts'),'-I'+str(source),'-F'+str(source/'stubs'),'-framework','Foundation','-framework','IOKit','-framework','BiometricSupport','-framework','BiometricKit',source/'sheng_biometricd.m',source/'sheng_fpc_bridge.c','-o',out/'sheng-biometricd')
+run('xcrun','clang','-O2','-fobjc-arc','-Wall','-Wextra','-Werror','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package'),'-I'+str(root/'scripts'),'-I'+str(source),'-F'+str(source/'stubs'),'-framework','Foundation','-framework','IOKit','-framework','BiometricSupport','-framework','BiometricKit','-framework','CoreGraphics',source/'sheng_biometricd.m',source/'sheng_fpc_bridge.c','-o',out/'sheng-biometricd')
 run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintLoginPolicy.swift','-o',out/'sheng-fp-login-policy')
 plugin=out/'ShengFingerprint.bundle';plugin_mac=plugin/'Contents/MacOS';plugin_mac.mkdir(parents=True,exist_ok=True)
 run('xcrun','clang',*flags,'-bundle','-framework','Security','-framework','IOKit','-framework','CoreFoundation',source/'FingerprintAuthorization.c','-o',plugin_mac/'ShengFingerprint')

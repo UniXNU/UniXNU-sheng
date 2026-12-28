@@ -6,6 +6,7 @@
  * the iOS libBKDM%lu.dylib plugin modules). Subclasses BiometricSupport's
  * BiometricKitXPCServer and serves the com.apple.biometrickitd Mach service. */
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -118,6 +119,13 @@ static uint32_t sheng_owner_uid(void)
     unsigned long v = strtoul(buf, &end, 10);
     if (errno || end == buf || v == 0 || v > 0xfffffffeUL) return SHENG_TOUCHID_UID_FALLBACK;
     return (uint32_t)v;
+}
+
+static bool sheng_display_is_asleep(void)
+{
+    CGDirectDisplayID display = CGMainDisplayID();
+    if (display == 0) return false;
+    return CGDisplayIsAsleep(display);
 }
 
 /* ---- AppleKeyStore state query helpers (selector 7 flags + selector 17 DER state) ---- */
@@ -1489,6 +1497,14 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         sheng_selected_blob_allows(selectedBlob, uid, ident.uuid);
                     if (!allowed) {
                         TLOG("match ignored uid=%u fid=%u identityFound=%d", uid, matched_fid, ident != nil);
+                        shouldStop = NO;
+                        return;
+                    }
+                    /* The side sensor reports a touch while the display is asleep. A
+                     * resting finger must not silently unlock in the background; wait
+                     * for the display wake / physical press before arming BioUnlock. */
+                    if (forUnlock && sheng_display_is_asleep()) {
+                        TLOG("match ignored uid=%u fid=%u display_asleep=1", uid, matched_fid);
                         shouldStop = NO;
                         return;
                     }
