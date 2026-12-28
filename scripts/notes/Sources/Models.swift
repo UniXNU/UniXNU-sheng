@@ -54,18 +54,20 @@ enum DrawingTool: Int, CaseIterable {
     case fountainPen = 0
     case ballpointPen = 1
     case highlighter = 2
-    case shape = 3
-    case eraser = 4
-    case lasso = 5
-    case textBox = 6
-    case stickyNote = 7
-    case laser = 8
+    case studyTape = 3
+    case shape = 4
+    case eraser = 5
+    case lasso = 6
+    case textBox = 7
+    case stickyNote = 8
+    case laser = 9
 
     var title: String {
         switch self {
         case .fountainPen: return "Fountain"
         case .ballpointPen: return "Pen"
         case .highlighter: return "Highlight"
+        case .studyTape: return "Tape"
         case .shape: return "Diagram"
         case .eraser: return "Eraser"
         case .lasso: return "Lasso"
@@ -80,6 +82,7 @@ enum DrawingTool: Int, CaseIterable {
         case .fountainPen: return "✒️"
         case .ballpointPen: return "🖊️"
         case .highlighter: return "🖍️"
+        case .studyTape: return "🩹"
         case .shape: return "📐"
         case .eraser: return "🧽"
         case .lasso: return "🪢"
@@ -90,10 +93,49 @@ enum DrawingTool: Int, CaseIterable {
     }
 }
 
+enum PenTipStyle: String, CaseIterable {
+    case ballpoint = "Ballpoint"
+    case fountain = "Fountain"
+    case feltTip = "Fineliner"
+    case pencil = "Pencil"
+
+    var toolKind: String {
+        switch self {
+        case .ballpoint: return "ballpoint"
+        case .fountain: return "fountain"
+        case .feltTip: return "felttip"
+        case .pencil: return "pencil"
+        }
+    }
+}
+
+enum HighlighterTipStyle: String, CaseIterable {
+    case chisel = "Chisel"
+    case round = "Round"
+}
+
+enum EraserSizePreset: String, CaseIterable {
+    case small = "S"
+    case medium = "M"
+    case large = "L"
+    case auto = "AUTO"
+
+    var baseRadius: Double {
+        switch self {
+        case .small: return 10.0
+        case .medium: return 20.0
+        case .large: return 34.0
+        case .auto: return 18.0
+        }
+    }
+}
+
 enum EraserFilter: String, CaseIterable {
     case all = "Erase All"
-    case inkOnly = "Ink Only"
     case highlighterOnly = "Highlighter Only"
+    case pencilOnly = "Pencil Only"
+    case tapeOnly = "Tape Only"
+    case inkOnly = "Pen Ink Only"
     case shapesOnly = "Shapes Only"
 }
 
@@ -173,14 +215,16 @@ struct InkPoint: Codable, Equatable {
 struct InkStroke: Codable, Equatable, Identifiable {
     var id: UUID
     var layerID: UUID?
-    var toolKind: String // "fountain", "ballpoint", "highlighter"
+    var toolKind: String // "fountain", "ballpoint", "felttip", "pencil", "highlighter", "highlighter_round", "tape"
     var color: RGBA
     var width: Double
     var points: [InkPoint]
     var locked: Bool?
+    var revealed: Bool? // Study Tape peek/reveal state
     var audioOffsetSec: Double? // Recorded audio timestamp for synchronized stroke replay
 
     var isLocked: Bool { locked ?? false }
+    var isRevealed: Bool { revealed ?? false }
 
     func boundingBox() -> CGRect {
         guard let first = points.first else { return .zero }

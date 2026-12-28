@@ -60,22 +60,43 @@ enum class PaperTemplate(val label: String, val defaultW: Float = 794f, val defa
 }
 
 enum class DrawingTool(val icon: String, val label: String) {
-    FOUNTAIN("✒️", "Fountain"),
-    BALLPOINT("🖊️", "Pen"),
+    PEN("🖊️", "Pen"),
     HIGHLIGHTER("🖍️", "Highlight"),
-    SHAPE("📐", "Diagram"),
+    TAPE("🩹", "Tape"),
     ERASER("🧽", "Eraser"),
+    SHAPE("📐", "Diagram"),
     LASSO("🪢", "Lasso"),
     TEXT_BOX("T", "Text"),
     STICKY("📝", "Sticky"),
     LASER("🔴", "Laser")
 }
 
+enum class PenTip(val label: String, val toolKind: String) {
+    BALLPOINT("Ballpoint", "ballpoint"),
+    FOUNTAIN("Fountain", "fountain"),
+    FELT_TIP("Fineliner", "felttip"),
+    PENCIL("Pencil", "pencil")
+}
+
+enum class HighlighterTip(val label: String) {
+    CHISEL("Chisel"),
+    ROUND("Round")
+}
+
+enum class EraserSize(val label: String, val radius: Float) {
+    SMALL("S", 10f),
+    MEDIUM("M", 20f),
+    LARGE("L", 34f),
+    AUTO("AUTO", 18f)
+}
+
 enum class EraserFilter(val label: String) {
     ALL("Erase All"),
-    INK_ONLY("Ink Only"),
-    HIGHLIGHTER_ONLY("Highlighter Only"),
-    SHAPES_ONLY("Shapes Only")
+    HIGHLIGHTER_ONLY("Erase Highlighter Only"),
+    PENCIL_ONLY("Erase Pencil Only"),
+    TAPE_ONLY("Erase Tape Only"),
+    INK_ONLY("Erase Pen Ink Only"),
+    SHAPES_ONLY("Erase Shapes Only")
 }
 
 enum class ShapeKind(val label: String) {
@@ -104,11 +125,12 @@ data class InkPoint(var x: Float, var y: Float, var pressure: Float = 0.6f)
 data class InkStroke(
     val id: String = UUID.randomUUID().toString(),
     var layerID: String? = null,
-    var toolKind: String = "fountain",
+    var toolKind: String = "fountain", // "ballpoint", "fountain", "felttip", "pencil", "highlighter", "highlighter_round", "tape"
     var colorInt: Int = Color.rgb(24, 30, 44),
     var width: Float = 3.2f,
     val points: MutableList<InkPoint> = mutableListOf(),
     var locked: Boolean = false,
+    var revealed: Boolean = false, // Used by Study Tape: tap to peek/reveal underlying answer!
     var audioOffsetSec: Double? = null
 ) {
     fun boundingBox(): RectF {
@@ -324,6 +346,7 @@ object NoteCodec {
                     put("colorInt", s.colorInt)
                     put("width", s.width.toDouble())
                     put("locked", s.locked)
+                    if (s.revealed) put("revealed", true)
                     if (s.audioOffsetSec != null) put("audioOffsetSec", s.audioOffsetSec)
                     put("pts", JSONArray().apply {
                         s.points.forEach { p ->
@@ -446,6 +469,7 @@ object NoteCodec {
                     width = o.optDouble("width", 3.2).toFloat(),
                     points = pts,
                     locked = o.optBoolean("locked", false),
+                    revealed = o.optBoolean("revealed", false),
                     audioOffsetSec = if (o.has("audioOffsetSec")) o.optDouble("audioOffsetSec") else null
                 ))
             }

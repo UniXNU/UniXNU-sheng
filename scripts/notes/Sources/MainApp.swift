@@ -51,6 +51,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
     private var widthSlider: NSSlider!
     private var palmButton: NSButton!
     private var snapButton: NSButton!
+    private var rulerButton: NSButton!
     private var readingModeButton: NSButton!
     private var recordButton: NSButton!
     private var replayButton: NSButton!
@@ -182,6 +183,12 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         smartMenu.addItem(makeMenuItem("Insert Table (3×3)", action: #selector(insertTableAction)))
         smartMenu.addItem(makeMenuItem("Add Connected Diagram Node", action: #selector(addConnectedNodeAction)))
         smartMenu.addItem(makeMenuItem("Manage Layers…", action: #selector(showLayersSheet)))
+        smartMenu.addItem(NSMenuItem.separator())
+        smartMenu.addItem(makeMenuItem("Pen Settings (Ballpoint/Fountain/Fineliner/Pencil & Gestures)…", action: #selector(showPenSettingsSheet)))
+        smartMenu.addItem(makeMenuItem("Highlighter Settings (Chisel/Round & Straight Lines)…", action: #selector(showHighlighterSettingsSheet)))
+        smartMenu.addItem(makeMenuItem("Eraser Settings (S/M/L/AUTO, Partial Trim & Selective Erase)…", action: #selector(showEraserSettingsSheet)))
+        smartMenu.addItem(makeMenuItem("Toggle Translucent Ruler", action: #selector(toggleRulerAction)))
+        smartMenu.addItem(makeMenuItem("Rotate Ruler +15°", action: #selector(rotateRulerCWAction)))
         let stickyColorItem = NSMenuItem(title: "Sticky Note Color", action: nil, keyEquivalent: "")
         let stickySub = NSMenu(title: "Sticky Note Color")
         for (idx, preset) in stickyPresets.enumerated() {
@@ -409,6 +416,10 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         snapButton = makeGlassBtn("🧲", tip: "Object Snapping & Alignment Guides: ON", action: #selector(toggleSnapAction))
         snapButton.contentTintColor = .controlAccentColor
         row2Stack.addArrangedSubview(snapButton)
+
+        rulerButton = makeGlassBtn("📏", tip: "Toggle Translucent Graduated Ruler (drag to move, draw along edge to snap)", action: #selector(toggleRulerAction))
+        row2Stack.addArrangedSubview(rulerButton)
+        row2Stack.addArrangedSubview(makeGlassBtn("↻R", tip: "Rotate Translucent Ruler +15°", action: #selector(rotateRulerCWAction)))
 
         row2Stack.addArrangedSubview(makeGlassBtn("🔒", tip: "Lock / Unlock Selected Object", action: #selector(toggleLockSelectionAction)))
         row2Stack.addArrangedSubview(makeGlassBtn("↻", tip: "Rotate Selected +15°", action: #selector(rotateSelectionCWAction)))
@@ -797,9 +808,132 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
 
     @objc private func selectTool(_ sender: NSButton) {
         guard let tool = DrawingTool(rawValue: sender.tag) else { return }
+        let alreadyActive = (canvas.activeTool == tool)
         canvas.activeTool = tool
+        canvas.onAutoSwitchTool = { [weak self] _ in self?.updateToolHighlights() }
         updateToolHighlights()
-        setStatus("Tool: \(tool.title)")
+        if alreadyActive {
+            switch tool {
+            case .fountainPen, .ballpointPen: showPenSettingsSheet()
+            case .highlighter: showHighlighterSettingsSheet()
+            case .eraser: showEraserSettingsSheet()
+            default: break
+            }
+        } else {
+            setStatus("Tool: \(tool.title) (click again for precision settings)")
+        }
+    }
+
+    @objc private func toggleRulerAction() {
+        canvas.rulerVisible.toggle()
+        rulerButton.contentTintColor = canvas.rulerVisible ? .controlAccentColor : .labelColor
+        setStatus(canvas.rulerVisible ? "📏 Translucent Ruler ON — drag to move, draw along edge to snap, click ↻R to rotate" : "📏 Ruler hidden")
+    }
+
+    @objc private func rotateRulerCWAction() {
+        if !canvas.rulerVisible { canvas.rulerVisible = true; rulerButton.contentTintColor = .controlAccentColor }
+        canvas.rulerAngleDeg = (canvas.rulerAngleDeg + 15.0).truncatingRemainder(dividingBy: 360.0)
+        canvas.needsDisplay = true
+        setStatus("📏 Ruler angle: \(Int(canvas.rulerAngleDeg.rounded()))°")
+    }
+
+    @objc private func showPenSettingsSheet() {
+        let alert = NSAlert()
+        alert.messageText = "Pen Settings"
+        alert.informativeText = "Choose pen nib style and smart gestures:"
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 92))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        let tipPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        for tip in PenTipStyle.allCases { tipPop.addItem(withTitle: tip.rawValue) }
+        tipPop.selectItem(withTitle: canvas.activePenTip.rawValue)
+        let holdChk = NSButton(checkboxWithTitle: "Hold to Convert to Shape", target: nil, action: nil)
+        holdChk.state = canvas.holdToConvertToShape ? .on : .off
+        let scribbleChk = NSButton(checkboxWithTitle: "Scribble to Erase", target: nil, action: nil)
+        scribbleChk.state = canvas.scribbleToErase ? .on : .off
+        stack.addArrangedSubview(tipPop)
+        stack.addArrangedSubview(holdChk)
+        stack.addArrangedSubview(scribbleChk)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let idx = max(0, min(PenTipStyle.allCases.count - 1, tipPop.indexOfSelectedItem))
+            canvas.activePenTip = PenTipStyle.allCases[idx]
+            canvas.holdToConvertToShape = (holdChk.state == .on)
+            canvas.scribbleToErase = (scribbleChk.state == .on)
+            setStatus("Pen: \(canvas.activePenTip.rawValue) • Hold-to-Shape: \(canvas.holdToConvertToShape ? "ON" : "OFF") • Scribble-Erase: \(canvas.scribbleToErase ? "ON" : "OFF")")
+        }
+    }
+
+    @objc private func showHighlighterSettingsSheet() {
+        let alert = NSAlert()
+        alert.messageText = "Highlighter Settings"
+        alert.informativeText = "Choose tip shape and straight-line assist:"
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 92))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        let tipPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        for tip in HighlighterTipStyle.allCases { tipPop.addItem(withTitle: tip.rawValue) }
+        tipPop.selectItem(withTitle: canvas.activeHighlighterTip.rawValue)
+        let holdChk = NSButton(checkboxWithTitle: "Hold to Convert to Shape", target: nil, action: nil)
+        holdChk.state = canvas.holdToConvertToShape ? .on : .off
+        let straightChk = NSButton(checkboxWithTitle: "Draw straight lines", target: nil, action: nil)
+        straightChk.state = canvas.highlighterStraightLines ? .on : .off
+        stack.addArrangedSubview(tipPop)
+        stack.addArrangedSubview(holdChk)
+        stack.addArrangedSubview(straightChk)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            let idx = max(0, min(HighlighterTipStyle.allCases.count - 1, tipPop.indexOfSelectedItem))
+            canvas.activeHighlighterTip = HighlighterTipStyle.allCases[idx]
+            canvas.holdToConvertToShape = (holdChk.state == .on)
+            canvas.highlighterStraightLines = (straightChk.state == .on)
+            setStatus("Highlighter: \(canvas.activeHighlighterTip.rawValue) • Straight Lines: \(canvas.highlighterStraightLines ? "ON" : "OFF")")
+        }
+    }
+
+    @objc private func showEraserSettingsSheet() {
+        let alert = NSAlert()
+        alert.messageText = "Eraser Settings"
+        alert.informativeText = "Size, stroke trim mode, auto-return, and selective erase:"
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 148))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 7
+        let sizePop = NSPopUpButton(frame: .zero, pullsDown: false)
+        for sz in EraserSizePreset.allCases { sizePop.addItem(withTitle: "Size: \(sz.rawValue)") }
+        if let sIdx = EraserSizePreset.allCases.firstIndex(of: canvas.eraserSize) { sizePop.selectItem(at: sIdx) }
+        let entireChk = NSButton(checkboxWithTitle: "Erase Entire Stroke (OFF = Partial Trim)", target: nil, action: nil)
+        entireChk.state = canvas.eraseEntireStroke ? .on : .off
+        let autoPrevChk = NSButton(checkboxWithTitle: "Auto Select Previous Tool", target: nil, action: nil)
+        autoPrevChk.state = canvas.autoSelectPreviousTool ? .on : .off
+        let filterPop = NSPopUpButton(frame: .zero, pullsDown: false)
+        for f in EraserFilter.allCases { filterPop.addItem(withTitle: f.rawValue) }
+        if let fIdx = EraserFilter.allCases.firstIndex(of: canvas.eraserFilter) { filterPop.selectItem(at: fIdx) }
+        stack.addArrangedSubview(sizePop)
+        stack.addArrangedSubview(entireChk)
+        stack.addArrangedSubview(autoPrevChk)
+        stack.addArrangedSubview(filterPop)
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Clear Page")
+        alert.addButton(withTitle: "Cancel")
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            canvas.eraserSize = EraserSizePreset.allCases[max(0, min(EraserSizePreset.allCases.count - 1, sizePop.indexOfSelectedItem))]
+            canvas.eraseEntireStroke = (entireChk.state == .on)
+            canvas.autoSelectPreviousTool = (autoPrevChk.state == .on)
+            canvas.eraserFilter = EraserFilter.allCases[max(0, min(EraserFilter.allCases.count - 1, filterPop.indexOfSelectedItem))]
+            eraserPopup.selectItem(withTitle: canvas.eraserFilter.rawValue)
+            setStatus("Eraser: \(canvas.eraserSize.rawValue) • \(canvas.eraserFilter.rawValue) • \(canvas.eraseEntireStroke ? "Entire Stroke" : "Partial Trim")")
+        } else if resp == .alertSecondButtonReturn {
+            clearPageAction()
+        }
     }
 
     @objc private func shapeKindChanged() {
