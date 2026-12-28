@@ -96,7 +96,7 @@ workflows:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang python@3.14
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef openssl@3 zstd glslang python@3.14
           # Homebrew on this image rejects the blacktop/tap/ipsw cask
           # ("invalid 'zap' stanza"), so fetch the prebuilt arm64 release binary instead.
           IPSW_VERSION="3.1.763"
@@ -124,19 +124,29 @@ workflows:
           echo "export NATIVE_METAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
           echo "export UNIXNU_NATIVEMETAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
 
+          # Rust: Homebrew's rustup formula is keg-only and installs no cargo/rustc
+          # proxies, so use the official rustup-init installer into ~/.cargo/bin.
           RUST_CHANNEL="stable"
-          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
-            PARSED=$(python3 - <<'PY'
-          import tomllib
+          TC_FILE="$CM_BUILD_DIR/NativeMetal/rust-toolchain.toml"
+          if [ -f "$TC_FILE" ]; then
+            PARSED=$(python3 - "$TC_FILE" <<'PY'
+          import tomllib, sys
           from pathlib import Path
-          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          tc = tomllib.loads(Path(sys.argv[1]).read_text()).get('toolchain', {})
           print(tc.get('channel', 'stable'))
           PY
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
-          rustup default "$RUST_CHANNEL"
+          curl -fsSL --retry 3 --retry-delay 5 https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_CHANNEL" --component rust-src
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo 'export PATH="'"$HOME"'/.cargo/bin:$PATH"' >> "$CM_ENV"
+          cargo --version
+          rustc --version
+          rustup toolchain list
+          rustup component list --installed | grep -q '^rust-src' || { echo "rust-src component missing" >&2; exit 1; }
 
       - name: Prepare installation
         script: |
