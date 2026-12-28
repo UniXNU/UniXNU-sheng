@@ -30,15 +30,17 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='sheng-dpu9-') as td:
         exe = Path(td) / 'sheng_dpu9_backend_host'
-        subprocess.run([
-            'clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-            '-O1', '-g', '-fsanitize=address,undefined',
-            '-I', str(gop),
-            '-I', str(sm8550),
-            str(ROOT / 'package/tests/sheng_dpu9_backend_host.cpp'),
-            '-o', str(exe),
-        ], check=True)
-        subprocess.run([str(exe)], check=True)
+        for name, options in (
+            ("sheng_dpu9_backend_host", []),
+            ("sheng_dpu9_video_host", ["-DSHENG_DPU_PHYSICAL_DISPLAY=1"]),
+        ):
+            subprocess.run([
+                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-O1", "-g", "-fsanitize=address,undefined", *options,
+                "-I", str(gop), "-I", str(sm8550),
+                str(ROOT / f"package/tests/{name}.cpp"), "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':
