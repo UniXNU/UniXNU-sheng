@@ -2455,7 +2455,7 @@ const NativeDpuBackendOps gShengDpu9Ops = {
     dpu9FrameCounter,
     dpu9ReserveScanout,
     native_dpu::kDefaultSlotMaskMultiDpSafe, // slots 0..3 & 8..11 (preserves DP slots 4..7 and WB slot 12)
-    native_dpu::kMaxLayers,
+    3u, // default 3 layers (dpu-layers=4 still enables 4 layers; dpu-layers=1 opts out)
 };
 
 } // namespace
