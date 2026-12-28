@@ -1486,6 +1486,38 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
              * non-zero match and resolve the returned FID in the identity catalog. */
             if (irc == 0 && st == 0 && matched != 0) {
                 (void)sheng_fpc_identify_update(&gFpc, NULL);
+                /* When display is asleep, hold the matched result until the display
+                 * wakes while the finger is still in contact (for example pressing
+                 * the power button without lifting the finger); if the finger lifts
+                 * first, discard the match. */
+                if (forUnlock && sheng_display_is_asleep()) {
+                    TLOG("match waiting display uid=%u fid=%u matched=%u", uid, matched_fid, matched);
+                    const uint64_t startMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                    BOOL released = NO;
+                    while (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep()) {
+                        if (sheng_fpc_wait_release(&gFpc, 50u) == 0) { released = YES; break; }
+                        const uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                        if (nowMs - startMs >= 10000u) break;
+                    }
+                    if (atomic_load(&_activeSeq) != seq) break;
+                    if (released) {
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                        });
+                        continue;
+                    }
+                    if (sheng_display_is_asleep()) {
+                        TLOG("match ignored uid=%u fid=%u display_asleep=1", uid, matched_fid);
+                        dispatch_async(cmdQ, ^{
+                            if (atomic_load(&_activeSeq) == seq)
+                                [self sendStatusMessage:SHENG_BK_STATUS_FINGER_OFF toClient:client];
+                        });
+                        [self waitForReleaseWithSeq:seq];
+                        continue;
+                    }
+                    TLOG("match display awake uid=%u fid=%u", uid, matched_fid);
+                }
                 __block BOOL shouldStop = stopOnSuccess;
                 dispatch_sync(cmdQ, ^{
                     if (atomic_load(&_activeSeq) != seq) { shouldStop = YES; return; }
