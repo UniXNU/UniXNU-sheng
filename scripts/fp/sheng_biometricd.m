@@ -6,6 +6,7 @@
  * the iOS libBKDM%lu.dylib plugin modules). Subclasses BiometricSupport's
  * BiometricKitXPCServer and serves the com.apple.biometrickitd Mach service. */
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
@@ -122,11 +123,53 @@ static uint32_t sheng_owner_uid(void)
     return (uint32_t)v;
 }
 
-static bool sheng_display_is_asleep(void)
+static pthread_mutex_t gDisplayLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gDisplayCond = PTHREAD_COND_INITIALIZER;
+static BOOL gDisplayAsleep = NO;
+
+static BOOL sheng_display_read_asleep_from_system(void)
 {
     CGDirectDisplayID display = CGMainDisplayID();
-    if (display == 0) return false;
-    return CGDisplayIsAsleep(display);
+    if (display == 0) return NO;
+    return CGDisplayIsAsleep(display) ? YES : NO;
+}
+
+static void sheng_display_set_asleep(BOOL asleep)
+{
+    BOOL changed = NO;
+    pthread_mutex_lock(&gDisplayLock);
+    changed = (gDisplayAsleep != asleep);
+    gDisplayAsleep = asleep;
+    pthread_cond_broadcast(&gDisplayCond);
+    pthread_mutex_unlock(&gDisplayLock);
+    if (changed) TLOG("display state event asleep=%d", asleep ? 1 : 0);
+}
+
+static void sheng_display_sync_state(void)
+{
+    BOOL asleep = sheng_display_read_asleep_from_system();
+    pthread_mutex_lock(&gDisplayLock);
+    gDisplayAsleep = asleep;
+    pthread_mutex_unlock(&gDisplayLock);
+    TLOG("display initial asleep=%d", asleep ? 1 : 0);
+}
+
+static bool sheng_display_is_asleep(void)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    BOOL asleep = gDisplayAsleep;
+    pthread_mutex_unlock(&gDisplayLock);
+    return asleep ? true : false;
+}
+
+static BOOL sheng_display_wait_until_awake(uint64_t seq, _Atomic uint64_t *activeSeq)
+{
+    pthread_mutex_lock(&gDisplayLock);
+    while (gDisplayAsleep && atomic_load(activeSeq) == seq)
+        pthread_cond_wait(&gDisplayCond, &gDisplayLock);
+    BOOL awake = (!gDisplayAsleep && atomic_load(activeSeq) == seq);
+    pthread_mutex_unlock(&gDisplayLock);
+    return awake;
 }
 
 /* ---- AppleKeyStore state query helpers (selector 7 flags + selector 17 DER state) ---- */
@@ -279,8 +322,6 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     int _sysUnlockLifetime;
     dispatch_queue_t _lockoutQueue;
     BOOL _lockoutWatchActive;
-    pthread_mutex_t _displayCondLock;
-    pthread_cond_t _displayCond;
     NSUUID *_catacombUUID;
     BOOL _hasPersistedCatacombUUID;
     uint8_t _persistedCatacombUUID[16];
@@ -972,29 +1013,6 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     return 0;
 }
 
-- (void)waitForDisplayAwakeWithSeq:(uint64_t)seq
-{
-    while (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep()) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 200000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
-        pthread_mutex_lock(&_displayCondLock);
-        if (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep())
-            pthread_cond_timedwait(&_displayCond, &_displayCondLock, &ts);
-        pthread_mutex_unlock(&_displayCondLock);
-    }
-}
-
-- (int)performDisplayStatusChangedCommand:(BOOL)on
-{
-    TLOG("display status changed on=%d", on ? 1 : 0);
-    pthread_mutex_lock(&_displayCondLock);
-    pthread_cond_broadcast(&_displayCond);
-    pthread_mutex_unlock(&_displayCondLock);
-    return 0;
-}
-
 - (int)performForceBioLockoutCommand:(uint32_t)uid
 {
     (void)uid;
@@ -1454,8 +1472,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
          * detection only after wake, instead of relying on a pre-sleep result. */
         if (forUnlock && sheng_display_is_asleep()) {
             TLOG("match waiting display uid=%u", uid);
-            [self waitForDisplayAwakeWithSeq:seq];
-            if (atomic_load(&_activeSeq) != seq) return;
+            if (!sheng_display_wait_until_awake(seq, &_activeSeq)) return;
             TLOG("match display awake uid=%u", uid);
         }
         int lock_rc = fpc_session_begin();
@@ -1719,8 +1736,6 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     atomic_store(&_activeSeq, 0);
     _hwQueue = dispatch_queue_create("org.unixnu.sheng.touchid.hw", DISPATCH_QUEUE_SERIAL);
     _lockoutQueue = dispatch_queue_create("org.unixnu.sheng.touchid.lockout", DISPATCH_QUEUE_SERIAL);
-    pthread_mutex_init(&_displayCondLock, NULL);
-    pthread_cond_init(&_displayCond, NULL);
     (void)mkdir(SHENG_TOUCHID_DIR, 0700);
     (void)mkdir(SHENG_TOUCHID_CATACOMB, 0700);
     _shengCatacomb = [BKCatacomb catacombWithDir:@SHENG_TOUCHID_CATACOMB];
@@ -1740,9 +1755,56 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
 @end
 
+@interface ShengDisplayDelegate : NSObject <NSApplicationDelegate>
+@end
+@implementation ShengDisplayDelegate
+- (void)installObservers
+{
+    NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [nc addObserver:self selector:@selector(screensDidSleep:)
+               name:NSWorkspaceScreensDidSleepNotification object:nil];
+    [nc addObserver:self selector:@selector(screensDidWake:)
+               name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [nc addObserver:self selector:@selector(systemWillSleep:)
+               name:NSWorkspaceWillSleepNotification object:nil];
+    [nc addObserver:self selector:@selector(systemDidWake:)
+               name:NSWorkspaceDidWakeNotification object:nil];
+}
+- (void)applicationDidFinishLaunching:(NSNotification *)notification
+{
+    (void)notification;
+    [self installObservers];
+    sheng_display_sync_state();
+    TLOG("display event observer ready");
+}
+- (void)screensDidSleep:(NSNotification *)notification
+{
+    (void)notification;
+    TLOG("display event screens_will_sleep");
+    sheng_display_set_asleep(YES);
+}
+- (void)screensDidWake:(NSNotification *)notification
+{
+    (void)notification;
+    TLOG("display event screens_did_wake");
+    sheng_display_set_asleep(NO);
+}
+- (void)systemWillSleep:(NSNotification *)notification
+{
+    (void)notification;
+    sheng_display_set_asleep(YES);
+}
+- (void)systemDidWake:(NSNotification *)notification
+{
+    (void)notification;
+    sheng_display_sync_state();
+}
+@end
+
 static NSXPCListener *gListener = nil;
 static ShengBiometricServer *gServer = nil;
 static dispatch_queue_t gListenerQueue = nil;
+static ShengDisplayDelegate *gDisplayDelegate = nil;
 
 int main(int argc, char **argv)
 {
@@ -1752,6 +1814,7 @@ int main(int argc, char **argv)
         fpc_mutex_init_once();
         gLog = os_log_create("org.unixnu.sheng.touchid", "daemon");
         TLOG("sheng-biometricd starting uid=%u", geteuid());
+        sheng_display_sync_state();
 
         if (sheng_fpc_open(&gFpc, SHENG_FPC_DB_PATH) != 0) {
             TERR("cannot open %s fingerprint control channel", SHENG_FP_CTL_NAME);
@@ -1770,7 +1833,12 @@ int main(int argc, char **argv)
         [gListener resume];
         TLOG("Mesa Touch ID XPC listener active on com.apple.biometrickitd");
         TRACE("listener active on com.apple.biometrickitd");
-        dispatch_main();
+
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        gDisplayDelegate = [[ShengDisplayDelegate alloc] init];
+        NSApp.delegate = gDisplayDelegate;
+        [NSApp run];
     }
     return 0;
 }
