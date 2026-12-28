@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "sheng_auth_alignment.h"
@@ -278,6 +279,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     int _sysUnlockLifetime;
     dispatch_queue_t _lockoutQueue;
     BOOL _lockoutWatchActive;
+    pthread_mutex_t _displayCondLock;
+    pthread_cond_t _displayCond;
     NSUUID *_catacombUUID;
     BOOL _hasPersistedCatacombUUID;
     uint8_t _persistedCatacombUUID[16];
@@ -969,9 +972,26 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     return 0;
 }
 
+- (void)waitForDisplayAwakeWithSeq:(uint64_t)seq
+{
+    while (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep()) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 200000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+        pthread_mutex_lock(&_displayCondLock);
+        if (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep())
+            pthread_cond_timedwait(&_displayCond, &_displayCondLock, &ts);
+        pthread_mutex_unlock(&_displayCondLock);
+    }
+}
+
 - (int)performDisplayStatusChangedCommand:(BOOL)on
 {
-    (void)on;
+    TLOG("display status changed on=%d", on ? 1 : 0);
+    pthread_mutex_lock(&_displayCondLock);
+    pthread_cond_broadcast(&_displayCond);
+    pthread_mutex_unlock(&_displayCondLock);
     return 0;
 }
 
@@ -1434,8 +1454,7 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
          * detection only after wake, instead of relying on a pre-sleep result. */
         if (forUnlock && sheng_display_is_asleep()) {
             TLOG("match waiting display uid=%u", uid);
-            while (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep())
-                usleep(50000);
+            [self waitForDisplayAwakeWithSeq:seq];
             if (atomic_load(&_activeSeq) != seq) return;
             TLOG("match display awake uid=%u", uid);
         }
@@ -1700,6 +1719,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
     atomic_store(&_activeSeq, 0);
     _hwQueue = dispatch_queue_create("org.unixnu.sheng.touchid.hw", DISPATCH_QUEUE_SERIAL);
     _lockoutQueue = dispatch_queue_create("org.unixnu.sheng.touchid.lockout", DISPATCH_QUEUE_SERIAL);
+    pthread_mutex_init(&_displayCondLock, NULL);
+    pthread_cond_init(&_displayCond, NULL);
     (void)mkdir(SHENG_TOUCHID_DIR, 0700);
     (void)mkdir(SHENG_TOUCHID_CATACOMB, 0700);
     _shengCatacomb = [BKCatacomb catacombWithDir:@SHENG_TOUCHID_CATACOMB];
