@@ -1,0 +1,214 @@
+# Codemagic CI configuration for UniXNU-sheng (fork: JiangnanmeetsZhiyu/UniXNU-sheng)
+#
+# Mirrors .github/workflows/macos-lab.yml (same pinned companion commits, same
+# package.sh build, plus the 96 GiB userdata-root.img build) on Codemagic's
+# macOS 26.5 / Xcode 26.6 build machines.
+#
+# Usage: Codemagic -> Add application -> GitHub -> JiangnanmeetsZhiyu/UniXNU-sheng
+#        -> select this YAML -> workflow "sheng-macos-27" -> branch "codemagic" -> Start new build.
+#
+# Outputs (under artifacts/): boot-8gb/12gb/16gb.img, payload.img, kernel.macho,
+# package.manifest.json, userdata-root.json, userdata-root.img.zst
+
+workflows:
+  sheng-macos-27:
+    name: sheng macOS 27.3 16k dual-boot 96GiB (full install package)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 26.6
+      vars:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        UNIXNU_IPSW_JOBS: "16"
+        UNIXNU_UNIQUE_CHIP_ID: "d7f6cbd0"
+        UNIXNU_LAB_PASSWORD: "Sheng2026!"
+    scripts:
+      - name: Check out companion sources at pinned commits
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          git submodule update --init --recursive || true
+          python3 - configs/companion-pins.toml > /tmp/pins.sh <<'PY'
+          import re, shlex, sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding='utf-8')
+          pins = {}
+          try:
+              import tomllib
+              data = tomllib.loads(text)
+              for key in ('unixnu', 'nativemetal', 'uefi'):
+                  pins[key] = data['companion'][key]['commit']
+          except ModuleNotFoundError:
+              sec = None
+              for raw in text.splitlines():
+                  line = raw.split('#', 1)[0].strip()
+                  if not line:
+                      continue
+                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                  if m:
+                      sec = m.group(1)
+                      continue
+                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                  if sec and m:
+                      pins[sec] = m.group(1)
+          for key in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins.get(key, '')
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
+              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          PY
+          cat /tmp/pins.sh
+          . /tmp/pins.sh
+          rm -rf UniXNU NativeMetal uefi-sheng
+          git clone --filter=blob:none https://github.com/UniXNU/UniXNU.git UniXNU
+          cd UniXNU
+          git checkout "$PIN_UNIXNU"
+          git submodule update --init --recursive
+          cd ..
+          git clone --filter=blob:none https://github.com/UniXNU/NativeMetal.git NativeMetal
+          cd NativeMetal
+          git checkout "$PIN_NATIVEMETAL"
+          cd ..
+          git clone --filter=blob:none https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+          cd uefi-sheng
+          git checkout "$PIN_UEFI"
+          cd ..
+
+      - name: Select Xcode and install build tools
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode-26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode-26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          export DEVELOPER_DIR="$XCODE_DEV"
+          echo "export DEVELOPER_DIR='$XCODE_DEV'" >> "$CM_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang python@3.14
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          TOOLCHAIN_DIR="$CM_BUILD_DIR/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "export CLANG_BIN='$TOOLCHAIN_DIR/'" >> "$CM_ENV"
+          echo "export NATIVE_METAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
+          echo "export UNIXNU_NATIVEMETAL_DIR='$CM_BUILD_DIR/NativeMetal'" >> "$CM_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+      - name: Prepare installation
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export DEVELOPER_DIR="/Applications/Xcode-26.6.app/Contents/Developer"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export UNIXNU_IPSW_JOBS=16
+          export UNIXNU_UNIQUE_CHIP_ID="d7f6cbd0"
+          export UNIXNU_LAB_PASSWORD="Sheng2026!"
+          export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
+          python3 --version
+          cd "$CM_BUILD_DIR/UniXNU"
+          ./unixnu defconfig sheng_macos_defconfig -D .. --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../scripts/prepare-macos-install.py
+
+      - name: Build images
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export DEVELOPER_DIR="/Applications/Xcode-26.6.app/Contents/Developer"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export UNIXNU_IPSW_JOBS=16
+          export UNIXNU_UNIQUE_CHIP_ID="d7f6cbd0"
+          export UNIXNU_LAB_PASSWORD="Sheng2026!"
+          export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
+          cd "$CM_BUILD_DIR"
+          ./scripts/package.sh \
+            --os macos-27 \
+            --page-size 16k \
+            --ram all \
+            --gpu-backend native \
+            --unixnu "$CM_BUILD_DIR/UniXNU" \
+            --uefi "$CM_BUILD_DIR/uefi-sheng"
+
+      - name: Build root storage (userdata-root.img)
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
+          export DEVELOPER_DIR="/Applications/Xcode-26.6.app/Contents/Developer"
+          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export UNIXNU_IPSW_JOBS=16
+          export UNIXNU_UNIQUE_CHIP_ID="d7f6cbd0"
+          export UNIXNU_LAB_PASSWORD="Sheng2026!"
+          export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
+          export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
+          cd "$CM_BUILD_DIR/UniXNU"
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '..', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Stage artifacts
+        script: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          WORK_DIR="$CM_BUILD_DIR/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" "$CM_BUILD_DIR/artifacts/"
+          if [ -f "$WORK_DIR/runtime/data.dbr" ]; then
+            cp "$WORK_DIR/runtime/data.dbr" "$CM_BUILD_DIR/artifacts/"
+          fi
+          if [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
+            cp "$WORK_DIR/userdata/userdata-root.json" "$CM_BUILD_DIR/artifacts/"
+            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o "$CM_BUILD_DIR/artifacts/userdata-root.img.zst"
+          fi
+          ls -la "$CM_BUILD_DIR/artifacts"
+    artifacts:
+      - artifacts/**
+      - UniXNU/out/sheng/*/*/logs/*.log
+      - UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
+      - UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
