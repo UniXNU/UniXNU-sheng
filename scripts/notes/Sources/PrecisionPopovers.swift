@@ -669,7 +669,7 @@ final class PageGridPopoverVC: NSViewController {
         imgView.layer?.masksToBounds = true
         imgView.layer?.backgroundColor = NSColor.white.cgColor
         if let thumb = PageRenderer.renderOffscreenCache(page, scale: 0.28, selection: RenderSelectionState()) {
-            imgView.image = thumb
+            imgView.image = NSImage(cgImage: thumb, size: NSSize(width: CGFloat(thumb.width), height: CGFloat(thumb.height)))
         }
         imgView.translatesAutoresizingMaskIntoConstraints = false
         card.addSubview(imgView)
