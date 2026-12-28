@@ -32,6 +32,8 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
+Optional community tool · [Unias NU](https://github.com/YF-97/UniasNU) displays CPU cluster frequencies, GPU load, memory usage, network throughput and estimated battery power in the macOS menu bar, subject to driver support.
+
 ## Setup, CI Build, and Flashing
 
 ### 1. Fork and Pin Release
