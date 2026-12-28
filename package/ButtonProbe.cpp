@@ -27,6 +27,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 extern "C" {volatile int32_t native_buttons_stats[10];}
 
 namespace {
@@ -121,7 +122,7 @@ void buttonsIrq(void *) {
     static uint32_t idle;
     if (!ours) {
         native_buttons_stats[9] = native_buttons_stats[9] + 1;
-        if (++idle >= 1000) {
+        if (++idle >= 5000) {
             gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = 4u;
             __asm__ volatile("dsb sy" ::: "memory");
             native_buttons_stats[0] = -9;
@@ -218,6 +219,7 @@ void buttonsThread(void *, wait_result_t) {
             if (!physicalPower) wakeOnly = false;
         }
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
+            if (&sheng_display_standby_wake_async) sheng_display_standby_wake_async();
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
         }
 #endif
@@ -283,7 +285,17 @@ void buttonsThread(void *, wait_result_t) {
 // wake, and the thread does not report it or its release. Every other status behind the line, the volume keys' included, is cleared
 // as buttonsIrq does, so that the line drops while the system sleeps on.
 extern "C" int sheng_buttons_sleep_check(void) {
-    if (native_buttons_stats[0] != 3 || gPon < 0) return 0;
+    if ((native_buttons_stats[0] != 3 && native_buttons_stats[0] != -9) || gPon < 0) return 0;
+    if (native_buttons_stats[0] == -9 && gPdc.va) {
+        const uint32_t pdcVersion = (uint32_t)native_buttons_stats[7];
+        if (pdcVersion >= 0x30200) {
+            gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = (1u << 3) | 4u;
+        } else {
+            gPdc.va[(kPdcCfg + 4 * kPdcPin) / 4] = 4u;
+            gPdc.va[(kPdcEnableBank + 4 * (kPdcPin / 32)) / 4] |= 1u << (kPdcPin % 32);
+        }
+        native_buttons_stats[0] = 3;
+    }
     int wake = 0;
     for (uint32_t word = 0; word * 32 < gApids; ++word) {
         uint32_t pending = gIntr.va[word];
@@ -300,6 +312,13 @@ extern "C" int sheng_buttons_sleep_check(void) {
             if (apid == gPon && (br_read8(gObs.va, &gArb, gPon, kRtSts, &rt), sheng_sleep_power_wakes(rt, status))) {wake = 1; continue;}
             *apidReg(apid, kIrqClear) = status;
             if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
+        }
+    }
+    // Also check real-time PON power-key level directly in case the arbiter IRQ bit was cleared earlier.
+    if (!wake) {
+        uint8_t rt = 0;
+        if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &rt) && sheng_sleep_power_wakes(rt, 0u)) {
+            wake = 1;
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");

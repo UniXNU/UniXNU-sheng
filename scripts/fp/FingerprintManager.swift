@@ -16,16 +16,17 @@ func save(_ url:URL,_ data:Data,_ mode:Int = 0o600) throws {
 }
 func json(_ value:Any) throws -> Data { try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys]) }
 if CommandLine.arguments == [CommandLine.arguments[0], "--daemon"] {
-    // bootstrap.sh can run before authd is ready on early boot; re-verify stock Lock Screen policy once authd is up.
+    // bootstrap.sh can run before authd is ready on early boot; reconcile Lock Screen policy once authd is up.
     DispatchQueue.global(qos: .utility).async {
         let policyBin = "/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-login-policy"
         let marker = "/var/db/sheng-fp/screensaver_enabled"
+        let disabledMarker = "/var/db/sheng-fp/lockscreen_disabled"
         for delay in [4.0, 12.0] {
             Thread.sleep(forTimeInterval: delay)
-            if fm.fileExists(atPath: marker) { break }
+            let wantEnable = fm.fileExists(atPath: marker) && !fm.fileExists(atPath: disabledMarker)
             let p = Process()
             p.executableURL = URL(fileURLWithPath: policyBin)
-            p.arguments = ["--disable"]
+            p.arguments = [wantEnable ? "--enable" : "--disable"]
             p.standardOutput = FileHandle.nullDevice
             p.standardError = FileHandle.nullDevice
             if (try? p.run()) != nil {
@@ -119,6 +120,7 @@ do {
     }
     if action=="disable-lockscreen" {
         if fm.fileExists(atPath:screensaverMarker.path) { try fm.removeItem(at:screensaverMarker) }
+        try save(lockscreenDisabled,Data("disabled\n".utf8),0o600)
         try runPolicy("--disable")
         try update("Lock Screen fingerprint unlock disabled",1)
         FileHandle.standardOutput.write(try json(["enabled":!fm.fileExists(atPath:disabled.path),"lockscreen":false]))
@@ -133,6 +135,10 @@ do {
     let listing=try run(["list"])
     let re=try NSRegularExpression(pattern:"fid=([0-9]+)")
     let ids=re.matches(in:listing,range:NSRange(listing.startIndex...,in:listing)).compactMap {m -> String? in guard let r=Range(m.range(at:1),in:listing) else{return nil};return String(listing[r])}
+    if action=="enroll" && !ids.isEmpty && !fm.fileExists(atPath:lockscreenDisabled.path) && !fm.fileExists(atPath:screensaverMarker.path) {
+        try save(screensaverMarker,Data("enabled\n".utf8),0o600)
+        try? runPolicy("--enable")
+    }
     if action=="enable" {guard !ids.isEmpty else {fail("Enroll at least one fingerprint first")};if fm.fileExists(atPath:disabled.path){try fm.removeItem(at:disabled)}}
     if action=="enable-lockscreen" {
         guard !ids.isEmpty else {fail("Enroll at least one fingerprint first")}

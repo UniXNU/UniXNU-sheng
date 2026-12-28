@@ -279,7 +279,18 @@ struct FingerprintLoginPolicy {
             }
 
         case .enable:
-            if ours { return .unchanged }
+            let securityAgentFallback: [String: Any] = [
+                "class": "rule",
+                "rule": ["authenticate-session-owner-or-admin"],
+                "version": 1,
+            ]
+            if ours {
+                if let fb = try? store.read(right: Self.fallback), Self.isStockPolicy(fb) {
+                    try store.write(right: Self.fallback, value: securityAgentFallback)
+                    return .enabled
+                }
+                return .unchanged
+            }
             // Preserve custom/managed policies: only migrate the observed stock rule.
             guard Self.isStockPolicy(current) else {
                 throw LoginPolicyError.message("Custom screensaver policy retained; no automatic change")
@@ -291,7 +302,7 @@ struct FingerprintLoginPolicy {
             let original = try PropertyListSerialization.data(fromPropertyList: current, format: .xml, options: 0)
             try writeBackupAtomically(original)
             do {
-                try store.write(right: Self.fallback, value: current)
+                try store.write(right: Self.fallback, value: securityAgentFallback)
                 try store.write(right: Self.fingerprint, value: [
                     "class": "evaluate-mechanisms",
                     "mechanisms": ["ShengFingerprint:unlock,privileged"],
@@ -303,7 +314,7 @@ struct FingerprintLoginPolicy {
                     "rule": [Self.fingerprint, Self.fallback],
                     "k-of-n": 1,
                     "shared": false,
-                    "comment": "Sheng fingerprint or preserved original password policy",
+                    "comment": "Sheng fingerprint or SecurityAgent password fallback",
                 ])
             } catch {
                 removeSafeRegularBackup()

@@ -8,6 +8,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -175,6 +176,13 @@ extern "C" void sheng_power_policy_probe(void) {
         return;
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    uint32_t bootMode = 0;
+    if (PE_parse_boot_argn("power-mode", &bootMode, sizeof bootMode) && sheng_power_mode_valid(bootMode)) {
+        __atomic_store_n(&gUserModeValue, bootMode, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUserModeOverride, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_power_mode, bootMode, __ATOMIC_RELEASE);
+        IOLog("sheng pm policy: boot default power-mode=%u\n", bootMode);
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(policyThread, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);

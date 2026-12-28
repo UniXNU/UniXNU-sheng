@@ -46,7 +46,7 @@ static int verify(Mechanism *m) {
  }
  const char *cli="/Library/PrivilegedHelperTools/org.unixnu.sheng-fingerprint/sheng-fp-cli";
  struct stat st;if(lstat(cli,&st)||!S_ISREG(st.st_mode)||st.st_uid!=0||(st.st_mode&022)||st.st_nlink!=1)return 0;
- char *args[]={(char*)cli,"identify","12000",NULL};char *env[]={"PATH=/usr/bin:/bin:/usr/sbin:/sbin",NULL};
+ char *args[]={(char*)cli,"identify","8000",NULL};char *env[]={"PATH=/usr/bin:/bin:/usr/sbin:/sbin",NULL};
  posix_spawn_file_actions_t actions;posix_spawn_file_actions_init(&actions);
  posix_spawn_file_actions_addopen(&actions,0,"/dev/null",O_RDONLY,0);
  posix_spawn_file_actions_addopen(&actions,1,"/dev/null",O_WRONLY,0);
@@ -64,7 +64,7 @@ static int verify(Mechanism *m) {
   }
   if(done<0)return 0;
   clock_gettime(CLOCK_MONOTONIC,&now);
-  if(now.tv_sec-start.tv_sec>=16){kill(pid,SIGKILL);(void)waitpid(pid,NULL,WNOHANG);syslog(LOG_NOTICE,"ShengFingerprint: identify timed out");return 0;}
+  if(now.tv_sec-start.tv_sec>=10){kill(pid,SIGKILL);(void)waitpid(pid,NULL,WNOHANG);syslog(LOG_NOTICE,"ShengFingerprint: identify timed out");return 0;}
   usleep(25000);
  }
 }
