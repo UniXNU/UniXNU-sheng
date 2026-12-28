@@ -162,6 +162,10 @@ workflows:
           export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
           export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
           python3 --version
+          # Dual-system (116 GiB unixnu partition): the macOS Data seed must fit root (16.4 GiB) + 1 GiB log reserve + 96 GiB Data.
+          # board.toml ships data_gib = 210 (single-boot on the 232 GiB userdata); override to 96 for the 116 GiB partition.
+          sed -i '' 's/^"data_gib" = 210$/"data_gib" = 96/' "$CM_BUILD_DIR/board.toml"
+          grep -n '^"data_gib"' "$CM_BUILD_DIR/board.toml"
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D .. --os macos-27
           ./unixnu fetch --os macos-27
@@ -181,6 +185,18 @@ workflows:
           export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
           export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
           cd "$CM_BUILD_DIR"
+          # Dual-system: the kernel's ShengUfs root reader looks for the GPT partition named "unixnu" (created by
+          # scripts/dual_sys/partition.py behind Android's userdata) instead of "userdata".
+          UFS_PATCHED=0
+          for RL in $(find "$CM_BUILD_DIR" -path '*/drivers/ShengUfs/RootLayout.h' 2>/dev/null); do
+            if grep -q 'static const char wanted\[\] = "userdata";' "$RL"; then
+              sed -i '' 's/static const char wanted\[\] = "userdata";/static const char wanted[] = "unixnu";/' "$RL"
+              UFS_PATCHED=$((UFS_PATCHED + 1))
+            fi
+            echo "RootLayout: $RL"; grep -n 'wanted\[\] = ' "$RL"
+          done
+          [ "$UFS_PATCHED" -gt 0 ] || { echo "no ShengUfs RootLayout.h patched" >&2; exit 1; }
+          echo "patched RootLayout.h copies: $UFS_PATCHED"
           ./scripts/package.sh \
             --os macos-27 \
             --page-size 16k \
