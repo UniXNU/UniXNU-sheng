@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-macos, arm64e-macos ]
+install-name:    '/System/Library/PrivateFrameworks/BiometricSupport.framework/Versions/A/BiometricSupport'
+current-version: 1
+compatibility-version: 1
+exports:
+  - targets:         [ arm64-macos, arm64e-macos ]
+    objc-classes:    [ BKCatacomb, BiometricEnrollOperation, BiometricKitXPCExportedClientObject, BiometricKitXPCExportedObject, BiometricKitXPCServer, BiometricMatchOperation, BiometricOperation, BiometricPresenceDetectOperation, CatacombComponent, CatacombStateCache, SystemProtectedConfig, UserProtectedConfig ]
+...

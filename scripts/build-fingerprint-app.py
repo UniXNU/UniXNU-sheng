@@ -16,6 +16,7 @@ run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintI
 flags=['-Wall','-Wextra','-Werror','-O2','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package')]
 run('xcrun','clang',*flags,root/'scripts/sheng-fp-cli.c','-o',out/'sheng-fp-cli')
 run('xcrun','clang',*flags,'-bundle',source/'pam_sheng_fp.c','-lpam','-o',out/'pam_sheng_fp.so')
+run('xcrun','clang','-O2','-fobjc-arc','-Wall','-Wextra','-Werror','-arch','arm64','-mmacosx-version-min=13.0','-I'+str(root/'package'),'-I'+str(root/'scripts'),'-I'+str(source),'-F'+str(source/'stubs'),'-framework','Foundation','-framework','IOKit','-framework','BiometricSupport','-framework','BiometricKit',source/'sheng_biometricd.m',source/'sheng_fpc_bridge.c','-o',out/'sheng-biometricd')
 run('xcrun','swiftc','-O','-target','arm64-apple-macos13.0',source/'FingerprintLoginPolicy.swift','-o',out/'sheng-fp-login-policy')
 plugin=out/'ShengFingerprint.bundle';plugin_mac=plugin/'Contents/MacOS';plugin_mac.mkdir(parents=True,exist_ok=True)
 run('xcrun','clang',*flags,'-bundle','-framework','Security','-framework','IOKit','-framework','CoreFoundation',source/'FingerprintAuthorization.c','-o',plugin_mac/'ShengFingerprint')
@@ -27,7 +28,7 @@ for name in ['install.sh','uninstall.sh','bootstrap.sh']:
  shutil.copy2(source/name,out/name);(out/name).chmod(0o755)
 pagesize=os.environ.get('UNIXNU_PAGE_SIZE','16384')
 if pagesize not in ('4096','16384'):raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {pagesize!r}')
-for name in ['sheng-fp-cli','sheng-fp-manager','pam_sheng_fp.so','sheng-fp-login-policy','ShengFingerprint.bundle','Xiaomi Fingerprint.app']:
+for name in ['sheng-fp-cli','sheng-fp-manager','sheng-biometricd','pam_sheng_fp.so','sheng-fp-login-policy','ShengFingerprint.bundle','Xiaomi Fingerprint.app']:
  run('codesign','--force','--sign','-','--pagesize',pagesize,'--identifier','org.unixnu.sheng.fp.'+('app' if name.endswith('.app') else name.replace('.','-')),out/name)
  run('codesign','--verify','--strict',out/name)
 files=sorted(p for p in out.rglob('*') if p.is_file() and p.name!='SHA256SUMS')
