@@ -80,8 +80,8 @@ enum PageRenderer {
                 }
             }
 
-            // Highlighters underneath pen ink
-            for stroke in page.strokes where stroke.toolKind == "highlighter" && matches(stroke.layerID) {
+            // Highlighters underneath pen ink (Chisel + Round)
+            for stroke in page.strokes where (stroke.toolKind == "highlighter" || stroke.toolKind == "highlighter_round") && matches(stroke.layerID) {
                 let dim = isDimmedForAudio(stroke, playTime: selection.audioHighlightTime)
                 drawStroke(stroke, in: ctx, dimmed: dim)
                 if selection.strokeIDs.contains(stroke.id) {
@@ -97,8 +97,8 @@ enum PageRenderer {
                 }
             }
 
-            // Pen strokes (Fountain & Ballpoint)
-            for stroke in page.strokes where stroke.toolKind != "highlighter" && matches(stroke.layerID) {
+            // Pen & Graphite Pencil strokes
+            for stroke in page.strokes where stroke.toolKind != "highlighter" && stroke.toolKind != "highlighter_round" && stroke.toolKind != "tape" && matches(stroke.layerID) {
                 let dim = isDimmedForAudio(stroke, playTime: selection.audioHighlightTime)
                 drawStroke(stroke, in: ctx, dimmed: dim)
                 if selection.strokeIDs.contains(stroke.id) {
@@ -119,6 +119,14 @@ enum PageRenderer {
                 drawTextBox(box, in: ctx)
                 if selection.textIDs.contains(box.id) {
                     drawSelectionOutline(box.frame.insetBy(dx: -4, dy: -4), locked: box.isLocked, ctx: ctx)
+                }
+            }
+
+            // Study Tape sits above text & ink to mask answers until tapped to peek!
+            for stroke in page.strokes where stroke.toolKind == "tape" && matches(stroke.layerID) {
+                drawStroke(stroke, in: ctx, dimmed: false)
+                if selection.strokeIDs.contains(stroke.id) {
+                    drawSelectionOutline(stroke.boundingBox(), locked: stroke.isLocked, ctx: ctx)
                 }
             }
         }
@@ -449,13 +457,43 @@ enum PageRenderer {
         ctx.saveGState()
         let baseColor = stroke.color.nsColor
         let alphaScale: CGFloat = dimmed ? 0.18 : 1.0
-        let isHighlighter = (stroke.toolKind == "highlighter")
+        let isChiselHi = (stroke.toolKind == "highlighter")
+        let isRoundHi = (stroke.toolKind == "highlighter_round")
+        let isHighlighter = isChiselHi || isRoundHi
         let isFountain = (stroke.toolKind == "fountain")
+        let isPencil = (stroke.toolKind == "pencil")
+        let isFeltTip = (stroke.toolKind == "felttip")
+        let isTape = (stroke.toolKind == "tape")
+
+        if isTape {
+            ctx.setStrokeColor(baseColor.withAlphaComponent(stroke.isRevealed ? 0.18 : 0.96).cgColor)
+            ctx.setLineCap(.square)
+            ctx.setLineJoin(.round)
+            ctx.setLineWidth(max(18.0, CGFloat(stroke.width)))
+            ctx.beginPath()
+            ctx.move(to: stroke.points[0].cgPoint)
+            for p in stroke.points.dropFirst() { ctx.addLine(to: p.cgPoint) }
+            ctx.strokePath()
+            ctx.setStrokeColor((stroke.isRevealed ? baseColor : NSColor.white.withAlphaComponent(0.5)).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.setLineDash(phase: 0, lengths: [8, 8])
+            ctx.beginPath()
+            ctx.move(to: stroke.points[0].cgPoint)
+            for p in stroke.points.dropFirst() { ctx.addLine(to: p.cgPoint) }
+            ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
 
         if isHighlighter {
             ctx.setBlendMode(.multiply)
             ctx.setStrokeColor(baseColor.withAlphaComponent(0.34 * alphaScale).cgColor)
-            ctx.setLineCap(.square)
+            ctx.setLineCap(isChiselHi ? .square : .round)
+        } else if isPencil {
+            ctx.setStrokeColor(baseColor.withAlphaComponent(0.62 * alphaScale).cgColor)
+            ctx.setFillColor(baseColor.withAlphaComponent(0.62 * alphaScale).cgColor)
+            ctx.setLineCap(.round)
+            ctx.setLineDash(phase: 0, lengths: [3.2, 1.1])
         } else {
             ctx.setStrokeColor(baseColor.withAlphaComponent(baseColor.alphaComponent * alphaScale).cgColor)
             ctx.setFillColor(baseColor.withAlphaComponent(baseColor.alphaComponent * alphaScale).cgColor)
@@ -465,21 +503,25 @@ enum PageRenderer {
 
         if stroke.points.count == 1 {
             let p = stroke.points[0]
-            let r = max(0.8, CGFloat(stroke.width * (isFountain ? max(0.35, p.pressure) : 1.0)) * 0.5)
+            let r = max(0.8, CGFloat(stroke.width * ((isFountain || isPencil) ? max(0.35, p.pressure) : 1.0)) * 0.5)
             ctx.fillEllipse(in: CGRect(x: CGFloat(p.x) - r, y: CGFloat(p.y) - r, width: r * 2, height: r * 2))
             ctx.restoreGState()
             return
         }
 
-        if isFountain {
+        if isFountain || isPencil {
             var prevMid = stroke.points[0].cgPoint
             for i in 1..<stroke.points.count {
                 let p0 = stroke.points[i - 1]
                 let p1 = stroke.points[i]
                 let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
                 let avgP = max(0.18, min(1.0, (p0.pressure + p1.pressure) * 0.5))
-                let segW = max(0.7, CGFloat(stroke.width) * (0.32 + 1.15 * CGFloat(avgP)))
-                ctx.setLineWidth(segW)
+                if isPencil {
+                    ctx.setStrokeColor(baseColor.withAlphaComponent((0.36 + 0.45 * CGFloat(avgP)) * alphaScale).cgColor)
+                    ctx.setLineWidth(max(1.0, CGFloat(stroke.width) * (0.65 + 0.55 * CGFloat(avgP))))
+                } else {
+                    ctx.setLineWidth(max(0.7, CGFloat(stroke.width) * (0.32 + 1.15 * CGFloat(avgP))))
+                }
                 ctx.beginPath()
                 ctx.move(to: prevMid)
                 ctx.addQuadCurve(to: mid, control: p0.cgPoint)
@@ -495,7 +537,7 @@ enum PageRenderer {
                 ctx.strokePath()
             }
         } else {
-            ctx.setLineWidth(CGFloat(stroke.width))
+            ctx.setLineWidth(CGFloat(isFeltTip ? stroke.width * 1.18 : stroke.width))
             ctx.beginPath()
             ctx.move(to: stroke.points[0].cgPoint)
             if stroke.points.count == 2 {
@@ -511,6 +553,62 @@ enum PageRenderer {
             }
             ctx.strokePath()
         }
+        ctx.restoreGState()
+    }
+
+    static func drawRuler(in ctx: CGContext, center: CGPoint, angleDeg: CGFloat, length: CGFloat, thickness: CGFloat) {
+        ctx.saveGState()
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: angleDeg * .pi / 180.0)
+
+        let halfL = length * 0.5
+        let halfT = thickness * 0.5
+        let rect = CGRect(x: -halfL, y: -halfT, width: length, height: thickness)
+        ctx.setFillColor(NSColor(red: 0.96, green: 0.97, blue: 0.98, alpha: 0.80).cgColor)
+        ctx.fill(rect)
+        ctx.setStrokeColor(NSColor(red: 0.28, green: 0.33, blue: 0.41, alpha: 0.65).cgColor)
+        ctx.setLineWidth(1.4)
+        ctx.stroke(rect)
+
+        ctx.setStrokeColor(NSColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.78).cgColor)
+        ctx.setLineWidth(1.2)
+        let subStep: CGFloat = 12.0
+        let total = Int(halfL / subStep)
+        for i in -total...total {
+            let x = CGFloat(i) * subStep
+            let len: CGFloat = (i % 8 == 0) ? 20 : ((i % 4 == 0) ? 14 : 8)
+            ctx.move(to: CGPoint(x: x, y: -halfT))
+            ctx.addLine(to: CGPoint(x: x, y: -halfT + len))
+            ctx.move(to: CGPoint(x: x, y: halfT))
+            ctx.addLine(to: CGPoint(x: x, y: halfT - len))
+        }
+        ctx.strokePath()
+
+        ctx.setStrokeColor(NSColor(red: 0.39, green: 0.45, blue: 0.55, alpha: 0.60).cgColor)
+        ctx.setLineWidth(3.5)
+        ctx.setLineDash(phase: 0, lengths: [4, 9])
+        let dialR = min(halfT * 0.60, 32.0)
+        ctx.strokeEllipse(in: CGRect(x: -dialR, y: -dialR, width: dialR * 2, height: dialR * 2))
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
+        let numAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .bold),
+            .foregroundColor: NSColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.86),
+        ]
+        for i in -total...total where i != 0 && i % 8 == 0 {
+            let x = CGFloat(i) * subStep
+            let lbl = "\(abs(i / 8))" as NSString
+            lbl.draw(at: CGPoint(x: x - 4, y: -halfT + 22), withAttributes: numAttrs)
+        }
+        let degAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16, weight: .bold),
+            .foregroundColor: NSColor(red: 0.12, green: 0.16, blue: 0.23, alpha: 0.90),
+        ]
+        let norm = (Int(angleDeg.rounded()) % 360 + 360) % 360
+        let disp = norm > 180 ? norm - 360 : norm
+        ("\(disp)°" as NSString).draw(at: CGPoint(x: -14, y: -10), withAttributes: degAttrs)
+        NSGraphicsContext.restoreGraphicsState()
         ctx.restoreGState()
     }
 

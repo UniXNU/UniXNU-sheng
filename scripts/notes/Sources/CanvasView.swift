@@ -26,14 +26,44 @@ final class NoteCanvasView: NSView {
             needsDisplay = true
         }
     }
+    var previousNonEraserTool: DrawingTool = .fountainPen
     var activeTool: DrawingTool = .fountainPen {
         didSet {
+            if oldValue != .eraser && activeTool == .eraser {
+                previousNonEraserTool = oldValue
+            }
             if activeTool != .lasso { clearSelection() }
             commitActiveEditor()
             needsDisplay = true
         }
     }
+    var activePenTip: PenTipStyle = .fountain
+    var activeHighlighterTip: HighlighterTipStyle = .round
+    var holdToConvertToShape: Bool = true
+    var scribbleToErase: Bool = true
+    var highlighterStraightLines: Bool = true
+    var eraserSize: EraserSizePreset = .auto
+    var eraseEntireStroke: Bool = true
+    var autoSelectPreviousTool: Bool = false
     var eraserFilter: EraserFilter = .all
+
+    // Interactive Translucent Ruler (Screenshot 4)
+    var rulerVisible: Bool = false {
+        didSet {
+            if rulerVisible && rulerCenter.x <= 0 {
+                rulerCenter = CGPoint(x: page.width * 0.5, y: page.height * 0.45)
+            }
+            needsDisplay = true
+        }
+    }
+    var rulerCenter: CGPoint = CGPoint(x: 397, y: 500)
+    var rulerAngleDeg: CGFloat = 0
+    private let rulerLength: CGFloat = 860
+    private let rulerThickness: CGFloat = 94
+    private var draggingRuler: Bool = false
+    private var lastRulerPt: CGPoint = .zero
+    private var rulerSnapEdgeSign: CGFloat = 0
+
     var activeShapeKind: ShapeKind = .roundedCard
     var activeColor: NSColor = NSColor(red: 0.10, green: 0.12, blue: 0.18, alpha: 1.0)
     var activeStickyHex: String = "#FEF08A" // Classic GoodNotes Yellow
@@ -57,6 +87,7 @@ final class NoteCanvasView: NSView {
 
     var onPageMutated: ((NotePage, Bool) -> Void)?
     var onStatusMessage: ((String) -> Void)?
+    var onAutoSwitchTool: ((DrawingTool) -> Void)?
 
     // 4x Lighter CPU offscreen backing cache for committed page layers
     private var cachedPageImage: CGImage?
@@ -64,6 +95,8 @@ final class NoteCanvasView: NSView {
 
     private var activeStroke: InkStroke?
     private var activeShape: NoteShape?
+    private var convertedByHold: Bool = false
+    private var holdShapeTimer: Timer?
     private var lassoPath: [CGPoint] = []
     private var sel = RenderSelectionState()
     private var draggingSelection: Bool = false
@@ -402,12 +435,137 @@ final class NoteCanvasView: NSView {
         }
     }
 
+    private func pageToRulerLocal(_ pt: CGPoint) -> CGPoint {
+        let dx = pt.x - rulerCenter.x, dy = pt.y - rulerCenter.y
+        let rad = -rulerAngleDeg * .pi / 180.0
+        return CGPoint(x: dx * cos(rad) - dy * sin(rad), y: dx * sin(rad) + dy * cos(rad))
+    }
+
+    private func rulerLocalToPage(_ lx: CGFloat, _ ly: CGFloat) -> CGPoint {
+        let rad = rulerAngleDeg * .pi / 180.0
+        return CGPoint(x: rulerCenter.x + lx * cos(rad) - ly * sin(rad), y: rulerCenter.y + lx * sin(rad) + ly * cos(rad))
+    }
+
+    private func isInsideRuler(_ pt: CGPoint) -> Bool {
+        guard rulerVisible else { return false }
+        let l = pageToRulerLocal(pt)
+        return abs(l.x) <= rulerLength * 0.5 && abs(l.y) <= rulerThickness * 0.44
+    }
+
+    private func detectRulerEdge(_ pt: CGPoint) -> CGFloat {
+        guard rulerVisible else { return 0 }
+        let l = pageToRulerLocal(pt)
+        if abs(l.x) > rulerLength * 0.52 { return 0 }
+        let halfT = rulerThickness * 0.5
+        if abs(l.y - (-halfT)) <= 22 { return -1 }
+        if abs(l.y - halfT) <= 22 { return 1 }
+        return 0
+    }
+
+    private func snapToRulerEdge(_ pt: CGPoint, edge: CGFloat) -> CGPoint {
+        guard rulerVisible, edge != 0 else { return pt }
+        let l = pageToRulerLocal(pt)
+        return rulerLocalToPage(l.x, edge * (rulerThickness * 0.5 + 2.0))
+    }
+
+    private func tryConvertActiveStrokeToShape() {
+        guard holdToConvertToShape, var st = activeStroke, st.points.count >= 6 else { return }
+        let first = st.points[0], last = st.points[st.points.count - 1]
+        let bb = st.boundingBox()
+        let diag = hypot(Double(bb.width), Double(bb.height))
+        guard diag >= 28.0 else { return }
+        let dist = hypot(last.x - first.x, last.y - first.y)
+        let isHi = st.toolKind.hasPrefix("highlighter")
+        if dist > diag * 0.72 || isHi {
+            let dx = last.x - first.x, dy = last.y - first.y
+            let len = max(1.0, hypot(dx, dy))
+            if isHi {
+                let sy = abs(dy) < len * 0.12 ? first.y : last.y
+                st.points = [first, InkPoint(x: last.x, y: sy, pressure: last.pressure)]
+                activeStroke = st
+                convertedByHold = true
+                needsDisplay = true
+                onStatusMessage?("✨ Snapped highlighter to straight line")
+                return
+            }
+            let endY = abs(dy) < len * 0.08 ? first.y : last.y
+            let endX = abs(dx) < len * 0.08 ? first.x : last.x
+            activeShape = NoteShape(
+                id: UUID(), layerID: st.layerID, kind: .line, color: st.color, fillRGBA: nil,
+                width: st.width, x1: first.x, y1: first.y, x2: endX, y2: endY,
+                rotationDeg: 0, locked: false, label: nil
+            )
+            activeStroke = nil
+            convertedByHold = true
+            needsDisplay = true
+            onStatusMessage?("✨ Hold-to-Shape: snapped to Straight Line")
+            return
+        }
+        if dist < max(48.0, diag * 0.34) {
+            let cx = Double(bb.midX), cy = Double(bb.midY)
+            let rx = max(12.0, Double(bb.width) * 0.5), ry = max(12.0, Double(bb.height) * 0.5)
+            let err = st.points.reduce(0.0) { acc, p in
+                let nx = (p.x - cx) / rx, ny = (p.y - cy) / ry
+                return acc + abs(sqrt(nx * nx + ny * ny) - 1.0)
+            } / Double(st.points.count)
+            let kind: ShapeKind = err < 0.22 ? .ellipse : .rectangle
+            activeShape = NoteShape(
+                id: UUID(), layerID: st.layerID, kind: kind, color: st.color, fillRGBA: nil,
+                width: st.width, x1: Double(bb.minX) + 6, y1: Double(bb.minY) + 6,
+                x2: Double(bb.maxX) - 6, y2: Double(bb.maxY) - 6,
+                rotationDeg: 0, locked: false, label: nil
+            )
+            activeStroke = nil
+            convertedByHold = true
+            needsDisplay = true
+            onStatusMessage?("✨ Hold-to-Shape: converted to \(kind.rawValue)")
+        }
+    }
+
+    private func isScribbleGesture(_ st: InkStroke) -> Bool {
+        guard scribbleToErase, st.points.count >= 16, !st.toolKind.hasPrefix("highlighter"), st.toolKind != "tape" else { return false }
+        var xRev = 0, yRev = 0, lastX = 0, lastY = 0
+        var totalLen = 0.0
+        for i in 1..<st.points.count {
+            let dx = st.points[i].x - st.points[i - 1].x
+            let dy = st.points[i].y - st.points[i - 1].y
+            totalLen += hypot(dx, dy)
+            if abs(dx) > 3.5 {
+                let d = dx > 0 ? 1 : -1
+                if lastX != 0 && d != lastX { xRev += 1 }
+                lastX = d
+            }
+            if abs(dy) > 3.5 {
+                let d = dy > 0 ? 1 : -1
+                if lastY != 0 && d != lastY { yRev += 1 }
+                lastY = d
+            }
+        }
+        let bb = st.boundingBox()
+        let diag = max(20.0, hypot(Double(bb.width), Double(bb.height)))
+        return (xRev >= 4 || yRev >= 4) && totalLen > diag * 3.0
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         commitActiveEditor()
 
-        let pt = pagePoint(from: event)
-        if readingMode && activeTool != .highlighter && activeTool != .laser { return }
+        let rawPt = pagePoint(from: event)
+        if isInsideRuler(rawPt) {
+            draggingRuler = true
+            lastRulerPt = rawPt
+            return
+        }
+        if readingMode && activeTool != .highlighter && activeTool != .laser {
+            // In Reading Mode, click Study Tape to peek/reveal underlying answer!
+            if let idx = page.strokes.lastIndex(where: { $0.toolKind == "tape" && $0.boundingBox().insetBy(dx: -8, dy: -8).contains(rawPt) }) {
+                page.strokes[idx].revealed = !(page.strokes[idx].isRevealed)
+                invalidateCache(); needsDisplay = true
+                onPageMutated?(page, false)
+                onStatusMessage?(page.strokes[idx].isRevealed ? "🩹 Study Tape revealed — click again to hide" : "🩹 Study Tape masked")
+            }
+            return
+        }
         if shouldRejectAsPalm(event) { return }
 
         let lid = activeLayerID ?? page.ensureLayers()
@@ -418,16 +576,33 @@ final class NoteCanvasView: NSView {
 
         if event.pointingDeviceType == .eraser {
             tempEraserActive = true
-            eraseAt(pt)
+            eraseAt(rawPt)
             return
         }
 
+        convertedByHold = false
         let pressure = Double(event.pressure > 0.01 ? event.pressure : 0.62)
 
         switch activeTool {
-        case .fountainPen, .ballpointPen, .highlighter:
-            let kind = activeTool == .fountainPen ? "fountain" : (activeTool == .highlighter ? "highlighter" : "ballpoint")
-            let w = activeTool == .highlighter ? highlighterWidth : strokeWidth
+        case .fountainPen, .ballpointPen, .highlighter, .studyTape:
+            if activeTool == .studyTape,
+               let idx = page.strokes.lastIndex(where: { $0.toolKind == "tape" && $0.boundingBox().contains(rawPt) }) {
+                page.strokes[idx].revealed = !(page.strokes[idx].isRevealed)
+                invalidateCache(); needsDisplay = true; onPageMutated?(page, false)
+                onStatusMessage?(page.strokes[idx].isRevealed ? "🩹 Study Tape peeked" : "🩹 Study Tape masked")
+                return
+            }
+            rulerSnapEdgeSign = detectRulerEdge(rawPt)
+            let pt = snapToRulerEdge(rawPt, edge: rulerSnapEdgeSign)
+            let kind: String
+            switch activeTool {
+            case .fountainPen: kind = activePenTip.toolKind
+            case .ballpointPen: kind = (activePenTip == .fountain ? "ballpoint" : activePenTip.toolKind)
+            case .highlighter: kind = (activeHighlighterTip == .round ? "highlighter_round" : "highlighter")
+            case .studyTape: kind = "tape"
+            default: kind = "ballpoint"
+            }
+            let w = (activeTool == .highlighter || activeTool == .studyTape) ? max(activeTool == .studyTape ? 22.0 : 12.0, highlighterWidth) : strokeWidth
             activeStroke = InkStroke(
                 id: UUID(),
                 layerID: lid,
@@ -436,6 +611,7 @@ final class NoteCanvasView: NSView {
                 width: w,
                 points: [InkPoint(x: Double(pt.x), y: Double(pt.y), pressure: pressure)],
                 locked: false,
+                revealed: false,
                 audioOffsetSec: currentRecordingOffsetProvider?()
             )
             needsDisplay = true
@@ -444,21 +620,21 @@ final class NoteCanvasView: NSView {
             activeShape = NoteShape(
                 id: UUID(), layerID: lid, kind: activeShapeKind,
                 color: RGBA(activeColor), fillRGBA: nil, width: strokeWidth,
-                x1: Double(pt.x), y1: Double(pt.y), x2: Double(pt.x), y2: Double(pt.y),
+                x1: Double(rawPt.x), y1: Double(rawPt.y), x2: Double(rawPt.x), y2: Double(rawPt.y),
                 rotationDeg: 0, locked: false, label: nil
             )
             needsDisplay = true
 
         case .eraser:
-            eraseAt(pt)
+            eraseAt(rawPt)
 
         case .lasso:
+            let pt = rawPt
             if hasSelection && selectionBoundingRect().insetBy(dx: -16, dy: -16).contains(pt) {
                 draggingSelection = true
                 lastDragPagePoint = pt
             } else {
                 clearSelection()
-                // Quick hit test for Table cell double-click, Sticky, TextBox, Image, or Shape
                 if let tbl = page.effectiveTables.last(where: { $0.frame.contains(pt) && page.isLayerVisible($0.layerID) }) {
                     if event.clickCount >= 2 && !tbl.locked {
                         let cW = tbl.frame.width / CGFloat(max(1, tbl.cols))
@@ -515,6 +691,7 @@ final class NoteCanvasView: NSView {
             }
 
         case .textBox:
+            let pt = rawPt
             if let existing = page.textBoxes.last(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(pt) && !($0.isLocked) }) {
                 beginEditingTextBox(existing)
             } else {
@@ -530,6 +707,7 @@ final class NoteCanvasView: NSView {
             }
 
         case .stickyNote:
+            let pt = rawPt
             if let existing = page.effectiveStickies.last(where: { $0.frame.contains(pt) && !$0.locked }) {
                 beginEditingSticky(existing)
             } else {
@@ -548,41 +726,78 @@ final class NoteCanvasView: NSView {
             }
 
         case .laser:
-            addLaserPoint(pt)
+            addLaserPoint(rawPt)
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        let pt = pagePoint(from: event)
-        if tempEraserActive { eraseAt(pt); return }
+        let rawPt = pagePoint(from: event)
+        if draggingRuler {
+            rulerCenter.x += rawPt.x - lastRulerPt.x
+            rulerCenter.y += rawPt.y - lastRulerPt.y
+            lastRulerPt = rawPt
+            needsDisplay = true
+            return
+        }
+        if tempEraserActive { eraseAt(rawPt); return }
         if shouldRejectAsPalm(event) { return }
         let pressure = Double(event.pressure > 0.01 ? event.pressure : 0.62)
 
         switch activeTool {
-        case .fountainPen, .ballpointPen, .highlighter:
+        case .fountainPen, .ballpointPen, .highlighter, .studyTape:
+            if convertedByHold {
+                if var sh = activeShape {
+                    sh.x2 = Double(rawPt.x); sh.y2 = Double(rawPt.y)
+                    activeShape = sh; needsDisplay = true
+                }
+                return
+            }
             guard var st = activeStroke else { return }
+            let pt = snapToRulerEdge(rawPt, edge: rulerSnapEdgeSign)
+
+            // Straight-line Highlighter, Study Tape, or Ruler Edge Snap
+            if (activeTool == .highlighter && highlighterStraightLines) || activeTool == .studyTape || rulerSnapEdgeSign != 0 {
+                let start = st.points[0]
+                let dx = Double(pt.x) - start.x, dy = Double(pt.y) - start.y
+                let len = hypot(dx, dy)
+                let sy = (rulerSnapEdgeSign == 0 && abs(dy) < max(14.0, len * 0.14)) ? start.y : Double(pt.y)
+                if st.points.count == 1 { st.points.append(InkPoint(x: Double(pt.x), y: sy, pressure: pressure)) }
+                else { st.points[1] = InkPoint(x: Double(pt.x), y: sy, pressure: pressure) }
+                activeStroke = st
+                needsDisplay = true
+                return
+            }
+
             if let last = st.points.last {
                 let dx = Double(pt.x) - last.x, dy = Double(pt.y) - last.y
                 if (dx * dx + dy * dy) < 1.2 { return }
             }
             st.points.append(InkPoint(x: Double(pt.x), y: Double(pt.y), pressure: pressure))
             activeStroke = st
-            // Dirty-rect redraw only around active stroke for 4x lighter CPU!
+
+            if holdToConvertToShape {
+                holdShapeTimer?.invalidate()
+                holdShapeTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: false) { [weak self] _ in
+                    self?.tryConvertActiveStrokeToShape()
+                }
+            }
+
             let dirty = st.boundingBox().insetBy(dx: -12, dy: -12)
             let scaled = NSRect(x: dirty.minX * zoomScale, y: dirty.minY * zoomScale, width: dirty.width * zoomScale, height: dirty.height * zoomScale)
             setNeedsDisplay(scaled)
 
         case .shape:
             guard var sh = activeShape else { return }
-            sh.x2 = Double(pt.x)
-            sh.y2 = Double(pt.y)
+            sh.x2 = Double(rawPt.x)
+            sh.y2 = Double(rawPt.y)
             activeShape = sh
             needsDisplay = true
 
         case .eraser:
-            eraseAt(pt)
+            eraseAt(rawPt)
 
         case .lasso:
+            let pt = rawPt
             if draggingSelection {
                 var dx = Double(pt.x - lastDragPagePoint.x)
                 var dy = Double(pt.y - lastDragPagePoint.y)
@@ -598,12 +813,10 @@ final class NoteCanvasView: NSView {
                     let pageMidY = CGFloat(page.height * 0.5)
                     let snapTol: CGFloat = 6.5
 
-                    // Snap to page center X/Y
                     if abs(nextCenterX - pageMidX) < snapTol {
                         dx += Double(pageMidX - nextCenterX)
                         activeSnapGuideX = pageMidX
                     } else {
-                        // Snap to nearby object edges/centers
                         for candX in alignmentCandidatesX() where abs(nextCenterX - candX) < snapTol {
                             dx += Double(candX - nextCenterX)
                             activeSnapGuideX = candX
@@ -630,7 +843,7 @@ final class NoteCanvasView: NSView {
             }
 
         case .laser:
-            addLaserPoint(pt)
+            addLaserPoint(rawPt)
 
         case .textBox, .stickyNote:
             break
@@ -638,6 +851,10 @@ final class NoteCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        holdShapeTimer?.invalidate()
+        holdShapeTimer = nil
+        rulerSnapEdgeSign = 0
+        if draggingRuler { draggingRuler = false; return }
         if tempEraserActive {
             tempEraserActive = false
             invalidateCache()
@@ -647,10 +864,31 @@ final class NoteCanvasView: NSView {
         if shouldRejectAsPalm(event) { return }
 
         switch activeTool {
-        case .fountainPen, .ballpointPen, .highlighter:
+        case .fountainPen, .ballpointPen, .highlighter, .studyTape:
+            if convertedByHold, let sh = activeShape {
+                page.shapes.append(sh)
+                activeShape = nil
+                convertedByHold = false
+                invalidateCache()
+                needsDisplay = true
+                onPageMutated?(page, true)
+                return
+            }
             if let st = activeStroke {
-                page.strokes.append(st)
                 activeStroke = nil
+                if (activeTool == .fountainPen || activeTool == .ballpointPen) && isScribbleGesture(st) {
+                    let box = st.boundingBox()
+                    let bS = page.strokes.count, bSh = page.shapes.count
+                    page.strokes.removeAll { !$0.isLocked && $0.boundingBox().intersects(box) }
+                    page.shapes.removeAll { !$0.isLocked && $0.boundingBox().intersects(box) }
+                    invalidateCache(); needsDisplay = true
+                    if page.strokes.count != bS || page.shapes.count != bSh {
+                        onPageMutated?(page, true)
+                        onStatusMessage?("✨ Scribble-to-Erase cleared items under scribble")
+                    }
+                    return
+                }
+                page.strokes.append(st)
                 invalidateCache()
                 needsDisplay = true
                 onPageMutated?(page, true)
@@ -670,6 +908,12 @@ final class NoteCanvasView: NSView {
         case .eraser:
             invalidateCache()
             onPageMutated?(page, true)
+            if autoSelectPreviousTool && previousNonEraserTool != .eraser {
+                let prev = previousNonEraserTool
+                activeTool = prev
+                onAutoSwitchTool?(prev)
+                onStatusMessage?("Auto-switched back to \(prev.title)")
+            }
 
         case .lasso:
             if draggingSelection {
@@ -720,32 +964,85 @@ final class NoteCanvasView: NSView {
         return ys
     }
 
+    private func strokeMatchesEraser(_ stroke: InkStroke) -> Bool {
+        let isHi = stroke.toolKind.hasPrefix("highlighter")
+        let isPencil = (stroke.toolKind == "pencil")
+        let isTape = (stroke.toolKind == "tape")
+        switch eraserFilter {
+        case .all: return true
+        case .highlighterOnly: return isHi
+        case .pencilOnly: return isPencil
+        case .tapeOnly: return isTape
+        case .inkOnly: return !isHi && !isTape
+        case .shapesOnly: return false
+        }
+    }
+
     private func eraseAt(_ pt: CGPoint) {
-        let radius = max(14.0, strokeWidth * 3.5)
-        let beforeStrokes = page.strokes.count
-        let beforeShapes = page.shapes.count
+        let radius = eraserSize == .auto ? max(10.0, min(36.0, 18.0 / max(0.5, Double(zoomScale)))) : eraserSize.baseRadius
+        var changed = false
 
         if eraserFilter != .shapesOnly {
-            page.strokes.removeAll { stroke in
-                if stroke.isLocked || page.isLayerLocked(stroke.layerID) || !page.isLayerVisible(stroke.layerID) { return false }
-                if eraserFilter == .inkOnly && stroke.toolKind == "highlighter" { return false }
-                if eraserFilter == .highlighterOnly && stroke.toolKind != "highlighter" { return false }
-                guard stroke.boundingBox().insetBy(dx: -radius, dy: -radius).contains(pt) else { return false }
-                for p in stroke.points {
-                    if hypot(p.x - Double(pt.x), p.y - Double(pt.y)) <= radius + stroke.width * 0.5 {
-                        return true
+            if eraseEntireStroke {
+                let before = page.strokes.count
+                page.strokes.removeAll { stroke in
+                    if stroke.isLocked || page.isLayerLocked(stroke.layerID) || !page.isLayerVisible(stroke.layerID) { return false }
+                    if !strokeMatchesEraser(stroke) { return false }
+                    guard stroke.boundingBox().insetBy(dx: -radius, dy: -radius).contains(pt) else { return false }
+                    for p in stroke.points {
+                        if hypot(p.x - Double(pt.x), p.y - Double(pt.y)) <= radius + stroke.width * 0.5 { return true }
+                    }
+                    return false
+                }
+                if page.strokes.count != before { changed = true }
+            } else {
+                // Partial stroke segment eraser
+                var rebuilt: [InkStroke] = []
+                for st in page.strokes {
+                    if st.isLocked || page.isLayerLocked(st.layerID) || !page.isLayerVisible(st.layerID) || !strokeMatchesEraser(st) {
+                        rebuilt.append(st); continue
+                    }
+                    let hitR = radius + st.width * 0.45
+                    if !st.boundingBox().insetBy(dx: -hitR, dy: -hitR).contains(pt) {
+                        rebuilt.append(st); continue
+                    }
+                    var segs: [[InkPoint]] = []
+                    var cur: [InkPoint] = []
+                    var hit = false
+                    for p in st.points {
+                        if hypot(p.x - Double(pt.x), p.y - Double(pt.y)) <= hitR {
+                            hit = true
+                            if cur.count >= 2 { segs.append(cur) }
+                            cur = []
+                        } else {
+                            cur.append(p)
+                        }
+                    }
+                    if cur.count >= 2 { segs.append(cur) }
+                    if !hit {
+                        rebuilt.append(st)
+                    } else {
+                        changed = true
+                        for seg in segs {
+                            var copy = st
+                            copy.id = UUID()
+                            copy.points = seg
+                            rebuilt.append(copy)
+                        }
                     }
                 }
-                return false
+                if changed { page.strokes = rebuilt }
             }
         }
         if eraserFilter == .all || eraserFilter == .shapesOnly {
+            let beforeSh = page.shapes.count
             page.shapes.removeAll { shape in
                 if shape.isLocked || page.isLayerLocked(shape.layerID) || !page.isLayerVisible(shape.layerID) { return false }
-                return shape.boundingBox().insetBy(dx: -6, dy: -6).contains(pt)
+                return shape.boundingBox().insetBy(dx: -radius * 0.5, dy: -radius * 0.5).contains(pt)
             }
+            if page.shapes.count != beforeSh { changed = true }
         }
-        if page.strokes.count != beforeStrokes || page.shapes.count != beforeShapes {
+        if changed {
             invalidateCache()
             needsDisplay = true
         }
@@ -1026,6 +1323,10 @@ final class NoteCanvasView: NSView {
                 ctx.fillEllipse(in: CGRect(x: tip.x - 6, y: tip.y - 6, width: 12, height: 12))
             }
             ctx.restoreGState()
+        }
+
+        if rulerVisible {
+            PageRenderer.drawRuler(in: ctx, center: rulerCenter, angleDeg: rulerAngleDeg, length: rulerLength, thickness: rulerThickness)
         }
         ctx.restoreGState()
     }
