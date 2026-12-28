@@ -20,11 +20,14 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.*
 import kotlin.math.roundToInt
 
@@ -101,12 +104,39 @@ class MainActivity : Activity() {
         }
         if (store.notebooks.isNotEmpty()) openTabIDs.add(store.notebooks[0].id)
 
-        setContentView(buildRootUI())
+        val rootView = buildRootUI()
+        setContentView(rootView)
+        applySystemBarInsets(rootView)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.setSystemBarsAppearance(
+                0,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        }
         loadNotebook(0, 0)
 
         if (intent?.action == Intent.ACTION_VIEW && intent.data != null) {
             importPdfFromUri(intent.data!!)
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarInsets(rootView: View) {
+        rootView.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            } else {
+                v.setPadding(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom
+                )
+            }
+            insets
+        }
+        rootView.post { rootView.requestApplyInsets() }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
@@ -164,6 +194,7 @@ class MainActivity : Activity() {
         addR1(pageLabel)
         addR1(styledBtn("▶") { nextPage() })
         addR1(styledBtn("+Pg") { addNewPage() })
+        addR1(styledBtn("⊡ Fit") { canvasView.fitPageToViewIfNeeded(); canvasView.invalidate() })
 
         readBtn = styledBtn("⊘ Read") { toggleReadingMode() }
         addR1(readBtn)
