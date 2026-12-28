@@ -181,7 +181,7 @@ class ShengBattery : public IOPMPowerSource {
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
-        } else if (message == kIOMessageSystemHasPoweredOn) {
+        } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
@@ -496,7 +496,7 @@ class ShengBattery : public IOPMPowerSource {
         }
     }
 
-    void stepChargeThermal(bool externalConnected) {
+    void stepChargeThermal(bool externalConnected, bool forcePanelOff = false) {
         if (!chargeThermalEnabled || !wasUp) return;
         const uint64_t now = chargeNowMs();
         const uint32_t dtMs = (lastCtMs != 0u && now >= lastCtMs)
@@ -531,7 +531,8 @@ class ShengBattery : public IOPMPowerSource {
                     in.usb_valid = 1u;
                 }
             }
-            const bool panelOff = (&native_legacy_panel_off &&
+            const bool panelOff = forcePanelOff ||
+                                  (&native_legacy_panel_off &&
                                    __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             in.panel_off = panelOff ? 1u : 0u;
             in.gpu_busy_pm = (&sheng_gpu_busy_pm != nullptr)
@@ -996,6 +997,10 @@ class ShengBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
+            if (self->wasUp && self->chargeThermalEnabled && self->lastExternal == 1) {
+                self->stepChargeThermal(true, true);
+                self->pump();
+            }
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = false;
