@@ -180,6 +180,26 @@ static inline ShengPenHidPlan sheng_pen_hid_plan_dispatch(int hover_move,
 
     if (hover_move) {
         if (!in_range && !prev_in_range) return plan;
+        // Dual-edge transitions take the same 2-step split as hover_move=0 below: a fast
+        // lift (1,1)->(0,0) leaves through an in-range Touch-Up (buttons=0, pressure=0) so
+        // the ATTRIBUTE change is emitted before proximity exit, and a fast touch-down
+        // (0,0)->(1,1) enters through an in-range Proximity Enter before the Touch-Down.
+        if (!in_range && prev_touch) {
+            plan.count = 2u;
+            plan.steps[0].in_range = 1u;
+            plan.steps[0].touch = 0u;
+            plan.steps[1].in_range = 0u;
+            plan.steps[1].touch = 0u;
+            return plan;
+        }
+        if (in_range && touch && !prev_in_range) {
+            plan.count = 2u;
+            plan.steps[0].in_range = 1u;
+            plan.steps[0].touch = 0u;
+            plan.steps[1].in_range = 1u;
+            plan.steps[1].touch = 1u;
+            return plan;
+        }
         plan.count = 1u;
         plan.steps[0].in_range = in_range ? 1u : 0u;
         plan.steps[0].touch = (in_range && touch) ? 1u : 0u;

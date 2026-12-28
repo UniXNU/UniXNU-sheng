@@ -4,7 +4,8 @@
 //   - TouchPenStroke.h (hover/contact/lift/edge-hold, hysteresis, capacitive pre-anchor,
 //     2-frame fast-lift, pure-integer Q8/Q16 One-Euro filter)
 //   - ShengPenHidCore.h (axis/pressure/tilt scaling, barrel isolation, 4-phase hover_move
-//     dispatch planner, deterministic FNV-1a UUID v5 matching NativeLegacyDisplay)
+//     dispatch planner with 2-step fast-lift/fast-down split, deterministic FNV-1a UUID v5
+//     matching NativeLegacyDisplay)
 //   - ShengPenPower.h (PMIC GLINK 0x53..0x5b encode/decode, double-MAC guard, timeout)
 
 #include <cassert>
@@ -221,6 +222,231 @@ static void test_sheng_pen_hid_core() {
     assert(SHENG_HID_SUPPORTED_EVENT_MASK_DIG == (1ULL << 11));
 
     printf("[PASS] test_sheng_pen_hid_core\n");
+}
+
+// Host mirror of ShengPenHidService::dispatchSample/dispatchSingleStep step execution:
+// identical per-step button/pressure/tilt gating, event mask, and prev* bookkeeping minus
+// IOHIDEvent construction, so the suite can assert the exact digitizer event masks each
+// dispatch plan produces (AloneAtWar/UniXNU-sheng#2).
+struct HidStepMirror {
+    struct Step {
+        bool inRange = false;
+        bool touch = false;
+        uint32_t buttons = 0u;
+        int32_t pressure = 0;
+        uint32_t eventMask = 0u;
+    };
+    Step steps[2] = {};
+    uint8_t count = 0u;
+
+    bool prevInRange = false;
+    bool prevTouch = false;
+    int32_t prevX = -1;
+    int32_t prevY = -1;
+    uint32_t prevButtons = 0u;
+    int32_t prevPressure = -1;
+    int32_t prevTiltX = 0;
+    int32_t prevTiltY = 0;
+
+    void dispatchSample(int hoverMove, int x, int y, unsigned pressure, unsigned flags, int tx, int ty) {
+        const bool inRange = (flags & 1u) != 0u;
+        const bool touch = inRange && ((flags & 2u) != 0u) && pressure > 0u;
+        const ShengPenHidPlan plan = sheng_pen_hid_plan_dispatch(
+            hoverMove, inRange ? 1 : 0, touch ? 1 : 0, prevInRange ? 1 : 0, prevTouch ? 1 : 0);
+        count = plan.count;
+        const int32_t fx = sheng_pen_scale_axis_fixed(x, SHENG_PEN_RAW_X_MAX);
+        const int32_t fy = sheng_pen_scale_axis_fixed(y, SHENG_PEN_RAW_Y_MAX);
+        const int32_t scaledPressure = touch ? (int32_t)sheng_pen_scale_pressure_u16(pressure, 4095u) : 0;
+        const int32_t scaledTiltX = inRange ? (int32_t)sheng_pen_scale_tilt_s16(tx) : 0;
+        const int32_t scaledTiltY = inRange ? (int32_t)sheng_pen_scale_tilt_s16(ty) : 0;
+        for (uint8_t idx = 0u; idx < plan.count; ++idx) {
+            const bool stepInRange = plan.steps[idx].in_range != 0u;
+            const bool stepTouch = plan.steps[idx].touch != 0u;
+            const uint32_t stepButtons = stepInRange
+                ? sheng_pen_hid_button_mask_ex(flags, stepTouch ? 1 : 0, 1u)
+                : 0u;
+            const int32_t stepPressure = stepTouch ? scaledPressure : 0;
+            const int32_t stepTiltX = stepInRange ? scaledTiltX : 0;
+            const int32_t stepTiltY = stepInRange ? scaledTiltY : 0;
+            const bool posChanged = (fx != prevX || fy != prevY);
+            const bool attrChanged = (stepButtons != prevButtons || stepPressure != prevPressure ||
+                                      stepTiltX != prevTiltX || stepTiltY != prevTiltY);
+            uint32_t eventMask = sheng_pen_hid_event_mask(
+                stepInRange ? 1 : 0, prevInRange ? 1 : 0,
+                stepTouch ? 1 : 0, prevTouch ? 1 : 0,
+                posChanged ? 1 : 0, attrChanged ? 1 : 0);
+            if (!eventMask && stepInRange) eventMask = SHENG_HID_DIG_EVENT_POSITION;
+            steps[idx] = {stepInRange, stepTouch, stepButtons, stepPressure, eventMask};
+            prevInRange = stepInRange;
+            prevTouch = stepTouch;
+            prevX = fx;
+            prevY = fy;
+            prevButtons = stepButtons;
+            prevPressure = stepPressure;
+            prevTiltX = stepTiltX;
+            prevTiltY = stepTiltY;
+        }
+    }
+};
+
+static void test_sheng_pen_hid_hover_move_dispatch() {
+    constexpr uint32_t kRange = SHENG_HID_DIG_EVENT_RANGE;
+    constexpr uint32_t kTouch = SHENG_HID_DIG_EVENT_TOUCH;
+    constexpr uint32_t kPosition = SHENG_HID_DIG_EVENT_POSITION;
+    constexpr uint32_t kAttribute = SHENG_HID_DIG_EVENT_ATTRIBUTE;
+
+    // Exhaustive transition tables: prev (in_range, touch) -> sample (in_range, touch).
+    struct Case { int pr, pt, r, t; uint8_t count, s0r, s0t, s1r, s1t; };
+    // hover_move=1: only the two dual-edge transitions split; every single-edge transition
+    // stays one step and (0,0)->(0,0) stays silent.
+    const Case hm1[] = {
+        {0, 0, 0, 0, 0, 0, 0, 0, 0},   // (0,0)->(0,0): nothing to emit
+        {0, 0, 1, 0, 1, 1, 0, 0, 0},   // (0,0)->(1,0): proximity enter
+        {0, 0, 1, 1, 2, 1, 0, 1, 1},   // (0,0)->(1,1): fast touch-down splits through (1,0)
+        {1, 0, 0, 0, 1, 0, 0, 0, 0},   // (1,0)->(0,0): proximity exit
+        {1, 0, 1, 0, 1, 1, 0, 0, 0},   // (1,0)->(1,0): hover move
+        {1, 0, 1, 1, 1, 1, 1, 0, 0},   // (1,0)->(1,1): touch down
+        {1, 1, 0, 0, 2, 1, 0, 0, 0},   // (1,1)->(0,0): fast lift splits through (1,0)
+        {1, 1, 1, 0, 1, 1, 0, 0, 0},   // (1,1)->(1,0): touch up while hovering
+        {1, 1, 1, 1, 1, 1, 1, 0, 0},   // (1,1)->(1,1): stroke
+    };
+    // hover_move=0 (tablet mode): must stay 100% intact, including its existing 2-step splits.
+    const Case hm0[] = {
+        {0, 0, 0, 0, 0, 0, 0, 0, 0},   // (0,0)->(0,0): nothing to emit
+        {0, 0, 1, 0, 0, 0, 0, 0, 0},   // (0,0)->(1,0): hover suppressed
+        {0, 0, 1, 1, 2, 1, 0, 1, 1},   // (0,0)->(1,1): proximity enter + touch down
+        {1, 0, 0, 0, 1, 0, 0, 0, 0},   // (1,0)->(0,0): proximity exit
+        {1, 0, 1, 0, 1, 0, 0, 0, 0},   // (1,0)->(1,0): hover suppressed -> exit
+        {1, 0, 1, 1, 1, 1, 1, 0, 0},   // (1,0)->(1,1): touch down
+        {1, 1, 0, 0, 2, 1, 0, 0, 0},   // (1,1)->(0,0): touch up + proximity exit
+        {1, 1, 1, 0, 2, 1, 0, 0, 0},   // (1,1)->(1,0): touch up + exit (hover suppressed)
+        {1, 1, 1, 1, 1, 1, 1, 0, 0},   // (1,1)->(1,1): stroke
+    };
+    // requireTarget: every emitted plan lands on the sample's state (true for hover_move=1;
+    // tablet mode deliberately drops hover frames to a (0,0) exit instead).
+    auto checkTable = [&](int hoverMove, const Case(&table)[9], bool requireTarget) {
+        for (const Case &c : table) {
+            const ShengPenHidPlan pl = sheng_pen_hid_plan_dispatch(hoverMove, c.r, c.t, c.pr, c.pt);
+            assert(pl.count == c.count);
+            if (c.count > 0u) assert(pl.steps[0].in_range == c.s0r && pl.steps[0].touch == c.s0t);
+            if (c.count > 1u) assert(pl.steps[1].in_range == c.s1r && pl.steps[1].touch == c.s1t);
+            if (c.count > 0u && requireTarget) {
+                assert(pl.steps[c.count - 1u].in_range == (uint8_t)c.r);
+                assert(pl.steps[c.count - 1u].touch == (uint8_t)c.t);
+            }
+            for (uint8_t i = 0u; i < c.count; ++i) assert(pl.steps[i].in_range || !pl.steps[i].touch);
+        }
+    };
+    checkTable(1, hm1, true);
+    checkTable(0, hm0, false);
+
+    // Root-cause witness: an out-of-range event drops POSITION/ATTRIBUTE even when buttons and
+    // pressure changed, so the collapsed (1,1)->(0,0) exit never flagged the tip button release.
+    assert(sheng_pen_hid_event_mask(0, 1, 0, 1, 0, 1) == (kRange | kTouch));
+    assert(sheng_pen_hid_event_mask(1, 1, 0, 1, 0, 1) == (kTouch | kAttribute));
+    assert(sheng_pen_hid_event_mask(0, 1, 0, 0, 0, 0) == kRange);
+    assert(sheng_pen_hid_event_mask(1, 0, 0, 0, 1, 0) == (kRange | kPosition));
+    assert(sheng_pen_hid_event_mask(1, 1, 1, 0, 0, 1) == (kTouch | kAttribute));
+
+    // 1. Fast flick-lift under hover_move=1: releasePen() reports flags=0 straight from (1,1).
+    HidStepMirror m;
+    m.dispatchSample(1, 10000, 8000, 0, 0x01u, 0, 0);          // (0,0)->(1,0) hover enter
+    assert(m.count == 1u && m.steps[0].inRange && !m.steps[0].touch && m.steps[0].buttons == 0u);
+    assert((m.steps[0].eventMask & (kRange | kPosition)) == (kRange | kPosition));
+    assert(!(m.steps[0].eventMask & kTouch));
+    m.dispatchSample(1, 10000, 8000, 1500, 0x03u, 0, 0);       // (1,0)->(1,1) touch down
+    assert(m.count == 1u && m.steps[0].inRange && m.steps[0].touch);
+    assert(m.steps[0].buttons == 1u && m.steps[0].pressure > 0);
+    assert(m.steps[0].eventMask == (kTouch | kAttribute));
+    m.dispatchSample(1, 10000, 8000, 2400, 0x03u, 0, 0);       // (1,1)->(1,1) stroke
+    assert(m.count == 1u && m.steps[0].touch && m.steps[0].buttons == 1u);
+    assert(m.steps[0].pressure > 0 && m.steps[0].eventMask == kAttribute);
+    m.dispatchSample(1, 10000, 8000, 0, 0x00u, 0, 0);          // (1,1)->(0,0) fast lift
+    assert(m.count == 2u);
+    // Step 0: in-range Touch-Up with buttons 1->0 and pressure >0->0 flagged as ATTRIBUTE.
+    assert(m.steps[0].inRange && !m.steps[0].touch);
+    assert(m.steps[0].buttons == 0u && m.steps[0].pressure == 0);
+    assert(m.steps[0].eventMask == (kTouch | kAttribute));
+    // Step 1: proximity exit carries RANGE only; the tip is already up.
+    assert(!m.steps[1].inRange && !m.steps[1].touch);
+    assert(m.steps[1].buttons == 0u && m.steps[1].pressure == 0);
+    assert(m.steps[1].eventMask == kRange);
+    m.dispatchSample(1, 10000, 8000, 0, 0x00u, 0, 0);          // (0,0)->(0,0)
+    assert(m.count == 0u);
+
+    // 2. Fast touch-down under hover_move=1: a landing with pressure straight from (0,0).
+    m.dispatchSample(1, 12000, 9000, 2000, 0x03u, 0, 0);       // (0,0)->(1,1) fast down
+    assert(m.count == 2u);
+    // Step 0: proximity enter at the landing position, no premature tip button/pressure.
+    assert(m.steps[0].inRange && !m.steps[0].touch);
+    assert(m.steps[0].buttons == 0u && m.steps[0].pressure == 0);
+    assert(m.steps[0].eventMask == (kRange | kPosition));
+    // Step 1: touch down carries the real scaled tip pressure.
+    assert(m.steps[1].inRange && m.steps[1].touch && m.steps[1].buttons == 1u);
+    assert(m.steps[1].pressure > 0);
+    assert(m.steps[1].pressure == (int32_t)sheng_pen_scale_pressure_u16(2000u, 4095u));
+    assert(m.steps[1].eventMask == (kTouch | kAttribute));
+    // A tilted landing still enters in range, so its tilt is honoured as ATTRIBUTE.
+    m.dispatchSample(1, 12000, 9000, 0, 0x00u, 0, 0);          // fast lift back out
+    assert(m.count == 2u && m.steps[0].eventMask == (kTouch | kAttribute) && m.steps[1].eventMask == kRange);
+    m.dispatchSample(1, 12500, 9300, 2000, 0x03u, 20, -10);    // (0,0)->(1,1) tilted fast down
+    assert(m.count == 2u);
+    assert(!m.steps[0].touch && m.steps[0].buttons == 0u && m.steps[0].pressure == 0);
+    assert(m.steps[0].eventMask == (kRange | kPosition | kAttribute));
+    assert(m.steps[1].touch && m.steps[1].eventMask == (kTouch | kAttribute));
+
+    // 3. Normal hover & stroke sequence stays single-step per frame.
+    HidStepMirror s;
+    s.dispatchSample(1, 20000, 12000, 0, 0x01u, 0, 0);         // (0,0)->(1,0) hover enter
+    assert(s.count == 1u && s.steps[0].inRange && !s.steps[0].touch);
+    assert((s.steps[0].eventMask & (kRange | kPosition)) == (kRange | kPosition));
+    assert(!(s.steps[0].eventMask & kTouch));
+    s.dispatchSample(1, 20030, 12020, 0, 0x01u, 0, 0);         // (1,0)->(1,0) hover move
+    assert(s.count == 1u && s.steps[0].inRange && !s.steps[0].touch && s.steps[0].eventMask == kPosition);
+    s.dispatchSample(1, 20030, 12020, 900, 0x03u, 0, 0);       // (1,0)->(1,1) touch down
+    assert(s.count == 1u && s.steps[0].inRange && s.steps[0].touch && s.steps[0].buttons == 1u);
+    assert(s.steps[0].eventMask == (kTouch | kAttribute));
+    s.dispatchSample(1, 20060, 12040, 950, 0x03u, 0, 0);       // (1,1)->(1,1) stroke
+    assert(s.count == 1u && s.steps[0].inRange && s.steps[0].touch);
+    assert(s.steps[0].eventMask == (kPosition | kAttribute));
+    s.dispatchSample(1, 20060, 12040, 0, 0x01u, 0, 0);         // (1,1)->(1,0) touch up, still hovering
+    assert(s.count == 1u && s.steps[0].inRange && !s.steps[0].touch && s.steps[0].buttons == 0u);
+    assert(s.steps[0].eventMask == (kTouch | kAttribute));
+    s.dispatchSample(1, 20060, 12040, 0, 0x00u, 0, 0);         // (1,0)->(0,0) proximity exit
+    assert(s.count == 1u && !s.steps[0].inRange && !s.steps[0].touch && s.steps[0].eventMask == kRange);
+    s.dispatchSample(1, 20060, 12040, 0, 0x00u, 0, 0);         // (0,0)->(0,0)
+    assert(s.count == 0u);
+
+    // 4. Dynamic sysctl toggles: hover_move=0 behaves exactly as before when it takes over
+    //    mid-hover or mid-stroke, and hover_move=1 splits a lift it inherits from a touch.
+    HidStepMirror t;
+    t.dispatchSample(1, 30000, 18000, 0, 0x01u, 0, 0);         // hover enter under hover_move=1
+    assert(t.count == 1u && t.steps[0].inRange && !t.steps[0].touch);
+    t.dispatchSample(0, 30000, 18000, 0, 0x00u, 0, 0);         // 1 -> 0 while hovering, pen leaves
+    assert(t.count == 1u && !t.steps[0].inRange && !t.steps[0].touch);
+    assert(t.steps[0].buttons == 0u && t.steps[0].eventMask == kRange);
+    t.dispatchSample(1, 31000, 18000, 0, 0x01u, 0, 0);         // hover enter under hover_move=1
+    assert(t.count == 1u && t.steps[0].inRange && !t.steps[0].touch);
+    t.dispatchSample(0, 31000, 18000, 0, 0x01u, 0, 0);         // 1 -> 0 while hovering, hover frame
+    assert(t.count == 1u && !t.steps[0].inRange && !t.steps[0].touch);
+    assert(t.steps[0].eventMask == kRange);                    // tablet mode drops hover -> clean exit
+    t.dispatchSample(0, 32000, 18000, 1200, 0x03u, 0, 0);      // (0,0)->(1,1) under hover_move=0
+    assert(t.count == 2u && t.steps[0].inRange && !t.steps[0].touch);
+    assert(t.steps[1].inRange && t.steps[1].touch && t.steps[1].buttons == 1u);
+    t.dispatchSample(1, 32000, 18000, 1300, 0x03u, 0, 0);      // 0 -> 1 mid-stroke: plain stroke step
+    assert(t.count == 1u && t.steps[0].inRange && t.steps[0].touch && t.steps[0].eventMask == kAttribute);
+    t.dispatchSample(0, 32000, 18000, 0, 0x00u, 0, 0);         // 1 -> 0 while touching, fast lift
+    assert(t.count == 2u && t.steps[0].inRange && !t.steps[0].touch && !t.steps[1].inRange);
+    assert(t.steps[0].eventMask == (kTouch | kAttribute) && t.steps[1].eventMask == kRange);
+    t.dispatchSample(0, 33000, 18000, 1200, 0x03u, 0, 0);      // (0,0)->(1,1) under hover_move=0
+    assert(t.count == 2u && t.steps[1].inRange && t.steps[1].touch);
+    t.dispatchSample(1, 33000, 18000, 0, 0x00u, 0, 0);         // 0 -> 1 while touching, fast lift
+    assert(t.count == 2u);
+    assert(t.steps[0].inRange && !t.steps[0].touch && t.steps[0].buttons == 0u && t.steps[0].pressure == 0);
+    assert(t.steps[0].eventMask == (kTouch | kAttribute));
+    assert(!t.steps[1].inRange && !t.steps[1].touch && t.steps[1].eventMask == kRange);
+
+    printf("[PASS] test_sheng_pen_hid_hover_move_dispatch\n");
 }
 
 static void test_pen_stroke_state_machine() {
@@ -548,10 +774,11 @@ int main() {
     test_touch_pen_decode_and_tilt();
     test_palm_cooldown();
     test_sheng_pen_hid_core();
+    test_sheng_pen_hid_hover_move_dispatch();
     test_pen_stroke_state_machine();
     test_pen_stroke_hysteresis_and_fast_lift();
     test_pen_stroke_one_euro_and_pre_anchor();
     test_sheng_pen_power();
-    printf("ALL SHENG PEN KERNEL HOST TESTS PASSED (7/7)\n");
+    printf("ALL SHENG PEN KERNEL HOST TESTS PASSED (8/8)\n");
     return 0;
 }
