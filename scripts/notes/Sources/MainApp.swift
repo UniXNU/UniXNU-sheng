@@ -56,6 +56,11 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
     private var recordButton: NSButton!
     private var replayButton: NSButton!
     private var customColorWell: NSColorWell!
+    private var pagesGridButton: NSButton!
+    private var activePopover: NSPopover?
+    private var quickColorPill: FloatingQuickColorPill!
+    private var floatingDock: FloatingBottomToolDock!
+    private var restoreDockBtn: NSButton!
 
     // Multi-Tab State
     private var openNotebookIDs: [UUID] = []
@@ -237,7 +242,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
             backing: .buffered,
             defer: false
         )
-        window.title = "Focus Notes Pro 2.0"
+        window.title = "Focus Notes Pro 2.1"
         window.minSize = NSSize(width: 900, height: 600)
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(red: 0.13, green: 0.15, blue: 0.19, alpha: 1.0)
@@ -246,7 +251,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         root.translatesAutoresizingMaskIntoConstraints = false
         window.contentView = root
 
-        // LEVEL 1 TOOLBAR (Liquid Glass): Sidebar, Multi-Tabs, Reading Mode, Page Nav, Zoom, PDF Export
+        // LEVEL 1 TOOLBAR (Liquid Glass): Sidebar, Pages Grid, Multi-Tabs, Reading Mode, Page Nav, Fit, Zoom, PDF Export
         let row1Glass = NSVisualEffectView()
         row1Glass.material = .titlebar
         row1Glass.blendingMode = .withinWindow
@@ -262,6 +267,8 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         row1Glass.addSubview(row1Stack)
 
         row1Stack.addArrangedSubview(makeGlassBtn("☰", tip: "Toggle Notebooks Sidebar", action: #selector(toggleSidebar)))
+        pagesGridButton = makeGlassBtn("⊞ Pages", tip: "Visual Page Grid (Jump / Add / Duplicate / Delete)", action: #selector(showPageGridPopover(_:)))
+        row1Stack.addArrangedSubview(pagesGridButton)
 
         // Multi-Tab Strip inside Scrollable Container
         tabBarStack = NSStackView()
@@ -297,6 +304,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         row1Stack.addArrangedSubview(pageIndicatorLabel)
         row1Stack.addArrangedSubview(makeGlassBtn("▶", tip: "Next Page", action: #selector(nextPageAction)))
         row1Stack.addArrangedSubview(makeGlassBtn("+Pg", tip: "Add Page", action: #selector(addNewPage)))
+        row1Stack.addArrangedSubview(makeGlassBtn("⊡ Fit", tip: "Fit Page to Window", action: #selector(fitPageToWindowAction)))
 
         row1Stack.addArrangedSubview(makeGlassBtn("−", tip: "Zoom Out", action: #selector(zoomOutAction)))
         zoomLabel = NSTextField(labelWithString: "100%")
@@ -345,9 +353,9 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
             row2Stack.heightAnchor.constraint(equalTo: row2Scroll.contentView.heightAnchor),
         ])
 
-        // Drawing Tools
+        // Drawing Tools (Android-matched icon + readable label pills; click active Pen/Highlight/Eraser for dark precision card)
         for tool in DrawingTool.allCases {
-            let btn = makeGlassBtn("\(tool.icon)", tip: tool.title, action: #selector(selectTool(_:)))
+            let btn = makeGlassBtn("\(tool.icon) \(tool.title)", tip: "\(tool.title) (click again for precision settings)", action: #selector(selectTool(_:)))
             btn.tag = tool.rawValue
             toolButtons[tool] = btn
             row2Stack.addArrangedSubview(btn)
@@ -417,7 +425,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         snapButton.contentTintColor = .controlAccentColor
         row2Stack.addArrangedSubview(snapButton)
 
-        rulerButton = makeGlassBtn("📏", tip: "Toggle Translucent Graduated Ruler (drag to move, draw along edge to snap)", action: #selector(toggleRulerAction))
+        rulerButton = makeGlassBtn("📏 Ruler", tip: "Toggle Translucent Graduated Ruler (drag to move, draw along edge to snap)", action: #selector(toggleRulerAction))
         row2Stack.addArrangedSubview(rulerButton)
         row2Stack.addArrangedSubview(makeGlassBtn("↻R", tip: "Rotate Translucent Ruler +15°", action: #selector(rotateRulerCWAction)))
 
@@ -447,7 +455,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         sidebarView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(sidebarView)
 
-        let sideHeader = NSTextField(labelWithString: "Focus Notes Pro")
+        let sideHeader = NSTextField(labelWithString: "Focus Notes Pro 2.1")
         sideHeader.font = NSFont.systemFont(ofSize: 15, weight: .bold)
         sideHeader.translatesAutoresizingMaskIntoConstraints = false
         sidebarView.addSubview(sideHeader)
@@ -521,8 +529,62 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(scrollView)
 
+        // ANDROID-MATCHED FLOATING LEFT-EDGE QUICK COLOR & THICKNESS PILL
+        quickColorPill = FloatingQuickColorPill(frame: .zero)
+        quickColorPill.translatesAutoresizingMaskIntoConstraints = false
+        quickColorPill.onSelectColor = { [weak self] color, name in
+            guard let self = self else { return }
+            self.canvas.activeColor = color
+            self.canvas.activeStickyHex = RGBA(color).hexString
+            self.customColorWell.color = color
+            if self.canvas.hasSelection { self.canvas.recolorSelection(color) }
+            self.quickColorPill.syncSelection(color: color, width: self.canvas.strokeWidth)
+            self.setStatus("Quick Color: \(name) (\(RGBA(color).hexString))")
+        }
+        quickColorPill.onSelectWidth = { [weak self] width in
+            guard let self = self else { return }
+            self.canvas.strokeWidth = width
+            self.canvas.highlighterWidth = max(12.0, width * 5.0)
+            self.widthSlider.doubleValue = width
+            self.quickColorPill.syncSelection(color: self.canvas.activeColor, width: width)
+            self.setStatus("Quick Stroke Thickness: \(String(format: "%.1f", width)) pt")
+        }
+        root.addSubview(quickColorPill)
+
+        // ANDROID-MATCHED FLOATING BOTTOM QUICK-TOOL DOCK
+        floatingDock = FloatingBottomToolDock(frame: .zero)
+        floatingDock.translatesAutoresizingMaskIntoConstraints = false
+        floatingDock.onSelectTool = { [weak self] tool, anchor in
+            self?.handleToolSelection(tool, anchor: anchor)
+        }
+        floatingDock.onToggleRuler = { [weak self] in
+            self?.toggleRulerAction()
+        }
+        floatingDock.onShowAI = { [weak self] anchor in
+            guard let self = self, let btn = anchor as? NSButton else { return }
+            self.showAIMenu(btn)
+        }
+        floatingDock.onHideDock = { [weak self] in
+            self?.floatingDock.isHidden = true
+            self?.restoreDockBtn.isHidden = false
+        }
+        root.addSubview(floatingDock)
+
+        restoreDockBtn = NSButton(title: "🧰", target: self, action: #selector(restoreFloatingDockAction))
+        restoreDockBtn.isBordered = false
+        restoreDockBtn.wantsLayer = true
+        restoreDockBtn.layer?.backgroundColor = NSColor(red: 0.11, green: 0.13, blue: 0.17, alpha: 0.94).cgColor
+        restoreDockBtn.layer?.cornerRadius = 17
+        restoreDockBtn.layer?.borderWidth = 1.0
+        restoreDockBtn.layer?.borderColor = NSColor(red: 0.18, green: 0.78, blue: 0.96, alpha: 0.75).cgColor
+        restoreDockBtn.font = NSFont.systemFont(ofSize: 15)
+        restoreDockBtn.toolTip = "Show Floating Tool Dock"
+        restoreDockBtn.isHidden = true
+        restoreDockBtn.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(restoreDockBtn)
+
         // STATUS BAR
-        statusLabel = NSTextField(labelWithString: "Focus Notes Pro 2.0 • 4x Lighter CPU Canvas • Offline Vision OCR & Meeting Assistant")
+        statusLabel = NSTextField(labelWithString: "Focus Notes Pro 2.1 • Tap Pen / Highlighter / Eraser again for dark precision settings • Floating Dock & Quick Colors")
         statusLabel.font = NSFont.systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -586,6 +648,17 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
             scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -24),
 
+            quickColorPill.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor, constant: 14),
+            quickColorPill.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            floatingDock.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            floatingDock.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: -16),
+
+            restoreDockBtn.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: -18),
+            restoreDockBtn.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: -18),
+            restoreDockBtn.widthAnchor.constraint(equalToConstant: 34),
+            restoreDockBtn.heightAnchor.constraint(equalToConstant: 34),
+
             statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
             statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             statusLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -4),
@@ -599,6 +672,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         )
 
         updateToolHighlights()
+        quickColorPill.syncSelection(color: canvas.activeColor, width: canvas.strokeWidth)
         window.makeKeyAndOrderFront(nil)
         relayoutCanvas()
     }
@@ -744,13 +818,18 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
     }
 
     private func updateToolHighlights() {
+        let cyan = NSColor(red: 0.18, green: 0.78, blue: 0.96, alpha: 1.0)
+        let selectedBg = NSColor(red: 0.08, green: 0.30, blue: 0.38, alpha: 0.85)
         for (tool, btn) in toolButtons {
             let active = (tool == canvas.activeTool)
-            btn.contentTintColor = active ? .controlAccentColor : .labelColor
+            btn.contentTintColor = active ? cyan : .labelColor
             btn.wantsLayer = true
-            btn.layer?.cornerRadius = 5
-            btn.layer?.backgroundColor = active ? NSColor.controlAccentColor.withAlphaComponent(0.20).cgColor : NSColor.clear.cgColor
+            btn.layer?.cornerRadius = 7
+            btn.layer?.backgroundColor = active ? selectedBg.cgColor : NSColor.clear.cgColor
+            btn.layer?.borderWidth = active ? 1.2 : 0.0
+            btn.layer?.borderColor = cyan.cgColor
         }
+        floatingDock?.syncState(activeTool: canvas.activeTool, rulerVisible: canvas.rulerVisible)
     }
 
     // MARK: - Search (Offline Context Search)
@@ -786,7 +865,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         }
     }
 
-    // MARK: - Toolbar Actions
+    // MARK: - Toolbar Actions & Android-Matched Dark Popovers
 
     @objc private func toggleSidebar() {
         sidebarVisible.toggle()
@@ -800,140 +879,191 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         canvas.readingMode = readingMode
         row2Glass.isHidden = readingMode
         row2HeightConstraint.constant = readingMode ? 0 : 42
+        quickColorPill.isHidden = readingMode
+        if readingMode {
+            floatingDock.isHidden = true
+            restoreDockBtn.isHidden = true
+        } else {
+            floatingDock.isHidden = false
+            restoreDockBtn.isHidden = true
+        }
         readingModeButton.title = readingMode ? "✏️ Edit" : "📖 Read"
         readingModeButton.contentTintColor = readingMode ? .systemOrange : .labelColor
         setStatus(readingMode ? "📖 Reading Mode ON — editing toolbar collapsed (Highlighter & Laser still work)" : "✏️ Editing Mode restored")
         relayoutCanvas()
     }
 
-    @objc private func selectTool(_ sender: NSButton) {
-        guard let tool = DrawingTool(rawValue: sender.tag) else { return }
-        let alreadyActive = (canvas.activeTool == tool)
+    @objc private func restoreFloatingDockAction() {
+        floatingDock.isHidden = false
+        restoreDockBtn.isHidden = true
+    }
+
+    @objc private func fitPageToWindowAction() {
+        let availW = max(300, scrollView.contentView.bounds.width - 64)
+        let availH = max(300, scrollView.contentView.bounds.height - 64)
+        let pageW = max(100, CGFloat(canvas.page.width))
+        let pageH = max(100, CGFloat(canvas.page.height))
+        let fitScale = min(availW / pageW, availH / pageH)
+        canvas.zoomScale = max(0.35, min(2.5, fitScale))
+        zoomLabel.stringValue = "\(Int((canvas.zoomScale * 100).rounded()))%"
+        relayoutCanvas()
+        setStatus("⊡ Fit page to window (\(zoomLabel.stringValue))")
+    }
+
+    private func showDarkPopover(_ vc: NSViewController, relativeTo anchor: NSView, edge: NSRectEdge = .minY) {
+        activePopover?.close()
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.contentViewController = vc
+        pop.contentSize = vc.preferredContentSize
+        activePopover = pop
+        pop.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: edge)
+    }
+
+    private func closeActivePopover() {
+        activePopover?.close()
+        activePopover = nil
+    }
+
+    private func handleToolSelection(_ tool: DrawingTool, anchor: NSView) {
+        let sameGroup = (canvas.activeTool == tool) ||
+            ((tool == .fountainPen || tool == .ballpointPen) && (canvas.activeTool == .fountainPen || canvas.activeTool == .ballpointPen))
+        let edge: NSRectEdge = anchor.isDescendant(of: floatingDock) ? .maxY : .minY
         canvas.activeTool = tool
         canvas.onAutoSwitchTool = { [weak self] _ in self?.updateToolHighlights() }
         updateToolHighlights()
-        if alreadyActive {
+        if sameGroup {
             switch tool {
-            case .fountainPen, .ballpointPen: showPenSettingsSheet()
-            case .highlighter: showHighlighterSettingsSheet()
-            case .eraser: showEraserSettingsSheet()
-            default: break
+            case .fountainPen, .ballpointPen:
+                presentPenPopover(relativeTo: anchor, edge: edge)
+            case .highlighter:
+                presentHighlighterPopover(relativeTo: anchor, edge: edge)
+            case .eraser:
+                presentEraserPopover(relativeTo: anchor, edge: edge)
+            default:
+                break
             }
         } else {
-            setStatus("Tool: \(tool.title) (click again for precision settings)")
+            let hint = (tool == .fountainPen || tool == .ballpointPen || tool == .highlighter || tool == .eraser)
+                ? " — tap again for dark precision settings"
+                : ""
+            setStatus("Tool: \(tool.title)\(hint)")
         }
+    }
+
+    @objc private func selectTool(_ sender: NSButton) {
+        guard let tool = DrawingTool(rawValue: sender.tag) else { return }
+        handleToolSelection(tool, anchor: sender)
     }
 
     @objc private func toggleRulerAction() {
         canvas.rulerVisible.toggle()
         rulerButton.contentTintColor = canvas.rulerVisible ? .controlAccentColor : .labelColor
+        floatingDock?.syncState(activeTool: canvas.activeTool, rulerVisible: canvas.rulerVisible)
         setStatus(canvas.rulerVisible ? "📏 Translucent Ruler ON — drag to move, draw along edge to snap, click ↻R to rotate" : "📏 Ruler hidden")
     }
 
     @objc private func rotateRulerCWAction() {
-        if !canvas.rulerVisible { canvas.rulerVisible = true; rulerButton.contentTintColor = .controlAccentColor }
+        if !canvas.rulerVisible {
+            canvas.rulerVisible = true
+            rulerButton.contentTintColor = .controlAccentColor
+            floatingDock?.syncState(activeTool: canvas.activeTool, rulerVisible: true)
+        }
         canvas.rulerAngleDeg = (canvas.rulerAngleDeg + 15.0).truncatingRemainder(dividingBy: 360.0)
         canvas.needsDisplay = true
         setStatus("📏 Ruler angle: \(Int(canvas.rulerAngleDeg.rounded()))°")
     }
 
+    private func presentPenPopover(relativeTo anchor: NSView, edge: NSRectEdge) {
+        let vc = PenSettingsPopoverVC(
+            canvas: canvas,
+            onChanged: { [weak self] in
+                guard let self = self else { return }
+                self.widthSlider.doubleValue = self.canvas.strokeWidth
+                self.quickColorPill.syncSelection(color: self.canvas.activeColor, width: self.canvas.strokeWidth)
+                self.setStatus("Pen: \(self.canvas.activePenTip.rawValue) • \(String(format: "%.1f", self.canvas.strokeWidth)) pt • Hold-to-Shape: \(self.canvas.holdToConvertToShape ? "ON" : "OFF") • Scribble-Erase: \(self.canvas.scribbleToErase ? "ON" : "OFF")")
+            },
+            onDismiss: { [weak self] in self?.closeActivePopover() }
+        )
+        showDarkPopover(vc, relativeTo: anchor, edge: edge)
+    }
+
+    private func presentHighlighterPopover(relativeTo anchor: NSView, edge: NSRectEdge) {
+        let vc = HighlighterSettingsPopoverVC(
+            canvas: canvas,
+            onChanged: { [weak self] in
+                guard let self = self else { return }
+                self.setStatus("Highlighter (\(self.canvas.activeHighlighterTip.rawValue)) • \(Int(self.canvas.highlighterWidth.rounded())) pt • Straight Lines: \(self.canvas.highlighterStraightLines ? "ON" : "OFF")")
+            },
+            onDismiss: { [weak self] in self?.closeActivePopover() }
+        )
+        showDarkPopover(vc, relativeTo: anchor, edge: edge)
+    }
+
+    private func presentEraserPopover(relativeTo anchor: NSView, edge: NSRectEdge) {
+        let vc = EraserSettingsPopoverVC(
+            canvas: canvas,
+            onChanged: { [weak self] in
+                guard let self = self else { return }
+                self.eraserPopup.selectItem(withTitle: self.canvas.eraserFilter.rawValue)
+                self.setStatus("Eraser: \(self.canvas.eraserSize.rawValue) • \(self.canvas.eraserFilter.rawValue) • \(self.canvas.eraseEntireStroke ? "Entire Stroke" : "Partial Trim")")
+            },
+            onClearPage: { [weak self] in self?.clearPageAction() },
+            onDismiss: { [weak self] in self?.closeActivePopover() }
+        )
+        showDarkPopover(vc, relativeTo: anchor, edge: edge)
+    }
+
     @objc private func showPenSettingsSheet() {
-        let alert = NSAlert()
-        alert.messageText = "Pen Settings"
-        alert.informativeText = "Choose pen nib style and smart gestures:"
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 92))
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        let tipPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        for tip in PenTipStyle.allCases { tipPop.addItem(withTitle: tip.rawValue) }
-        tipPop.selectItem(withTitle: canvas.activePenTip.rawValue)
-        let holdChk = NSButton(checkboxWithTitle: "Hold to Convert to Shape", target: nil, action: nil)
-        holdChk.state = canvas.holdToConvertToShape ? .on : .off
-        let scribbleChk = NSButton(checkboxWithTitle: "Scribble to Erase", target: nil, action: nil)
-        scribbleChk.state = canvas.scribbleToErase ? .on : .off
-        stack.addArrangedSubview(tipPop)
-        stack.addArrangedSubview(holdChk)
-        stack.addArrangedSubview(scribbleChk)
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Apply")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let idx = max(0, min(PenTipStyle.allCases.count - 1, tipPop.indexOfSelectedItem))
-            canvas.activePenTip = PenTipStyle.allCases[idx]
-            canvas.holdToConvertToShape = (holdChk.state == .on)
-            canvas.scribbleToErase = (scribbleChk.state == .on)
-            setStatus("Pen: \(canvas.activePenTip.rawValue) • Hold-to-Shape: \(canvas.holdToConvertToShape ? "ON" : "OFF") • Scribble-Erase: \(canvas.scribbleToErase ? "ON" : "OFF")")
-        }
+        let anchor: NSView = toolButtons[.fountainPen] ?? row2Glass
+        presentPenPopover(relativeTo: anchor, edge: .minY)
     }
 
     @objc private func showHighlighterSettingsSheet() {
-        let alert = NSAlert()
-        alert.messageText = "Highlighter Settings"
-        alert.informativeText = "Choose tip shape and straight-line assist:"
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 320, height: 92))
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        let tipPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        for tip in HighlighterTipStyle.allCases { tipPop.addItem(withTitle: tip.rawValue) }
-        tipPop.selectItem(withTitle: canvas.activeHighlighterTip.rawValue)
-        let holdChk = NSButton(checkboxWithTitle: "Hold to Convert to Shape", target: nil, action: nil)
-        holdChk.state = canvas.holdToConvertToShape ? .on : .off
-        let straightChk = NSButton(checkboxWithTitle: "Draw straight lines", target: nil, action: nil)
-        straightChk.state = canvas.highlighterStraightLines ? .on : .off
-        stack.addArrangedSubview(tipPop)
-        stack.addArrangedSubview(holdChk)
-        stack.addArrangedSubview(straightChk)
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Apply")
-        alert.addButton(withTitle: "Cancel")
-        if alert.runModal() == .alertFirstButtonReturn {
-            let idx = max(0, min(HighlighterTipStyle.allCases.count - 1, tipPop.indexOfSelectedItem))
-            canvas.activeHighlighterTip = HighlighterTipStyle.allCases[idx]
-            canvas.holdToConvertToShape = (holdChk.state == .on)
-            canvas.highlighterStraightLines = (straightChk.state == .on)
-            setStatus("Highlighter: \(canvas.activeHighlighterTip.rawValue) • Straight Lines: \(canvas.highlighterStraightLines ? "ON" : "OFF")")
-        }
+        let anchor: NSView = toolButtons[.highlighter] ?? row2Glass
+        presentHighlighterPopover(relativeTo: anchor, edge: .minY)
     }
 
     @objc private func showEraserSettingsSheet() {
-        let alert = NSAlert()
-        alert.messageText = "Eraser Settings"
-        alert.informativeText = "Size, stroke trim mode, auto-return, and selective erase:"
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 148))
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 7
-        let sizePop = NSPopUpButton(frame: .zero, pullsDown: false)
-        for sz in EraserSizePreset.allCases { sizePop.addItem(withTitle: "Size: \(sz.rawValue)") }
-        if let sIdx = EraserSizePreset.allCases.firstIndex(of: canvas.eraserSize) { sizePop.selectItem(at: sIdx) }
-        let entireChk = NSButton(checkboxWithTitle: "Erase Entire Stroke (OFF = Partial Trim)", target: nil, action: nil)
-        entireChk.state = canvas.eraseEntireStroke ? .on : .off
-        let autoPrevChk = NSButton(checkboxWithTitle: "Auto Select Previous Tool", target: nil, action: nil)
-        autoPrevChk.state = canvas.autoSelectPreviousTool ? .on : .off
-        let filterPop = NSPopUpButton(frame: .zero, pullsDown: false)
-        for f in EraserFilter.allCases { filterPop.addItem(withTitle: f.rawValue) }
-        if let fIdx = EraserFilter.allCases.firstIndex(of: canvas.eraserFilter) { filterPop.selectItem(at: fIdx) }
-        stack.addArrangedSubview(sizePop)
-        stack.addArrangedSubview(entireChk)
-        stack.addArrangedSubview(autoPrevChk)
-        stack.addArrangedSubview(filterPop)
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "Apply")
-        alert.addButton(withTitle: "Clear Page")
-        alert.addButton(withTitle: "Cancel")
-        let resp = alert.runModal()
-        if resp == .alertFirstButtonReturn {
-            canvas.eraserSize = EraserSizePreset.allCases[max(0, min(EraserSizePreset.allCases.count - 1, sizePop.indexOfSelectedItem))]
-            canvas.eraseEntireStroke = (entireChk.state == .on)
-            canvas.autoSelectPreviousTool = (autoPrevChk.state == .on)
-            canvas.eraserFilter = EraserFilter.allCases[max(0, min(EraserFilter.allCases.count - 1, filterPop.indexOfSelectedItem))]
-            eraserPopup.selectItem(withTitle: canvas.eraserFilter.rawValue)
-            setStatus("Eraser: \(canvas.eraserSize.rawValue) • \(canvas.eraserFilter.rawValue) • \(canvas.eraseEntireStroke ? "Entire Stroke" : "Partial Trim")")
-        } else if resp == .alertSecondButtonReturn {
-            clearPageAction()
-        }
+        let anchor: NSView = toolButtons[.eraser] ?? row2Glass
+        presentEraserPopover(relativeTo: anchor, edge: .minY)
+    }
+
+    @objc private func showPageGridPopover(_ sender: NSButton) {
+        guard let nb = currentNotebook else { return }
+        let vc = PageGridPopoverVC(
+            notebook: nb,
+            activePageIndex: activePageIndex,
+            onSelectPage: { [weak self] idx in
+                guard let self = self, let cur = self.currentNotebook, idx >= 0, idx < cur.pages.count else { return }
+                self.activePageIndex = idx
+                self.undoStack.removeAll(); self.redoStack.removeAll()
+                self.displayCurrentPage()
+                self.setStatus("Jumped to Page \(idx + 1) / \(cur.pages.count)")
+            },
+            onAddPage: { [weak self] in self?.addNewPage() },
+            onDuplicatePage: { [weak self] idx in
+                guard let self = self, var cur = self.currentNotebook, idx >= 0, idx < cur.pages.count else { return }
+                var copy = cur.pages[idx]
+                copy.id = UUID()
+                cur.pages.insert(copy, at: idx + 1)
+                self.activePageIndex = idx + 1
+                NotesStore.shared.save(cur)
+                self.displayCurrentPage()
+                self.setStatus("Duplicated Page \(idx + 1) → Page \(idx + 2)")
+            },
+            onDeletePage: { [weak self] idx in
+                guard let self = self, var cur = self.currentNotebook, cur.pages.count > 1, idx >= 0, idx < cur.pages.count else { return }
+                cur.pages.remove(at: idx)
+                self.activePageIndex = min(idx, cur.pages.count - 1)
+                NotesStore.shared.save(cur)
+                self.displayCurrentPage()
+                self.setStatus("Deleted page — now on \(self.activePageIndex + 1) / \(cur.pages.count)")
+            },
+            onDismiss: { [weak self] in self?.closeActivePopover() }
+        )
+        showDarkPopover(vc, relativeTo: sender, edge: .minY)
     }
 
     @objc private func shapeKindChanged() {
@@ -965,6 +1095,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         if canvas.hasSelection {
             canvas.recolorSelection(color)
         }
+        quickColorPill.syncSelection(color: color, width: canvas.strokeWidth)
         setStatus("Color: \(paletteColors[idx].0) (\(RGBA(color).hexString))")
     }
 
@@ -973,6 +1104,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
         canvas.activeColor = c
         canvas.activeStickyHex = RGBA(c).hexString
         if canvas.hasSelection { canvas.recolorSelection(c) }
+        quickColorPill.syncSelection(color: c, width: canvas.strokeWidth)
         setStatus("Custom color: \(RGBA(c).hexString)")
     }
 
@@ -988,6 +1120,7 @@ final class FocusNotesAppDelegate: NSObject, NSApplicationDelegate, NSTableViewD
     @objc private func widthChanged() {
         canvas.strokeWidth = widthSlider.doubleValue
         canvas.highlighterWidth = max(12.0, widthSlider.doubleValue * 5.0)
+        quickColorPill.syncSelection(color: canvas.activeColor, width: canvas.strokeWidth)
     }
 
     @objc private func togglePalmRejection() {
