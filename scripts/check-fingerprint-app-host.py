@@ -21,27 +21,27 @@ with tempfile.TemporaryDirectory() as tmp:
  subprocess.run([str(exe)],check=True)
 with tempfile.TemporaryDirectory() as tmp:
  main=Path(tmp)/'main.swift';main.write_bytes((root/'package/tests/fingerprint_ipc_host.swift').read_bytes());exe=Path(tmp)/'ipc'
- subprocess.run(['xcrun','swiftc',str(root/'scripts/fp/FingerprintIPC.swift'),str(main),'-o',str(exe)],check=True)
+ subprocess.run(['xcrun','swiftc',str(root/'drivers/NativeTouchID/FingerprintIPC.swift'),str(main),'-o',str(exe)],check=True)
  subprocess.run([str(exe)],check=True)
 with tempfile.TemporaryDirectory() as tmp:
  # Verify standalone production compilation of FingerprintLoginPolicy.swift and non-root rejection.
  prod = Path(tmp) / 'sheng-fp-login-policy'
- subprocess.run(['xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos13.0', str(root / 'scripts/fp/FingerprintLoginPolicy.swift'), '-o', str(prod)], check=True)
+ subprocess.run(['xcrun', 'swiftc', '-O', '-target', 'arm64-apple-macos13.0', str(root / 'drivers/NativeTouchID/FingerprintLoginPolicy.swift'), '-o', str(prod)], check=True)
  assert os.geteuid() != 0, 'Host tests must not run as root'
  for bad_args in ([], ['--disable'], ['--enable'], ['--unknown']):
   r = subprocess.run([str(prod), *bad_args], capture_output=True, text=True)
   assert r.returncode != 0, f'expected non-root failure for {bad_args}'
  # Run unit tests directly against FingerprintLoginPolicy.swift.
- main = Path(tmp) / 'main.swift'; main.write_bytes((root / 'scripts/fp/FingerprintLoginPolicy.swift').read_bytes())
+ main = Path(tmp) / 'main.swift'; main.write_bytes((root / 'drivers/NativeTouchID/FingerprintLoginPolicy.swift').read_bytes())
  exe = Path(tmp) / 'login-policy-test'
  subprocess.run(['xcrun', 'swiftc', '-DSHENG_FP_LOGIN_POLICY_TEST', str(main), str(root / 'package/tests/fingerprint_login_policy_host.swift'), '-o', str(exe)], check=True)
  subprocess.run([str(exe)], check=True)
 
 for name in ['install.sh', 'uninstall.sh', 'bootstrap.sh']:
- subprocess.run(['sh', '-n', str(root / 'scripts/fp' / name)], check=True)
+ subprocess.run(['sh', '-n', str(root / 'drivers/NativeTouchID' / name)], check=True)
 
 # Verify bootstrap.sh screensaver policy defaults to --disable and only enables on safe opt-in.
-bootstrap_path = root / 'scripts/fp/bootstrap.sh'
+bootstrap_path = root / 'drivers/NativeTouchID/bootstrap.sh'
 bootstrap_text = bootstrap_path.read_text()
 assert 'fp_policy_action=$(sheng_fp_screensaver_action /var/db/sheng-fp 0)' in bootstrap_text, 'bootstrap.sh must evaluate screensaver opt-in against root-owned /var/db/sheng-fp'
 assert '"$helper/sheng-fp-login-policy" --enable' in bootstrap_text and '"$helper/sheng-fp-login-policy" --disable' in bootstrap_text
