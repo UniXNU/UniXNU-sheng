@@ -1429,6 +1429,16 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
 
     dispatch_async(_hwQueue, ^{
         if (atomic_load(&_activeSeq) != seq) return;
+        /* Do not run unlock matching before the display wakes. This also lets a
+         * deep-sleep power-button wake with a finger resting on the sensor begin
+         * detection only after wake, instead of relying on a pre-sleep result. */
+        if (forUnlock && sheng_display_is_asleep()) {
+            TLOG("match waiting display uid=%u", uid);
+            while (atomic_load(&_activeSeq) == seq && sheng_display_is_asleep())
+                usleep(50000);
+            if (atomic_load(&_activeSeq) != seq) return;
+            TLOG("match display awake uid=%u", uid);
+        }
         int lock_rc = fpc_session_begin();
         uint32_t enrolled = 0;
         int32_t ta_status = -1;
@@ -1500,9 +1510,8 @@ static int sheng_aks_bag_uuid(uint8_t out[16])
                         shouldStop = NO;
                         return;
                     }
-                    /* The side sensor reports a touch while the display is asleep. A
-                     * resting finger must not silently unlock in the background; wait
-                     * for the display wake / physical press before arming BioUnlock. */
+                    /* If the display re-entered sleep during matching, do not arm
+                     * BioUnlock in the background. */
                     if (forUnlock && sheng_display_is_asleep()) {
                         TLOG("match ignored uid=%u fid=%u display_asleep=1", uid, matched_fid);
                         shouldStop = NO;
