@@ -21,6 +21,11 @@ extern "C" {
 #include "BootResetCore.h"
 #include "ShengSleep.h"
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+#endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
@@ -197,6 +202,11 @@ void buttonsThread(void *, wait_result_t) {
     bool wakeOnly = false;
     bool powerSleepDue = false;   // short tap released: request system sleep ourselves after the hold
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
+    // loginwindow disables hotkeys while the lock screen is up and ignores the power key event as a locked-screen poweroff.
+    // When the keybag is locked and the panel is still on, sleep on release directly; with the panel off keep the HID path so
+    // the power key wakes the display.
+    bool physicalPowerDown = false;
+    bool lockScreenPowerSleep = false;
 #endif
     for (;;) {
         uint32_t mask = pressed();
@@ -206,6 +216,9 @@ void buttonsThread(void *, wait_result_t) {
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE)) ||
             (native_backlight_bl_en && native_backlight_bl_en[0] && !native_backlight_bl_en[5]);
         const bool physicalPower = (mask & kReportPower) != 0;
+        const bool physicalPowerPressed = physicalPower && !physicalPowerDown;
+        const bool physicalPowerReleased = !physicalPower && physicalPowerDown;
+        physicalPowerDown = physicalPower;
         if (physicalPower && !(last & kReportPower) && !wakeOnly && dark &&
             !__atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE)) {
             wakeOnly = true;
@@ -230,11 +243,29 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
             powerSleepDue = false;
+            lockScreenPowerSleep = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const uint64_t nowAbs = mach_absolute_time();
         if (!swallow) {
+            if (physicalPowerPressed) {
+                const bool panelOff = &native_legacy_panel_off &&
+                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+                if (!panelOff) {
+                    bool locked = false;
+                    if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
+                    else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
+                    if (locked) lockScreenPowerSleep = true;
+                }
+            }
+            if (lockScreenPowerSleep) mask &= ~kReportPower;
+            if (physicalPowerReleased && lockScreenPowerSleep) {
+                lockScreenPowerSleep = false;
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+            }
+        }
+        const uint64_t nowAbs = mach_absolute_time();
+        if (!swallow && !lockScreenPowerSleep) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
                 powerSleepDue = false;
                 powerHoldUntil = nowAbs + powerHoldDelta;

@@ -32,6 +32,17 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |
 
+### 核对内屏实际图层数
+
+在 macOS 27.3（`26C5035r`）内屏播放原生视频时，间隔几秒运行两次
+`sysctl -n kern.unixnu_disp_diag`，比较 `[dpu9 layers]` 中 **latched**
+从零层到四层的各项增量。四层是上限，合成器可能把多个窗口合成一张表面。
+
+`[dpu9 video]` 统计视频提交和退出视频的过渡帧。提交后，只有 CTL 刷新位清零、
+左右两路 DSI 计数都推进，`done` 才会增加。`wait_left` 和 `wait_right`
+分别统计单独等待左路和右路的提交次数。`catchup` 记录较慢一路追赶、另一路未动的情况。
+若停显替换了待确认的刷新，可查看 `superseded`。独立光标和视频缓存写回需要配套的 GOP 前端。
+
 ## 构建、CI 与刷入教程
 
 ### 1. Fork 并选择 Release
@@ -46,9 +57,8 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**�
 - **Seed (可选)**：输入 `unique_chip_id` 或 Secret `UNIXNU_UNIQUE_CHIP_ID` (8 位十六进制，默认 `00000001`)。首次初始化 Data (`aks-data-identity=2`) 会为每台设备生成独立 AKS 身份，日常启动/升级默认 `aks-data-identity=1` 以保留现有钥匙串与 Apple ID 登录；自定义 Seed 同时分配独立 Wi-Fi/蓝牙 MAC。
 - **Data 大小 (`data_size_gib`)**：默认 `210` GiB (iPadOS 27 为 `215` GiB)。双系统或分区小于 210 GiB 时按需填写 (仅 `init_data=true` 时生效)。
 
-### 3. 可选专有文件 (指纹 / Apple Music)
+### 3. 可选专有文件 (Apple Music)
 
-- **指纹 TA (可选)**：从本机 `sheng` 固件提取校验匹配的 `fpcsheng.mbn` + `keymint.mbn` (`firmware/fingerprint/manifest.json`)，放入 `.cache/firmware/qcom/sm8550/sheng/` (本地构建) 或平板 `/private/var/ngpu/firmware/qcom/sm8550/sheng/`，重启后在 `Xiaomi Fingerprint.app` 录入。
 - **Apple Music FairPlay (可选)**：默认通过 `MusicBridge` (EME) 播放。如需原生 FairPlay，从 `arm64-v8a` Android 版 Apple Music APK 提取 `libCoreFP.so`、`libFPDIFor3P.so`、`libCoreADI.so`、`libCoreLSKD.so`、`libstoreapi.so` 到平板 `/private/var/db/unixnu-corefp/lib/` 并重载 `org.unixnu.corefp-helper`。
 
 ### 4. 下载 Apple 官方固件并构建根镜像 (首次安装)

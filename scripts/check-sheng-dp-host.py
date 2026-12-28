@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
+import re
 import subprocess
 import sys
 import tempfile
@@ -198,11 +199,42 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
     if marker not in bld_src:
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker!r}')
 
-ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
-if ufs_path.is_file():
-    ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
+# Compile the display's declarations against the actual UFS window when available.
+# Standalone device checks still validate the external allocation without submodules.
+slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
+for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+    declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
+    if not declaration:
+        raise SystemExit(f'FAIL: missing external display constant {name}')
+    slot_check += declaration.group() + '\n'
+slot_check += '''
+static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
+static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
+static_assert(kExtMaxPages == 8192);
+'''
+ufs = ROOT / 'drivers/ShengUfs'
+includes = ['-I', str(ufs)]
+if (ufs / 'NativeUfs.cpp').is_file():
+    slot_check += '''
+#include "SmmuTakeover.h"
+static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
+static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+'''
+    for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+                ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
+        if (gop / 'NativeDpuBackend.h').is_file():
+            includes += ['-I', str(gop)]
+            slot_check += '''
+#include "NativeDpuBackend.h"
+constexpr unsigned dpSlots = ((1u << (kExtDirectSlots + 1)) - 1) << kExtSmmuSlotBase;
+static_assert((native_dpu::kDefaultSlotMaskMultiDpSafe & dpSlots) == 0);
+static_assert(native_dpu::kMaxDirectSlots <= kDpuSmmuWritebackSlot);
+static_assert(native_dpu::kMaxSlotPages <= kDpuSmmuSlotPages);
+'''
+            break
+subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-x', 'c++', *includes, '-'],
+               input=slot_check, text=True, check=True)
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):

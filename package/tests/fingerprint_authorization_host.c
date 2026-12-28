@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <assert.h>
 #include <stdio.h>
-#include "../../scripts/fp/FingerprintAuthorization.c"
+#include "../../drivers/NativeTouchID/FingerprintAuthorization.c"
 static AuthorizationResult result=kAuthorizationResultAllow;
 static OSStatus set_result(AuthorizationEngineRef engine,AuthorizationResult value){(void)engine;result=value;return errAuthorizationSuccess;}
 static OSStatus did_deactivate(AuthorizationEngineRef engine){(void)engine;return errAuthorizationSuccess;}

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include <assert.h>
 #include <stdio.h>
-#include "../../scripts/fp/FingerprintPolicy.h"
+#include "../../drivers/NativeTouchID/FingerprintPolicy.h"
 int main(void) {
     uid_t uid=0;
     assert(!fp_owner_parse("501\n",&uid) && uid==501);

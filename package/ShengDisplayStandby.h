@@ -533,6 +533,9 @@ int sheng_display_standby_control(int set, int value) __attribute__((weak_import
 void sheng_display_standby_notify(bool off) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));
