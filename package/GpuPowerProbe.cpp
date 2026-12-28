@@ -2899,17 +2899,36 @@ void gpuPerfTick(uint64_t busyTicks) {
 }
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
-    const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const unsigned defaultDisplayWake = SHENG_GPU_DISPLAY_WAKE_OFF;
+    const unsigned defaultMaxC = 74u;
+    const unsigned defaultHystC = 6u;
+    const unsigned defaultCpussCap = 1u;
+    const unsigned defaultMaxLevel = 6u; // L6 = 550 MHz (cuts Adreno 740 peak heat/wattage vs 680 MHz)
+#else
+    const unsigned defaultDisplayWake = SHENG_GPU_DISPLAY_WAKE_DESKTOP;
+    const unsigned defaultMaxC = 95u;
+    const unsigned defaultHystC = 5u;
+    const unsigned defaultCpussCap = 0u;
+    const unsigned defaultMaxLevel = SHENG_GPU_TOP;
+#endif
+    const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", defaultDisplayWake);
     ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 1),
         bootArg("gpu-dcvs-active-min", 1),
         bootArg("gpu-dcvs-idle-ms", 80),
         displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
-        bootArg("gpu-dcvs-max-c", 95),
-        bootArg("gpu-dcvs-hyst-c", 5));
+        bootArg("gpu-dcvs-max-c", defaultMaxC),
+        bootArg("gpu-dcvs-hyst-c", defaultHystC));
+    static const char kArgGpuMax[] GP_RO_CONST = "gpu-dcvs-max";
+    unsigned maxLevel = bootArg(kArgGpuMax, defaultMaxLevel);
+    if (maxLevel < baseCfg.floor) maxLevel = baseCfg.floor;
+    if (maxLevel > SHENG_GPU_TOP) maxLevel = SHENG_GPU_TOP;
+    baseCfg.max_level = maxLevel;
+    if (baseCfg.active_floor > baseCfg.max_level) baseCfg.active_floor = baseCfg.max_level;
     sheng_gpu_dcvs_set_display_wake_mode(&baseCfg, displayWakeMode);
     static const char kArgCpussCap[] GP_RO_CONST = "gpu-dcvs-cpuss-cap";
-    sheng_gpu_dcvs_set_cpuss_thermal_cap(&baseCfg, bootArg(kArgCpussCap, 0) != 0);
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&baseCfg, bootArg(kArgCpussCap, defaultCpussCap) != 0);
     ShengGpuDcvsConfig cfg = baseCfg;
     gDcvsDisplayWake = cfg.display_wake;
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x23b0e), 0xff000000u);

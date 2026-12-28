@@ -53,6 +53,11 @@ on:
         description: "Required SHA-256 when data_seed_url is supplied"
         type: string
         default: ""
+      runner:
+        description: "GitHub Actions macOS runner (macos-26-intel avoids the ARM64 capacity queue)"
+        type: choice
+        options: ["macos-26-intel", "macos-26"]
+        default: "macos-26-intel"
 
 permissions:
   contents: read
@@ -63,7 +68,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -190,6 +195,100 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: patch ShengUfs to target linux partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("device/drivers/ShengUfs/RootLayout.h")
+          text = p.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "linux";'
+          assert old in text, f"Expected target string not found in {p}"
+          p.write_text(text.replace(old, new, 1))
+          print("Patched RootLayout.h -> linux")
+          PY
+
+      - name: patch QcomCamera with PR #1 10-bit BT.709 ISP overhaul
+        run: |
+          if git -C device/drivers/QcomCamera apply --check ../../patches/qcom-camera-bt709-isp.patch; then
+            git -C device/drivers/QcomCamera apply ../../patches/qcom-camera-bt709-isp.patch
+            echo "Applied qcom-camera-bt709-isp.patch cleanly"
+          else
+            echo "QcomCamera ISP patch failed check" >&2
+            exit 1
+          fi
+
+      - name: patch AppleKeyStoreState with PR #10 keybag unlock fix
+        run: |
+          if git -C UniXNU/drivers/AppleKeyStoreState apply --check ../../../device/patches/aks-keybag-unlock-pr10.patch; then
+            git -C UniXNU/drivers/AppleKeyStoreState apply ../../../device/patches/aks-keybag-unlock-pr10.patch
+            echo "Applied aks-keybag-unlock-pr10.patch cleanly"
+          else
+            echo "AppleKeyStoreState PR #10 patch failed check" >&2
+            exit 1
+          fi
+
+      - name: patch UniXNU with PR #452 APFS volume group and PowerLog unlock
+        run: |
+          if git -C UniXNU apply --check ../device/patches/unixnu-macos-volgroup-pr452.patch; then
+            git -C UniXNU apply ../device/patches/unixnu-macos-volgroup-pr452.patch
+            echo "Applied unixnu-macos-volgroup-pr452.patch cleanly"
+          else
+            echo "UniXNU PR #452 patch failed check" >&2
+            exit 1
+          fi
+
+      - name: patch UniXNU runtime for focus_pen
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          bbr = Path("UniXNU/scripts/build-boot-runtime.py")
+          text = bbr.read_text()
+          if "request.get('focus_pen')" not in text:
+              anchor = "        if request.get('fingerprint'):\n            addon = build_fingerprint_runtime(request, addon, work, out)\n"
+              pen_block = (
+                  anchor
+                  + "        if request.get('focus_pen'):\n"
+                  + "            if request.get('target') != 'macos27' or addon is None:\n"
+                  + "                raise ValueError('Focus Pen needs a macOS runtime addon')\n"
+                  + "            pen = work / 'focus-pen'\n"
+                  + "            run(sys.executable, Path(request['device']) / 'scripts/build-focus-pen.py', '--out', pen)\n"
+                  + "            (out / 'focus-pen-service.json').write_bytes((pen / 'manifest.json').read_bytes())\n"
+                  + "            candidate = work / 'focus-pen-addon.bin'\n"
+                  + "            script('addon-add-dir.py', addon, candidate, 'bin', pen / 'bin',\n"
+                  + "                   'Applications', pen / 'Applications', 'Library/LaunchDaemons', pen / 'Library/LaunchDaemons',\n"
+                  + "                   'Library/LaunchAgents', pen / 'Library/LaunchAgents')\n"
+                  + "            addon = out / 'focus-pen-addon.bin'\n"
+                  + "            candidate.replace(addon)\n"
+              )
+              assert anchor in text, f"Expected fingerprint anchor not found in {bbr}"
+              text = text.replace(anchor, pen_block, 1)
+              trust_old = "or request.get('fingerprint')):"
+              trust_new = "or request.get('fingerprint') or request.get('focus_pen')):"
+              assert trust_old in text, f"Expected trust-cache anchor not found in {bbr}"
+              text = text.replace(trust_old, trust_new, 1)
+              cam_old = "        if body[:4] in (b'\\xcf\\xfa\\xed\\xfe', b'\\xca\\xfe\\xba\\xbe'):\n"
+              cam_new = (
+                  cam_old
+                  + "            if name == 'Applications/Camera.app/Contents/MacOS/Camera':\n"
+                  + "                continue  # Keep Camera.app non-platform so macOS tccd allows interactive privacy prompts\n"
+              )
+              assert cam_old in text, f"Expected addon_hashes Mach-O anchor not found in {bbr}"
+              text = text.replace(cam_old, cam_new, 1)
+              bbr.write_text(text)
+              print("Patched build-boot-runtime.py -> focus_pen (Camera.app non-platform for TCC)")
+
+          rt = Path("UniXNU/scripts/unixnu/runtime.py")
+          rtext = rt.read_text()
+          if "spec.get('focus_pen')" not in rtext:
+              rt_old = "spec.get('firmware_tools') or spec.get('fingerprint') or want_apple_auth):"
+              rt_new = "spec.get('firmware_tools') or spec.get('fingerprint') or spec.get('focus_pen') or want_apple_auth):"
+              assert rt_old in rtext, f"Expected runtime.py anchor not found in {rt}"
+              rt.write_text(rtext.replace(rt_old, rt_new, 1))
+              print("Patched runtime.py -> focus_pen")
+          PY
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -208,19 +307,135 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: precheck TouchKeyboard and fingerprint addon
+        if: inputs.os == 'macos'
+        run: |
+          TMP_CHK="$(mktemp -d)"
+          cp device/scripts/keyboard/TouchKeyboard.swift "$TMP_CHK/main.swift"
+          if ! xcrun --sdk macosx swiftc -swift-version 5 -O -target arm64-apple-macos13.0 \
+            -framework AppKit -framework ApplicationServices -framework IOKit -framework QuartzCore \
+            "$TMP_CHK/main.swift" -o "$TMP_CHK/TouchKeyboard" 2>"$TMP_CHK/err.log"; then
+            MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/err.log").read_text(errors="replace")[:3500]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+            echo "::error title=TouchKeyboard.swift compile failure::${MSG}"
+            cat "$TMP_CHK/err.log" >&2
+            rm -rf "$TMP_CHK"
+            exit 1
+          fi
+          echo "TouchKeyboard.swift compiled cleanly for arm64-apple-macos13.0"
+          cp device/scripts/camera/CameraApp.swift "$TMP_CHK/cam_main.swift"
+          if ! xcrun --sdk macosx swiftc -swift-version 5 -O -target arm64-apple-macos13.0 \
+            -framework AppKit -framework AVFoundation -framework CoreMedia -framework QuartzCore \
+            "$TMP_CHK/cam_main.swift" -o "$TMP_CHK/Camera" 2>"$TMP_CHK/cam_err.log"; then
+            MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/cam_err.log").read_text(errors="replace")[:3500]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+            echo "::error title=CameraApp.swift compile failure::${MSG}"
+            cat "$TMP_CHK/cam_err.log" >&2
+            rm -rf "$TMP_CHK"
+            exit 1
+          fi
+          echo "CameraApp.swift compiled cleanly for arm64-apple-macos13.0"
+          for icon_script in device/scripts/keyboard/draw-icon.swift device/scripts/camera/draw-icon.swift; do
+            if ! xcrun swift "$icon_script" "$TMP_CHK/$(basename "$(dirname "$icon_script")").png" 2>"$TMP_CHK/icon_err.log"; then
+              MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/icon_err.log").read_text(errors="replace")[:3500]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+              echo "::error title=${icon_script} failure::${MSG}"
+              cat "$TMP_CHK/icon_err.log" >&2
+              rm -rf "$TMP_CHK"
+              exit 1
+            fi
+          done
+          echo "Keyboard and Camera vector app icons rendered cleanly"
+          if ! UNIXNU_PAGE_SIZE=16384 python3 device/scripts/build-fingerprint-app.py "$TMP_CHK/fp-out" >"$TMP_CHK/fp.log" 2>&1; then
+            MSG=$(python3 -c 'import pathlib; s=pathlib.Path("'"$TMP_CHK"'/fp.log").read_text(errors="replace")[-3500:]; print(s.replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')
+            echo "::error title=build-fingerprint-app.py failure::${MSG}"
+            cat "$TMP_CHK/fp.log" >&2
+            rm -rf "$TMP_CHK"
+            exit 1
+          fi
+          file "$TMP_CHK/fp-out/pam_sheng_fp.so" "$TMP_CHK/fp-out/ShengFingerprint.bundle/Contents/MacOS/ShengFingerprint" "$TMP_CHK/fp-out/sheng-fp-cli" "$TMP_CHK/fp-out/Xiaomi Fingerprint.app/Contents/Resources/AppIcon.icns"
+          rm -rf "$TMP_CHK"
+          echo "Fingerprint addon (arm64e PAM/AuthPlugin + Swift UI/manager + AppIcon) compiled and signed cleanly"
+
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            # Homebrew dropped Intel x86_64 bottles in Sep 2026; avoid multi-hour source builds.
+            # macos-26-intel preinstalls cmake, ninja, pkgconf, rustup, zstd, openssl@3, and llvm@20.
+            TOOLS_PREFIX="$(pwd)/intel-tools"
+            mkdir -p "$TOOLS_PREFIX/bin" "$TOOLS_PREFIX/src" "$TOOLS_PREFIX/llvm" "$TOOLS_PREFIX/glslang"
+
+            echo "==> Using preinstalled llvm@20 for Mach-O tools and fetching prebuilt LLVM/LLD 19.1.7 for lld-link"
+            LLVM20_PREFIX="$(brew --prefix llvm@20)"
+            [ -x "$LLVM20_PREFIX/bin/llvm-objcopy" ] || { echo "missing preinstalled llvm@20 at $LLVM20_PREFIX" >&2; exit 1; }
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz" \
+              | tar -xJ -C "$TOOLS_PREFIX/llvm" --strip-components=1 \
+                  --exclude='*.a' --exclude='*lldb*' --exclude='*clangd*' --exclude='*clang-tidy*' --exclude='*/share/*'
+            # EDK2 (CLANG_BIN) uses matching LLVM 19.1.7 clang + lld-link; XNU/Mach-O tools use llvm@20 (20.1.8, supports Mach-O --globalize-symbol).
+            LLVM_PREFIX="$TOOLS_PREFIX/llvm"
+            LLD_PREFIX="$TOOLS_PREFIX/llvm"
+            if [ -w "/usr/local/opt" ]; then
+              ln -sfn "$LLVM20_PREFIX" /usr/local/opt/llvm
+              ln -sfn "$LLD_PREFIX" /usr/local/opt/lld
+            fi
+            # Expose non-compiler LLVM 20 utilities + lld (NOT clang/clang++/ld) on PATH so Xcode clang stays default for XNU/macOS.
+            for tool in llvm-nm llvm-objcopy llvm-objdump llvm-ar llvm-as llvm-dis llvm-ranlib \
+                        llvm-readelf llvm-readobj llvm-strip llvm-size llvm-symbolizer llvm-lib llvm-rc; do
+              [ -x "$LLVM20_PREFIX/bin/$tool" ] && ln -sf "$LLVM20_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
+            done
+            for tool in lld-link ld.lld; do
+              [ -x "$LLD_PREFIX/bin/$tool" ] && ln -sf "$LLD_PREFIX/bin/$tool" "$TOOLS_PREFIX/bin/$tool"
+            done
+
+            echo "==> Fetching prebuilt ipsw (macOS x86_64) and glslang (macOS universal)"
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
+              | tar -xz -C "$TOOLS_PREFIX/src"
+            install -m 755 "$(find "$TOOLS_PREFIX/src" -type f -name ipsw | head -n 1)" "$TOOLS_PREFIX/bin/ipsw"
+            curl -fsSL --retry 3 --retry-delay 5 "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" \
+              | tar -xz -C "$TOOLS_PREFIX/glslang"
+            GLSLANG_BIN="$TOOLS_PREFIX/glslang/bin"
+
+            echo "==> Building unifdef, bison, mtools, and dtc from source"
+            (
+              cd "$TOOLS_PREFIX/src"
+              curl -fsSL --retry 3 --retry-delay 5 "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz" | tar -xz
+              make -C unifdef-2.12 unifdef
+              install -m 755 unifdef-2.12/unifdef "$TOOLS_PREFIX/bin/unifdef"
+
+              curl -fsSL --retry 3 --retry-delay 5 "https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz" | tar -xJ
+              (cd bison-3.8.2 && ./configure --prefix="$TOOLS_PREFIX" --disable-nls >/dev/null && make -j4 >/dev/null && make MAKEINFO=true install >/dev/null)
+
+              curl -fsSL --retry 3 --retry-delay 5 "https://ftp.gnu.org/gnu/mtools/mtools-4.0.50.tar.gz" | tar -xz
+              (cd mtools-4.0.50 && ./configure --prefix="$TOOLS_PREFIX" --without-x >/dev/null && make -j4 mtools >/dev/null && install -m 755 mtools "$TOOLS_PREFIX/bin/mtools" && make install-links >/dev/null)
+
+              curl -fsSL --retry 3 --retry-delay 5 "https://mirrors.edge.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz" | tar -xJ
+              (cd dtc-1.7.2 && PATH="$TOOLS_PREFIX/bin:$PATH" make -j4 NO_PYTHON=1 NO_YAML=1 EXTRA_CFLAGS="-Wno-error" LIBFDT_dep=libfdt/libfdt.a dtc fdtget fdtput >/dev/null && install -m 755 dtc fdtget fdtput "$TOOLS_PREFIX/bin/")
+            )
+            rm -rf "$TOOLS_PREFIX/src"
+
+            RUSTUP_BIN=""
+            if [ -d "/usr/local/opt/rustup/bin" ]; then
+              RUSTUP_BIN="/usr/local/opt/rustup/bin"
+            fi
+            export PATH="$TOOLS_PREFIX/bin:$GLSLANG_BIN:${RUSTUP_BIN:+$RUSTUP_BIN:}$HOME/.cargo/bin:$PATH"
+            {
+              echo "$TOOLS_PREFIX/bin"
+              echo "$GLSLANG_BIN"
+              [ -n "$RUSTUP_BIN" ] && echo "$RUSTUP_BIN"
+              echo "$HOME/.cargo/bin"
+            } >> "$GITHUB_PATH"
+          else
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+            export PATH="$BISON_PREFIX/bin:$HOME/.cargo/bin:$PATH"
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+          fi
+
           for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
@@ -246,12 +461,21 @@ jobs:
           # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd bison glslangValidator; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
+          if [ "$(uname -m)" = "x86_64" ]; then
+            for t in llvm-nm llvm-objcopy llvm-objdump; do
+              command -v "$t" >/dev/null || { echo "missing x86_64 PATH tool: $t"; ok=0; }
+            done
+            # Smoke-test Mach-O --globalize-symbol support (requires LLVM 20+).
+            echo 'static void f(void) {}' | clang -x c -c - -o /tmp/objcopy_test.o
+            /usr/local/opt/llvm/bin/llvm-objcopy --globalize-symbol=_f /tmp/objcopy_test.o /tmp/objcopy_test_out.o
+            rm -f /tmp/objcopy_test.o /tmp/objcopy_test_out.o
+          fi
           [ "$ok" = 1 ]
 
       - name: platform seed
@@ -352,7 +576,30 @@ jobs:
           if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
             args+=(--init-data)
           fi
-          scripts/package.sh "${args[@]}"
+          set -o pipefail
+          if ! scripts/package.sh "${args[@]}" 2>&1 | tee /tmp/package.log; then
+            python3 - <<'PY'
+          import re
+          from pathlib import Path
+          lines = [
+              l for l in Path('/tmp/package.log').read_text(errors='replace').splitlines()
+              if 'ld: warning: linking arm64e file' not in l
+          ]
+          err_lines = [l for l in lines if re.search(r'(^|:\s*)(error|fatal error):|Undefined symbols|clang: error|swiftc', l)]
+          parts = []
+          if err_lines:
+              parts.append('=== ERRORS ===\n' + '\n'.join(err_lines[-20:]))
+          parts.append('=== TAIL ===\n' + '\n'.join(lines[-30:]))
+          tail = '\n'.join(parts)[-3500:]
+          tail = tail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+          print(f'::error title=package.sh failure::{tail}')
+          PY
+            exit 1
+          fi
+          grep -Fq 'static const char wanted[] = "linux";' drivers/ShengUfs/RootLayout.h || {
+            echo "ERROR: RootLayout.h was reverted away from linux!" >&2
+            exit 1
+          }
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''

@@ -1,0 +1,28 @@
+{
+  "adapted_on": "2026-11-28",
+  "projects": [
+    {
+      "repository": "https://github.com/ianchb/xiaomi-pen-status",
+      "commit": "fcf349109d2e69aedf7170479cc38b102ba1d4c0",
+      "license": "GPL-2.0-only",
+      "source": ["main.cpp"],
+      "adaptation": ["xiaomi-pen-status.m", "PenConnectionPolicy.h"],
+      "scope": "Ordinary Focus Pen power status and bounded connection policy. BlueZ/Qt replaced with native Apple clients/AppKit. Pro controls not ported."
+    },
+    {
+      "repository": "https://github.com/ianchb/xiaomi-sheng-thp",
+      "commit": "34046210932d654a4c0df0121ecc31c008f8148c",
+      "license": "Apache-2.0",
+      "source": ["src/nvt_focus_pen_pressure.hpp"],
+      "adaptation": ["FocusPenPressure.h", "../focus-pen.c"],
+      "scope": "M80p BLE HID report 5 pressure. Existing native THP coordinate path retained; full upstream floating-point stylus/finger filters not imported."
+    },
+    {
+      "repository": "https://github.com/ianchb/sm8550-mainline",
+      "commit": "dad79b2aad08bfda4c18be5e1252d493ca58c5f7",
+      "source": ["drivers/power/supply/qcom_battmgr.c"],
+      "adaptation": [],
+      "scope": "Reference only for board read-property wire IDs 0x53 through 0x5b; no kernel source copied."
+    }
+  ]
+}

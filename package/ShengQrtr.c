@@ -34,6 +34,7 @@ static const QcomPdDomain kDomainsAls[] = {
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
 extern int sheng_als_enabled(void) __attribute__((weak_import));
+extern int sheng_orient_enabled(void) __attribute__((weak_import));
 extern void sheng_tftp_attach(void) __attribute__((weak_import));
 extern void sheng_fastrpc_start(void) __attribute__((weak_import));
 
@@ -89,7 +90,8 @@ static void locator(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
         const uint8_t *name = qcom_qmi_tlv(&m, 0x01, &size);
         if (name) native_qrtr_stats[13] = (int32_t)(size | (size ? (uint32_t)name[0] << 8 : 0));
     }
-    const int useAls = &sheng_als_enabled && sheng_als_enabled();
+    const int useAls = (&sheng_als_enabled && sheng_als_enabled()) ||
+                       (&sheng_orient_enabled && sheng_orient_enabled());
     const QcomPdDomain *domains = useAls ? kDomainsAls : kDomains;
     const unsigned count = useAls ? (unsigned)(sizeof kDomainsAls / sizeof kDomainsAls[0])
                                   : (unsigned)(sizeof kDomains / sizeof kDomains[0]);
@@ -171,7 +173,8 @@ void sheng_qrtr_start(void)
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
     if (&sheng_als_attach) sheng_als_attach();
-    if (&sheng_als_enabled && sheng_als_enabled()) {
+    if ((&sheng_als_enabled && sheng_als_enabled()) ||
+        (&sheng_orient_enabled && sheng_orient_enabled())) {
         if (&sheng_tftp_attach) sheng_tftp_attach();
         if (&sheng_fastrpc_start) sheng_fastrpc_start();
     }

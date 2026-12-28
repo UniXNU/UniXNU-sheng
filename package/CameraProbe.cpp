@@ -19,8 +19,31 @@ static void cameraWorker(void *, wait_result_t)
 {
     /* Wait for QcomDwc3 / IOUSBHostFamily initial load to settle before attaching virtual UVC. */
     IOSleep(4500);
-    if (qcom_camera_probe() == 0 && &sheng_uvc_start) {
+    int rc = -1;
+    QcomCameraInfo info{};
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        rc = qcom_camera_probe();
+        if (rc == 0) {
+            qcom_camera_get_info(&info);
+            if (info.rear_probed || info.front_probed) break;
+            IOLog("[camera] probe attempt %u/3 found 0 sensors (rear_err=%u front_err=%u bringup=%u); reprobing\n",
+                  attempt, info.rear_probe_err, info.front_probe_err, info.bringup_error);
+            if (attempt < 3) {
+                qcom_camera_shutdown();
+                IOSleep(3000);
+            }
+        } else {
+            IOLog("[camera] probe attempt %u/3 failed rc=%d; retrying\n", attempt, rc);
+            if (attempt < 3) IOSleep(3000);
+        }
+    }
+    if (rc == 0 && (info.rear_probed || info.front_probed) && &sheng_uvc_start) {
+        IOLog("[camera] probed rear=%u(0x%x) front=%u(0x%x); starting virtual UVC\n",
+              info.rear_probed, info.rear_chip_id, info.front_probed, info.front_chip_id);
         sheng_uvc_start();
+    } else {
+        IOLog("[camera] unavailable after probe rc=%d rear=%u front=%u uvc=%d\n",
+              rc, info.rear_probed, info.front_probed, &sheng_uvc_start ? 1 : 0);
     }
     thread_terminate(current_thread());
 }

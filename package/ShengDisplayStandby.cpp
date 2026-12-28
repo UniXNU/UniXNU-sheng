@@ -837,6 +837,8 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             IOLockUnlock(st->lock);
             if (er.need_retry) {
                 IOSleep(50);
+            } else {
+                sheng_panel_rate_recheck();
             }
         }
     }
@@ -973,6 +975,7 @@ extern "C" void sheng_display_standby_probe(void) {
     }
 
     __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
+    sheng_panel_rate_probe();
 }
 
 extern "C" int sheng_display_standby_control(int set, int value) {
@@ -1037,11 +1040,15 @@ extern "C" bool sheng_display_standby_wait_awake(void) {
 }
 
 // Lock-free, side-effect-free hardware MMIO readiness check for display flip/MMIO callers.
-// Never locks, sleeps, or clears wantOff; stays false during system sleep and across the
-// async wake window until clocks are restored and hardware audit confirms MDP/AHB/GDSC.
+// Never locks, sleeps, or clears wantOff. With disp-standby=0 the display clocks stay alive
+// during system sleep, so report the hardware as ready and let the last display-sleep swap
+// retire instead of stalling CoreAnimation for its 5 s SwapWait timeout. In standby modes the
+// sleep quiesce clears gMmioReady and arms gStandbyWaitNeeded before gating clocks.
 extern "C" bool sheng_display_standby_mmio_ready(void) {
-    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0)) return false;
-    return __atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) != 0u;
+    if (__builtin_expect(__atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) == 0u, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0))
+        return __atomic_load_n(&gStandbyWaitNeeded, __ATOMIC_ACQUIRE) == 0u;
+    return true;
 }
 
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
@@ -1092,6 +1099,33 @@ extern "C" void sheng_display_standby_wake_async(void) {
         thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     }
     IOLockUnlock(st->lock);
+    sheng_panel_rate_recheck();
+}
+
+extern "C" int sheng_display_live_enter(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->active) return 0;
+    IOLockLock(st->lock);
+    if (st->state == SHENG_DISP_STATE_AWAKE && !st->clocksGated && !st->inSystemSleep &&
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u &&
+        sheng_disp_mmio_clocks_ready(rd32(st->dispCc.va, SHENG_DISP_CC_MDSS_GDSC), rd32(st->dispCc.va, SHENG_DISP_CC_AHB_CBCR)) &&
+        sheng_disp_cbcr_is_running(rd32(st->dispCc.va, SHENG_DISP_CC_MDP_CBCR))) return 1;
+    IOLockUnlock(st->lock);
+    return 0;
+}
+
+extern "C" void sheng_display_live_leave(void) {
+    IOLockUnlock(__atomic_load_n(&gState, __ATOMIC_ACQUIRE)->lock);
+}
+
+extern "C" uint32_t sheng_display_live_read(unsigned block, uint32_t offset) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    return rd32(block ? st->dsi[(block - 1u) & 1u].va : st->mdp.va, offset);
+}
+
+extern "C" void sheng_display_live_write(unsigned block, uint32_t offset, uint32_t value) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    wr32(block ? st->dsi[(block - 1u) & 1u].va : st->mdp.va, offset, value);
 }
 
 extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) {
@@ -1140,6 +1174,7 @@ extern "C" void sheng_ext_vblank_enable(bool on) {
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_EN, cur & ~bits);
         wr32(st->mdp.va, SHENG_DISP_MDP_INTR_CLEAR, bits);
     }
+    sheng_panel_rate_recheck();
 }
 
 extern "C" uint32_t sheng_ext_vblank_count(void) {

@@ -32,6 +32,8 @@ int sheng_devauth_rpmb_registered(void) __attribute__((weak_import));
 int sheng_devauth_handle_rpmb_request(void) __attribute__((weak_import));
 int sheng_devauth_map_rpmb_region(uint32_t memObj, uint64_t *paOut, uint64_t *lenOut, uint32_t *mapObjOut) __attribute__((weak_import));
 extern volatile uint32_t native_devauth_stats[20] __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 }
 
 // [0] stage, [1] powered, [2] resets, [3] irq_level, [4] irq_edges, [5] rail_found, [6] last_error, [7] boot_ms
@@ -180,6 +182,7 @@ struct FpHw {
     uint32_t kmController;
     IOLock *cmdLock;
     kern_ctl_ref ctlRef;
+    volatile int32_t activeClients;
 };
 FpHw gFp;
 
@@ -720,11 +723,15 @@ errno_t fpCtlConnect(kern_ctl_ref, sockaddr_ctl *, void **unitinfo) {
     if (!c) return ENOMEM;
     c->taSel = SHENG_FP_TA_SEL_FPC;
     *unitinfo = c;
+    __atomic_add_fetch(&gFp.activeClients, 1, __ATOMIC_ACQ_REL);
     return 0;
 }
 
 errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *unitinfo) {
-    if (unitinfo) IOFreeData(unitinfo, sizeof(FpCtlClient));
+    if (unitinfo) {
+        __atomic_sub_fetch(&gFp.activeClients, 1, __ATOMIC_ACQ_REL);
+        IOFreeData(unitinfo, sizeof(FpCtlClient));
+    }
     return 0;
 }
 
@@ -992,18 +999,25 @@ void fpThread(void *, wait_result_t) {
         IOLog("[fingerprint] ready: %s\n", line);
 
     for (;;) {
-        uint32_t lvl = 0;
-        bool edge = false;
-        uint32_t edges = 0;
-        if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
-        if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
-            syncStats();
-            edge = true;
-            edges = gFp.state.irq_edges;
+        const bool sleeping = (&sheng_system_sleeping &&
+                               __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0);
+        const bool panelOff = (&native_legacy_panel_off &&
+                               __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+        const bool hasClients = __atomic_load_n(&gFp.activeClients, __ATOMIC_ACQUIRE) > 0;
+        if (!sleeping) {
+            uint32_t lvl = 0;
+            bool edge = false;
+            uint32_t edges = 0;
+            if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
+            if (hwIrqRead(&gFp, &lvl) == 0 && sheng_fp_observe_irq(&gFp.state, lvl, nowMs())) {
+                syncStats();
+                edge = true;
+                edges = gFp.state.irq_edges;
+            }
+            if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
+            if (edge) IOLog("[fingerprint] irq edge=%u\n", edges);
         }
-        if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
-        if (edge) IOLog("[fingerprint] irq edge=%u\n", edges);
-        IOSleep(50);
+        IOSleep(hasClients ? 50 : ((sleeping || panelOff) ? 2000 : 500));
     }
 }
 

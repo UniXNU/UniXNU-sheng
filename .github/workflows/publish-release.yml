@@ -1,0 +1,75 @@
+name: publish-release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID containing the packaged images artifact"
+        required: true
+        type: string
+      artifact_name:
+        description: "Artifact name to download from run_id"
+        required: true
+        default: "images-macos-16k-8gb"
+        type: string
+      tag:
+        description: "Existing GitHub Release tag (draft or published) to attach assets to"
+        required: true
+        type: string
+      zip_name:
+        description: "Output ZIP archive filename for the full image bundle"
+        required: true
+        type: string
+      publish:
+        description: "Publish draft release and mark as latest after uploading assets"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RUN_ID: ${{ inputs.run_id }}
+      ARTIFACT_NAME: ${{ inputs.artifact_name }}
+      TAG: ${{ inputs.tag }}
+      ZIP_NAME: ${{ inputs.zip_name }}
+      DO_PUBLISH: ${{ inputs.publish }}
+    steps:
+      - name: Download build artifact
+        run: |
+          rm -rf release-in release-out
+          mkdir -p release-in release-out
+          gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n "$ARTIFACT_NAME" -D release-in
+          ls -lahR release-in
+
+      - name: Bundle ZIP and compute SHA-256 checksums
+        run: |
+          BOOT_IMG="$(find release-in -maxdepth 3 -type f -name 'boot-8gb.img' | head -n 1)"
+          if [ -z "$BOOT_IMG" ] || [ ! -s "$BOOT_IMG" ]; then
+            echo "::error::boot-8gb.img not found in artifact $ARTIFACT_NAME"
+            exit 1
+          fi
+          cp -v "$BOOT_IMG" release-out/boot-8gb.img
+          (cd release-in && zip -r -9 "../release-out/$ZIP_NAME" .)
+          (cd release-out && sha256sum boot-8gb.img "$ZIP_NAME" > SHA256SUMS.txt)
+          ls -lh release-out
+          cat release-out/SHA256SUMS.txt
+
+      - name: Upload release assets and publish
+        run: |
+          gh release upload "$TAG" \
+            release-out/boot-8gb.img \
+            "release-out/$ZIP_NAME" \
+            release-out/SHA256SUMS.txt \
+            -R "$GITHUB_REPOSITORY" \
+            --clobber
+          if [ "$DO_PUBLISH" = "true" ]; then
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest
+          fi
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json url,tagName,name,isDraft,assets

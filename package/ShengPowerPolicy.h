@@ -52,6 +52,11 @@ SHENG_PM_ENUM {
     SHENG_LED_MODE_AUTO      = 0u,
     SHENG_LED_MODE_OFF       = 1u,
     SHENG_LED_MODE_ON        = 2u,
+    // HyperOS charging speed profiles (kern.unixnu_charge_speed):
+    // 0 = 120W HyperCharge Boost (22 A), 1 = Cool Standard (~45 W / 9 A), 2 = Gentle Overnight (~20 W / 4.2 A).
+    SHENG_CHARGE_SPEED_BOOST    = 0u,
+    SHENG_CHARGE_SPEED_STANDARD = 1u,
+    SHENG_CHARGE_SPEED_GENTLE   = 2u,
     // KTZ8866 exponential mode: 1.003040572^(-54) ~= 0.8487 (~85% physical nits).
     // Floor matches SharkyWoA Adreno740-KMD g_PctToDbv[0] = 100 (dim-readable, never off).
     SHENG_BL_LPM_EXP_STEP    = 54u,
@@ -72,6 +77,7 @@ SHENG_PM_ENUM {
 extern volatile uint32_t sheng_power_mode SHENG_PM_WEAK;
 extern volatile uint32_t sheng_pm_settings_mask SHENG_PM_WEAK;
 extern volatile uint32_t sheng_charge_limit_pct SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_speed SHENG_PM_WEAK;
 extern volatile uint32_t sheng_kb_backlight_level SHENG_PM_WEAK;
 extern volatile uint32_t sheng_led_mode SHENG_PM_WEAK;
 // [0] stage (1 probing, 2 registered, -1 no root domain, -2 thread fail), [1] PMSetting callbacks,
@@ -125,6 +131,18 @@ static inline bool sheng_power_charge_limit_valid(uint32_t pct)
     return pct == SHENG_CHARGE_LIMIT_OFF || (pct >= SHENG_CHARGE_LIMIT_MIN && pct <= SHENG_CHARGE_LIMIT_MAX);
 }
 
+static inline bool sheng_power_charge_speed_valid(uint32_t speed)
+{
+    return speed <= SHENG_CHARGE_SPEED_GENTLE;
+}
+
+static inline uint32_t sheng_charge_speed_cap_ua(uint32_t speed)
+{
+    if (speed == SHENG_CHARGE_SPEED_GENTLE) return 4200000u;    /* ~20 W gentle overnight */
+    if (speed == SHENG_CHARGE_SPEED_STANDARD) return 9000000u;  /* ~45 W HyperOS cool standard */
+    return 22000000u;                                           /* 120 W HyperCharge boost */
+}
+
 static inline bool sheng_power_kb_backlight_valid(uint32_t level)
 {
     return level <= SHENG_KB_BACKLIGHT_MAX;
@@ -176,6 +194,11 @@ static inline bool sheng_power_bit_enabled(uint32_t bit)
 static inline uint32_t sheng_power_read_charge_limit(void)
 {
     return SHENG_PM_PRESENT(sheng_charge_limit_pct) ? __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE) : SHENG_CHARGE_LIMIT_OFF;
+}
+
+static inline uint32_t sheng_power_read_charge_speed(void)
+{
+    return SHENG_PM_PRESENT(sheng_charge_speed) ? __atomic_load_n(&sheng_charge_speed, __ATOMIC_ACQUIRE) : SHENG_CHARGE_SPEED_BOOST;
 }
 
 static inline uint32_t sheng_power_read_kb_backlight(void)

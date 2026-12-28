@@ -1250,6 +1250,7 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
         const uint8_t lanes = st->snap.link_lanes;
         const bool rev = st->snap.reverse != 0u;
         if (!dpTrainAt(st, rate, lanes, rev)) {
+            if (rate == 810000u && rate != prevRate) st->snap.hbr3_failed = 1u;
             if (rate != prevRate) (void)dpTrainAt(st, prevRate, lanes, rev);
             return false;
         }
@@ -1487,6 +1488,8 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
         return false;
     }
 
+    // After a failed HBR3 attempt, publish only lower rates until re-probe.
+    if (prefRate == 810000u && st->snap.link_rate_khz < prefRate) st->snap.hbr3_failed = 1u;
     // Re-check chosen mode against actual trained link capacity.
     if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes)) {
         (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
@@ -1501,6 +1504,9 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
 
 void clearSinkInfo(ShengDpState *st) {
     st->snap.dpcd_ok = 0u;
+    st->snap.base_rev = st->snap.base_bw = st->snap.base_lanes = st->snap.base_aux = 0u;
+    st->snap.ext_state = st->snap.ext_rev = st->snap.ext_bw = st->snap.ext_lanes = 0u;
+    st->snap.hbr3_failed = 0u;
     memset(&st->snap.dpcd, 0, sizeof(st->snap.dpcd));
     memset(st->dpcdRaw, 0, sizeof(st->dpcdRaw));
     st->snap.sink_count = 0u;
@@ -1659,6 +1665,24 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     clearSinkInfo(st);
 
     if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
+        st->snap.base_rev = st->dpcdRaw[0];
+        st->snap.base_bw = st->dpcdRaw[1];
+        st->snap.base_lanes = st->dpcdRaw[2] & 0x1fu;
+        st->snap.base_aux = st->dpcdRaw[14];
+        if (sheng_dp_has_ext_caps(st->dpcdRaw)) {
+            uint8_t ext[16] = {};
+            st->snap.ext_state = 1u; // advertised, read failed
+            if (dpcdRead(st, 0x02200u, ext, sizeof(ext))) {
+                st->snap.ext_rev = ext[0];
+                st->snap.ext_bw = ext[1];
+                st->snap.ext_lanes = ext[2] & 0x1fu;
+                st->snap.ext_state = 2u; // read but rejected
+                if (sheng_dp_use_ext_caps(st->dpcdRaw, ext)) {
+                    memcpy(st->dpcdRaw, ext, sizeof(ext));
+                    st->snap.ext_state = 3u;
+                }
+            }
+        }
         st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
         uint8_t sc = 0u;
         if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
@@ -1724,7 +1748,7 @@ void dpWorker(void *param, wait_result_t) {
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
-            IOSleep(100);
+            IOSleep(500);
             continue;
         }
         const bool wakePending = st->wakePending;
@@ -1749,7 +1773,7 @@ void dpWorker(void *param, wait_result_t) {
         IOLockLock(st->lock);
         if (st->systemSleeping) {
             IOLockUnlock(st->lock);
-            IOSleep(100);
+            IOSleep(500);
             continue;
         }
         const bool diagReq = st->diagProbeReq;
@@ -1939,7 +1963,7 @@ void dpWorker(void *param, wait_result_t) {
                 notifyHotplugUnlocked(st, true);
             }
         }
-        IOSleep(100);
+        IOSleep(__atomic_load_n(&st->dpActiveFlag, __ATOMIC_ACQUIRE) ? 100u : 500u);
     }
 }
 
@@ -2302,7 +2326,8 @@ uint32_t sheng_dp_max_pclk_khz(void) {
     IOLockLock(st->lock);
     const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : (st->snap.four_lane ? 4u : 2u);
     const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
-    const uint32_t cap = sheng_dp_max_pclk_for_link(maxRate, lanes);
+    const uint32_t cap = sheng_dp_max_pclk_for_link(
+        sheng_dp_usable_rate(maxRate, st->snap.hbr3_failed), lanes);
     IOLockUnlock(st->lock);
     return cap;
 }
