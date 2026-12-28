@@ -8,6 +8,7 @@
 #include <sys/sysctl.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -217,18 +218,37 @@ int main(void) {
     signal(SIGTERM, stopSignal);
     pollKernelTelemetry();
     publishStatus(true);
+    uint64_t lastPubDevices = UINT64_MAX;
+    uint32_t lastPubButtons = UINT32_MAX, lastPubPressure = UINT32_MAX;
+    unsigned lastPubKeymap = UINT_MAX;
+    int lastPubBridgeErr = INT_MIN, lastPubKeymapErr = INT_MIN;
     while (!stopping) {
         const uint64_t preNow = nowMs();
         const bool activeBefore = (buttons != 0) ||
             (lastReportMs && preNow >= lastReportMs && preNow - lastReportMs < 3000);
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, activeBefore ? 0.25 : 1.0, false);
+        const double sleepSec = activeBefore ? 0.25 : (attachedDevices ? 1.0 : 3.0);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, sleepSec, false);
         pollKernelTelemetry();
         const uint64_t now = nowMs();
         updateKeymaps(now);
         const bool active = (buttons != 0) ||
             (lastReportMs && now >= lastReportMs && now - lastReportMs < 3000);
-        const uint64_t period = active ? 250 : 3000;
-        if (now - lastPublishMs >= period) publishStatus(true);
+        const bool changed = (attachedDevices != lastPubDevices) ||
+            (buttons != lastPubButtons) ||
+            (currentPressure != lastPubPressure) ||
+            (keymapOptions != lastPubKeymap) ||
+            (bridgeError != lastPubBridgeErr) ||
+            (keymapError != lastPubKeymapErr);
+        const uint64_t period = active ? 250 : (attachedDevices ? 5000 : 30000);
+        if (changed || now - lastPublishMs >= period) {
+            publishStatus(true);
+            lastPubDevices = attachedDevices;
+            lastPubButtons = buttons;
+            lastPubPressure = currentPressure;
+            lastPubKeymap = keymapOptions;
+            lastPubBridgeErr = bridgeError;
+            lastPubKeymapErr = keymapError;
+        }
     }
     submit(2, 0);
     restoreKeymaps();

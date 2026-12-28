@@ -3819,10 +3819,10 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     private func startOrientTimer() {
         guard orientTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.40, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: true) { [weak self] _ in
             self?.pollHardwareOrientation()
         }
-        timer.tolerance = 0.15
+        timer.tolerance = 0.30
         orientTimer = timer
     }
 
@@ -4707,6 +4707,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
 
     @objc private func handleScreenLocked() {
         screenLocked = true
+        stopPollTimer()
         stopClipboardTimer()
         syncAutoRotateState()
         if panelShown { hidePanel() }
@@ -4716,6 +4717,7 @@ final class TouchKeyboardController: NSObject, NSApplicationDelegate {
     @objc private func handleScreenUnlocked() {
         screenLocked = false
         savedRotationBeforeLock = 0
+        if !displayAsleep { startPollTimer() }
         syncAutoRotateState()
         updateEdgeCapsuleVisibility()
         evaluateFocusState()

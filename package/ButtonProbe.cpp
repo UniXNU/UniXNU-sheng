@@ -25,6 +25,8 @@ extern "C" {
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
 extern "C" {volatile int32_t native_buttons_stats[10];}
 
 namespace {
@@ -191,12 +193,30 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
+    bool wakeOnly = false;
+    bool powerSleepDue = false;   // short tap released: request system sleep ourselves after the hold
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
 #endif
     for (;;) {
         uint32_t mask = pressed();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // Snapshot before HID delivery. Display-only sleep need not run the platform wake hook.
+        const bool dark = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE)) ||
+            (native_backlight_bl_en && native_backlight_bl_en[0] && !native_backlight_bl_en[5]);
         const bool physicalPower = (mask & kReportPower) != 0;
+        if (physicalPower && !(last & kReportPower) && !wakeOnly && dark &&
+            !__atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE)) {
+            wakeOnly = true;
+            __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
+            IOLog("sheng buttons: display wake only\n");
+        }
+        if (wakeOnly) {
+            mask &= ~kReportPower;
+            powerSleepDue = false;
+            powerHoldUntil = 0;
+            if (!physicalPower) wakeOnly = false;
+        }
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
         }
@@ -207,15 +227,18 @@ void buttonsThread(void *, wait_result_t) {
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
+            powerSleepDue = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const uint64_t nowAbs = mach_absolute_time();
         if (!swallow) {
             if ((mask & kReportPower) && !(last & kReportPower)) {
+                powerSleepDue = false;
                 powerHoldUntil = nowAbs + powerHoldDelta;
             } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {
                 mask |= kReportPower;
+                powerSleepDue = true;
             } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {
                 if (!(mask & kReportPower)) powerHoldUntil = 0;
             }
@@ -228,6 +251,18 @@ void buttonsThread(void *, wait_result_t) {
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // The HID power-key event reaches loginwindow as a poweroff/system event; on the lock screen it
+        // ignores that event and short-tap sleep never happens. A short released tap therefore asks the
+        // power manager directly after the 420 ms hold completes. A long hold stays with the system.
+        if (powerSleepDue && !(mask & kReportPower)) {
+            powerSleepDue = false;
+            if (!dark && !physicalPower) {
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                    const auto result = root->sleepSystem();
+                    IOLog("sheng buttons: short press sleep result=0x%x\n", (unsigned)result);
+                }
+            }
+        }
         if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
             assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, powerHoldUntil);
         } else {
@@ -271,6 +306,8 @@ extern "C" int sheng_buttons_sleep_check(void) {
     if (wake) {
         __atomic_store_n(&gSwallowPower, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gEvents, 1, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gEvents);
     }
     return wake;
 }
