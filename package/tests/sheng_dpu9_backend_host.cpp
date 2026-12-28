@@ -96,6 +96,8 @@ struct MockRegs {
     LatchEvent events[4]{};
     unsigned eventCount = 0u;
     uint32_t ctlFlushReads = 0u;
+    unsigned mdpWrites = 0u;
+    uint32_t firstWrites[2]{};
     uint32_t vig1OutXyReads = 0u;
     uint32_t clearOnCtlFlushRead = 0u;
     uint64_t clearOnReadMinNs = 0ull;
@@ -137,6 +139,13 @@ uint32_t mRdMdp(void *c, uint32_t o) {
     assert(gHostMmioActive == 1u);
     ++gHostMmioAccesses;
     auto *m = static_cast<MockRegs *>(c);
+    // Keep the W1C write visible for assertions without reporting it as a new fault.
+    if (m->mdp[o] == kUbwcErrClearBit) {
+        for (unsigned p = 0; p < sm8550_dpu9::kPipeCount; ++p) {
+            const uint32_t base = sm8550_dpu9::ssppBase(p);
+            if (o == base + sm8550_dpu9::kSsppUbwcErrorStatus || o == base + kSsppUbwcMetaErr) return 0u;
+        }
+    }
     if (o == sm8550_dpu9::vigBase(1u) + sm8550_dpu9::kSsppOutXy) ++m->vig1OutXyReads;
     if (o == kCtlFlushOff) {
         ++m->ctlFlushReads;
@@ -153,6 +162,8 @@ void mWrMdp(void *c, uint32_t o, uint32_t v) {
     assert(gHostMmioActive == 1u);
     ++gHostMmioAccesses;
     auto *m = static_cast<MockRegs *>(c);
+    if (m->mdpWrites < 2u) m->firstWrites[m->mdpWrites] = o;
+    ++m->mdpWrites;
     if (o == kCtlFlushOff) {
         if (v != 0u && m->expectBusyOnFlush != 0u) {
             assert(gDpu9.busy.isBusy(m->expectBusyOnFlush));
@@ -240,6 +251,148 @@ static void testMappingFailure() {
     assert(TestRegion::live == 0);
 }
 
+#if defined(NATIVE_DPU_HAS_CURSOR_POSITION)
+static void testCursorPosition(const NativeDpuBackendOps *ops, MockRegs &mock,
+                               const native_dpu::LayerDesc *desktop, const native_dpu::LayerDesc &ubwc) {
+    native_dpu::LayerDesc layers[4]{desktop[0], desktop[1]};
+    auto &base = layers[0];
+    auto &cursor = layers[1];
+    auto &g = cursor.geom;
+    const auto submit = [&](bool fast = true, uint32_t bg = 0u) {
+        mock.mdpWrites = 0u;
+        assert(ops->presentWithBackground(ops->context, layers, 4u, bg, fast, nullptr));
+        assert(gDpu9.lastLayout.geom[1] == g);
+        assert(ops->scanoutBusy(ops->context, base.surface.anchorPa));
+        assert(!ops->pollLatched(ops->context, nullptr));
+    };
+    const auto latch = [&] {
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+        assert(!gDpu9.pendingFlushMask && !gDpu9.pendingLatchAcks);
+    };
+    const auto full = [&](bool fast = true, uint32_t bg = 0u) {
+        const auto before = gDpu9.fullPrograms;
+        submit(fast, bg);
+        assert(gDpu9.fullPrograms == before + 1u);
+        assert((mock.mdp[kCtlFlushOff] & kCtlNonSsppBits) == kCtlNonSsppBits);
+        latch();
+    };
+    const auto move = [&](uint32_t x, uint32_t y) {
+        g.dx = x;
+        g.dy = y;
+        const auto before = gDpu9.fastFlips;
+        submit();
+        const unsigned side = x / 1524u;
+        const uint32_t out = sm8550_dpu9::dmaBase(side) + sm8550_dpu9::kSsppOutXy;
+        if (mock.mdpWrites != 2u) std::fprintf(stderr, "cursor (%u,%u) UBWC=%d writes=%u [%x,%x] flush=%x\n",
+                x, y, base.ubwc.active, mock.mdpWrites, mock.firstWrites[0], mock.firstWrites[1], mock.mdp[kCtlFlushOff]);
+        assert(mock.mdpWrites == 2u && mock.firstWrites[0] == out && mock.firstWrites[1] == kCtlFlushOff);
+        assert(mock.mdp[out] == ((y << 16) | (gDpu9.srcSplit ? x : x % 1524u)));
+        assert(mock.mdp[kCtlFlushOff] == sm8550_dpu9::rm::ctlFlushBit(4u + side));
+        assert(gDpu9.pendingFlushMask == mock.mdp[kCtlFlushOff] && gDpu9.fastFlips == before + 1u);
+        // A second move cannot overtake the in-flight cursor or retire the desktop.
+        ++g.dy;
+        assert(!ops->present(ops->context, layers, 4u, true, nullptr));
+        --g.dy;
+        assert(mock.mdpWrites == 2u && gDpu9.lastLayout.geom[1] == g);
+        latch();
+    };
+
+    g.dx = 8u;
+    full(false);
+    move(8u, 1u);
+    move(8u, 0u);
+    assert(ops->capabilities & native_dpu::kCapCursorPosition);
+#if defined(NATIVE_DPU_HAS_VIDEO_CPU_STORE) && !(defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY)
+    assert(!(ops->capabilities & native_dpu::kCapVideoCpuStore));
+#endif
+#if defined(NATIVE_DPU_HAS_OPAQUE_RGB_BASE)
+    assert(ops->capabilities & native_dpu::kCapOpaqueRgbBase);
+#endif
+    g.dy = UINT32_MAX; // raw negative must be rejected before writing anything
+    mock.mdpWrites = 0u;
+    assert(!ops->present(ops->context, layers, 4u, true, nullptr) && !mock.mdpWrites);
+    g.dx = UINT32_MAX;
+    g.dy = 0u;
+    assert(!ops->present(ops->context, layers, 4u, true, nullptr) && !mock.mdpWrites);
+    g = {0, 1, 128, 127, 9, 0, 128, 127}; // clipped top edge changes the fetch window
+    full();
+    assert(mock.mdp[sm8550_dpu9::dmaBase(0u) + sm8550_dpu9::kSsppSrcXy] == (1u << 16));
+    g = {1, 0, 127, 128, 0, 1, 127, 128};
+    full();
+    assert(mock.mdp[sm8550_dpu9::dmaBase(0u) + sm8550_dpu9::kSsppSrcXy] == 1u);
+    g = {0, 0, 128, 128, 0, 0, 128, 128};
+    full();
+    move(1396u, 0u);
+    for (uint32_t x : {1397u, 1400u, 1524u, 100u, 1524u}) {
+        g.dx = x; // entering, moving inside, leaving or jumping across the seam
+        full();
+    }
+    move(1525u, 1u);
+    gDpu9.srcSplit = false; // non-source-split panels use LM-local X
+    full(false);
+    move(2920u, 0u);
+    gDpu9.srcSplit = true;
+    --g.dx;
+    full(false); // caller requires redraw, even when only X changed
+    sheng_dpu9_invalidate_layout();
+    --g.dx;
+    full();
+    --g.dx;
+    full(true, 0xff008800u);
+    --g.dx;
+    full();
+
+    // Reusing an IOVA or changing just the cursor image must keep the normal path.
+    ++base.surface.mappingSerial;
+    --g.dx;
+    full();
+    cursor.surface.middle += 4096u;
+    --g.dx;
+    full();
+    cursor.mrEligible = false;
+    --g.dx;
+    full();
+    cursor.iova = cursor.surface.iova = 0x34000000u;
+    --g.dx;
+    full();
+    base.geom = {0, 0, 3047, 2032, 1, 0, 3047, 2032};
+    --g.dx;
+    full();
+    // An ordinary address flip must also update the identity used by the next move.
+    cursor.iova = cursor.surface.iova = 0x35000000u;
+    submit();
+    assert(mock.mdp[sm8550_dpu9::dmaBase(1u) + sm8550_dpu9::kSsppSrc0Addr] == cursor.iova);
+    latch();
+    move(2048u, 1u);
+
+    const uint32_t v0 = sm8550_dpu9::vigBase(0u);
+    const uint32_t data = v0 + sm8550_dpu9::kSsppUbwcErrorStatus;
+    const uint32_t meta = v0 + kSsppUbwcMetaErr;
+    base = ubwc;
+    full();
+    move(2048u, 0u);
+    ++base.surface.pages;
+    base.ubwc.totalBytes += 4096u;
+    --g.dx;
+    full();
+    base.ubwc.pixelOffset += 4096u;
+    --g.dx;
+    full();
+    assert(mock.mdp[v0 + sm8550_dpu9::kSsppSrc0Addr] == base.iova + base.ubwc.pixelOffset);
+    const auto errors = gDpu9.ubwcErrors.totalEvents;
+    mock.mdp[data] = 1u;
+    mock.mdp[meta] = 2u;
+    --g.dx;
+    submit();
+    assert(gDpu9.ubwcErrors.totalEvents == errors + 2u);
+    assert(mock.mdp[data] == kUbwcErrClearBit && mock.mdp[meta] == kUbwcErrClearBit);
+    latch();
+    move(2020u, 1u);
+    assert(gDpu9.ubwcErrors.totalEvents == errors + 2u);
+}
+#endif
+
 int main() {
     testMappingFailure();
     for (failAlloc = 0; failAlloc < 2; ++failAlloc) {
@@ -312,10 +465,19 @@ int main() {
     assert(native_dpu_ubwc_hbb() == 15u);
     // Dual-DSI frameCounter returns lagging INTF until both advance, and 0 if INTF_2 timing is off!
     assert(ops->frameCounter(ops->context) == 41u);
+#if defined(NATIVE_DPU_HAS_WAKE_COUNTERS)
+    assert(ops->capabilities & native_dpu::kCapWakeCounters);
+    assert(native_dpu_wake_counters(ops) == (uint64_t(41) << 32 | 42u));
+    auto other = *ops;
+    assert(!native_dpu_wake_counters(&other) && !native_dpu_wake_counters(nullptr));
+#endif
     mock.mdp[sm8550_dpu9::kIntf2Base + kIntfFrameCount] = 42u;
     assert(ops->frameCounter(ops->context) == 42u);
     mock.mdp[sm8550_dpu9::kIntf2Base + 0x0000u] = 0u;
     assert(ops->frameCounter(ops->context) == 0u);
+#if defined(NATIVE_DPU_HAS_WAKE_COUNTERS)
+    assert(!native_dpu_wake_counters(ops));
+#endif
     mock.mdp[sm8550_dpu9::kIntf2Base + 0x0000u] = 1u;
     // Mainline msm_mdss_6x_setup_ubwc(): swizzle=6 | bank_spread=1<<3 | (hbb-13)=2<<4 | macrotile=1<<12
     assert(mock.mdss[kMdssUbwcStaticReg] == (6u | (1u << 3) | (2u << 4) | (1u << 12)));
@@ -541,6 +703,45 @@ int main() {
         bad.iova = bad.surface.iova = 0xfffff000u;
         rejectExtent(bad);
     }
+    // A source may exceed one SSPP when both mixers share the fetch.
+    // A 4:1 scale factor alone does not make a single-sided fetch legal.
+    const auto wideNv12 = [&](uint32_t width, uint32_t x) {
+        auto v = vid;
+        v.geom = {0, 0, width, 2880, x, 0, 1440, 720};
+        v.video = {0u, width * 2880u, width, width, width * 4320u, 709u, false, false, 0u};
+        v.surface.pages = (v.video.bytes + 4095u) / 4096u;
+        return v;
+    };
+    for (auto w : {3840u, 5120u, 5760u}) {
+        for (auto x : {0u, 804u, 1608u}) {
+            const auto v = wideNv12(w, x);
+            if (w > sm8550_dpu9::kMaxSsppLineWidth && x != 804u) {
+                rejectExtent(v);
+                continue;
+            }
+            sm8550_dpu9::rm::Plan submit{};
+            assert(ops->canScanout(ops->context, &v, 1u));
+            assert(validateAndPlan(gDpu9, &v, 1u, PlanMode::Submit, submit));
+            assert(submit.count == (x == 804u ? 2u : 1u));
+        }
+    }
+    // Clipping just a few destination pixels across the seam is insufficient.
+    rejectExtent(wideNv12(5760u, 86u));
+    // A 5118-pixel luma span on the left still needs extra filter taps.
+    const auto clipped = wideNv12(5760u, 244u);
+    auto savedPlan = gDpu9.lastPlan;
+    gDpu9.lastPlan = {};
+    gDpu9.lastPlan.count = 1;
+    auto &left = gDpu9.lastPlan.items[0];
+    left.ox0 = 244u;
+    left.ox1 = 1524u;
+    const auto fetch = qseedHorizontal(left, clipped);
+    assert(fetch.srcW == 5118u && fetch.reqW > sm8550_dpu9::kMaxSsppLineWidth);
+    sm8550_dpu9::rm::Plan reused{};
+    assert(!validateAndPlan(gDpu9, &clipped, 1u, PlanMode::Reuse, reused));
+    gDpu9.lastPlan = savedPlan;
+    rejectExtent(clipped);
+    std::puts("PASS: 3840/5120/5760 NV12 per-pipe fetch limits, seams, taps and reused plans");
     assert(ops->canScanout(ops->context, &vid, 1u));
     assert(ops->present(ops->context, &vid, 1u, false, &hint));
     assert(gDpu9.fullPrograms == 2u);
@@ -1151,6 +1352,9 @@ int main() {
         latch();
     }
     assert(native_dpu9_layer_stats[1][2] == twoBefore + 6u);
+#if defined(NATIVE_DPU_HAS_CURSOR_POSITION)
+    testCursorPosition(ops, mock, desktop, ubwcLayer);
+#endif
     // A sparse mask (layers 0, 1 and 3) counts three active layers, not four.
     desktop[3] = cursor;
     desktop[3].geom.dx = 32u;
@@ -1159,6 +1363,13 @@ int main() {
     latch();
     assert(gDpu9.lastPlan.activeMask == 0xbu);
     assert(native_dpu9_layer_stats[0][3] == 1u && native_dpu9_layer_stats[1][3] == 1u);
+#if defined(NATIVE_DPU_HAS_CURSOR_POSITION)
+    mock.mdpWrites = 0u;
+    --cursor.geom.dx;
+    assert(ops->present(ops->context, desktop, 4u, true, nullptr));
+    assert(mock.mdpWrites == 2u && mock.mdp[kCtlFlushOff] == sm8550_dpu9::rm::ctlFlushBit(5u));
+    latch();
+#endif
     desktop[3].active = false;
     assert(ops->present(ops->context, desktop, 4u, true, nullptr));
     latch();
@@ -1377,17 +1588,49 @@ int main() {
         assert(!native_adreno_ubwc_companion_ready(anchor, compPaC, total, m0, m1, m2));
         assert(!native_dpu_query_ubwc_surface(anchor, &outBytes, &outOff, &outPitch, &outFlag));
 
-        // sheng_dpu9_invalidate_layout() resets hasLayout so next fast-flip does a full program.
+        // sheng_dpu9_invalidate_layout() resets layout + cached HW-block masks so a post-sleep
+        // fast-flip reprograms LM_BLEND0/1, border color, and pipe QoS/UBWC/CSC/CP state cleanly,
+        // and clears stale CSC10/FP16/UBWC hardware blocks even when MDSS did not power-collapse.
         assert(ops->start(ops->context, 3048u, 2032u, 120u));
-        assert(ops->present(ops->context, &linear, 1u, false, nullptr));
+        assert(ops->present(ops->context, &vid, 1u, false, nullptr));
         mock.hwLatchClearAll();
         assert(ops->pollLatched(ops->context, nullptr));
-        assert(gDpu9.hasLayout);
+        assert(gDpu9.hasLayout && gDpu9.lmBlendInited && gDpu9.hasAppliedBg && gDpu9.cscPipeMask == 0x3u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppCsc10Offset] == 3u);
+        // Simulate stale FP16/UBWC state left on hardware across a non-collapse wake.
+        mock.mdp[v0 + sm8550_dpu9::kSsppFp16Rec0Offset] = 0x10u;
+        mock.mdp[v1 + sm8550_dpu9::kSsppFp16Rec0Offset] = 0x10u;
+        mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] = kUbwcStaticCtrlRgb40;
+        mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] = 256u;
+        // Simulate MMCX collapse wiping LM0/LM1 blend stages and border color to reset 0.
+        for (unsigned lm = 0; lm < 2u; ++lm) {
+            const uint32_t lb = sm8550_dpu9::lmBase(lm);
+            mock.mdp[lb + kLmBlendBase + 3u * kLmBlendStride + kLmBlendOpOffset] = 0u;
+            mock.mdp[lb + kLmBlendBase + 4u * kLmBlendStride + kLmBlendOpOffset] = 0u;
+            mock.mdp[lb + sm8550_dpu9::kLmBorderColor0] = 0xdeadbeefu;
+        }
         const auto fullBefore = gDpu9.fullPrograms;
         sheng_dpu9_invalidate_layout();
-        assert(!gDpu9.hasLayout);
+        assert(!gDpu9.hasLayout && !gDpu9.lmBlendInited && !gDpu9.hasAppliedBg &&
+               gDpu9.initedPipeMask == 0u && gDpu9.ubwcPipeMask == 0u &&
+               gDpu9.cscPipeMask == 0u && gDpu9.cpPipeMask == 0u);
         assert(ops->present(ops->context, &linear, 1u, true, nullptr));
         assert(gDpu9.fullPrograms == fullBefore + 1u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppCsc10Offset] == 0u &&
+               mock.mdp[v1 + sm8550_dpu9::kSsppCsc10Offset] == 0u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppFp16Rec0Offset] == 0u &&
+               mock.mdp[v1 + sm8550_dpu9::kSsppFp16Rec0Offset] == 0u);
+        assert(mock.mdp[v0 + sm8550_dpu9::kSsppUbwcStaticCtrl] == 0u &&
+               mock.mdp[v0 + sm8550_dpu9::kSsppSrcYstride1] == 0u);
+        for (unsigned lm = 0; lm < 2u; ++lm) {
+            const uint32_t lb = sm8550_dpu9::lmBase(lm);
+            assert(mock.mdp[lb + kLmBlendBase + 3u * kLmBlendStride + kLmBlendOpOffset] == kLmBlendOpOpaque);
+            assert(mock.mdp[lb + kLmBlendBase + 4u * kLmBlendStride + kLmBlendOpOffset] == kLmBlendOpPremul);
+            assert(mock.mdp[lb + sm8550_dpu9::kLmBorderColor0] == 0u);
+        }
+        assert(gDpu9.curLm0B3Op == kLmBlendOpOpaque && gDpu9.curLm0B4Op == kLmBlendOpPremul);
+        assert(gDpu9.curLm1B3Op == kLmBlendOpOpaque && gDpu9.curLm1B4Op == kLmBlendOpPremul);
+        assert(native_dpu9_lm1_diag[0] == kLmBlendOpOpaque && native_dpu9_lm1_diag[1] == kLmBlendOpPremul);
         mock.hwLatchClearAll();
         assert(ops->pollLatched(ops->context, nullptr));
         mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;

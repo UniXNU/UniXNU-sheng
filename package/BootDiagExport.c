@@ -1381,6 +1381,7 @@ extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
 extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
@@ -1483,6 +1484,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
         "[dpu9 hw] split=%u boot_lm=%x/%x boot_b3=%x/%x boot_v1x=%u boot_ctl=%x/%x ctl=%x/%x am=%x pm=%x b3=%x b4=%x v0fmt=%x v0op=%x\n";
       const volatile uint32_t *v = native_dpu9_live_diag;
       DD_PUT(f_live, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
+    if (&native_dpu9_video_stats) {
+      static const char f_video[] BL_DC_STR =
+        "[dpu9 video] armed=%u done=%u exit=%u skew=%u wait_left=%u wait_right=%u catchup=%u unavailable=%u reset=%u wait_both=%u periods=%u/%u/%u/%u superseded=%u\n";
+      uint32_t v[15];
+      for (unsigned i = 0; i < 15; ++i)
+        v[i] = __atomic_load_n(&native_dpu9_video_stats[i], __ATOMIC_RELAXED);
+      DD_PUT(f_video, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
     }
     if (&native_dpu9_layer_stats) {
       static const char f_layers[] BL_DC_STR =
