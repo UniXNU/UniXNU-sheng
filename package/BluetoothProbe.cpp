@@ -364,8 +364,9 @@ int loopbackCheck() {
     e=stopEngine();if(e)return e;
     return prepareEngine();
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(QBT_STYLUS_ADV_API) && QBT_STYLUS_ADV_API >= 1
+#define SHENG_STYLUS_ADV_ENABLED 1
 extern "C" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) __attribute__((weak_import));
-#if defined(QBT_STYLUS_ADV_API) && QBT_STYLUS_ADV_API >= 1
 static const qbt_stylus_adv_profile kShengStylusAdvProfiles[] = {
     /* [0] Xiaomi Focus Pen (M80p & Pro revisions) — matched by raw name prefix or docked MAC */
     {
@@ -419,9 +420,10 @@ int powerOn() {
     }
     e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;
     // qbt_boot clears board registrations on every controller startup.
-#if defined(QBT_STYLUS_ADV_API) && QBT_STYLUS_ADV_API >= 1
+#ifdef SHENG_STYLUS_ADV_ENABLED
     unsigned penAdvMode = 0;
-    if (!e && PE_parse_boot_argn("touch-pen", &penAdvMode, sizeof(penAdvMode)) && penAdvMode >= 1u) {
+    if (!e && PE_parse_boot_argn("touch-pen", &penAdvMode, sizeof(penAdvMode)) &&
+        penAdvMode >= 1u && penAdvMode <= 6u) {
         qbt_set_stylus_adv_config(bt.core, kShengStylusAdvProfiles,
                                   (unsigned)(sizeof(kShengStylusAdvProfiles) / sizeof(kShengStylusAdvProfiles[0])),
                                   shengStylusAdvTarget, nullptr);
