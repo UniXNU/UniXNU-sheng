@@ -72,7 +72,8 @@ object PageRenderer {
                 drawTable(tb, canvas)
                 if (sel.tableIDs.contains(tb.id)) drawSelection(tb.frame(), tb.locked, canvas)
             }
-            for (st in page.strokes) if (st.toolKind == "highlighter" && matches(st.layerID)) {
+            // Highlighters underneath pen ink (both Chisel and Round tips)
+            for (st in page.strokes) if ((st.toolKind == "highlighter" || st.toolKind == "highlighter_round") && matches(st.layerID)) {
                 val dim = isDimmedForAudio(st, sel.audioReplayTime)
                 drawStroke(st, canvas, dim)
                 if (sel.strokeIDs.contains(st.id)) drawSelection(st.boundingBox(), st.locked, canvas)
@@ -81,7 +82,8 @@ object PageRenderer {
                 drawShape(sh, canvas)
                 if (sel.shapeIDs.contains(sh.id)) drawSelection(sh.boundingBox(), sh.locked, canvas)
             }
-            for (st in page.strokes) if (st.toolKind != "highlighter" && matches(st.layerID)) {
+            // Pen & Graphite Pencil strokes
+            for (st in page.strokes) if (st.toolKind != "highlighter" && st.toolKind != "highlighter_round" && st.toolKind != "tape" && matches(st.layerID)) {
                 val dim = isDimmedForAudio(st, sel.audioReplayTime)
                 drawStroke(st, canvas, dim)
                 if (sel.strokeIDs.contains(st.id)) drawSelection(st.boundingBox(), st.locked, canvas)
@@ -93,6 +95,11 @@ object PageRenderer {
             for (box in page.textBoxes) if (matches(box.layerID)) {
                 drawTextBox(box, canvas)
                 if (sel.textIDs.contains(box.id)) drawSelection(box.frame(), box.locked, canvas)
+            }
+            // Study Tape sits on top to mask answers/text until tapped to peek!
+            for (st in page.strokes) if (st.toolKind == "tape" && matches(st.layerID)) {
+                drawStroke(st, canvas, false)
+                if (sel.strokeIDs.contains(st.id)) drawSelection(st.boundingBox(), st.locked, canvas)
             }
         }
     }
@@ -319,37 +326,75 @@ object PageRenderer {
 
     fun drawStroke(stroke: InkStroke, canvas: Canvas, dimmed: Boolean = false) {
         if (stroke.points.isEmpty()) return
-        val isHi = stroke.toolKind == "highlighter"
+        val isChiselHi = stroke.toolKind == "highlighter"
+        val isRoundHi = stroke.toolKind == "highlighter_round"
+        val isHi = isChiselHi || isRoundHi
         val isFountain = stroke.toolKind == "fountain"
+        val isPencil = stroke.toolKind == "pencil"
+        val isFeltTip = stroke.toolKind == "felttip"
+        val isTape = stroke.toolKind == "tape"
         val alphaScale = if (dimmed) 0.18f else 1.0f
 
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeJoin = Paint.Join.ROUND
-            strokeCap = if (isHi) Paint.Cap.SQUARE else Paint.Cap.ROUND
+            strokeCap = when {
+                isChiselHi || isTape -> Paint.Cap.SQUARE
+                else -> Paint.Cap.ROUND
+            }
             color = stroke.colorInt
-            alpha = if (isHi) (90 * alphaScale).toInt() else (255 * alphaScale).toInt()
+            alpha = when {
+                isTape -> if (stroke.revealed) 46 else 245
+                isHi -> (92 * alphaScale).toInt()
+                isPencil -> (165 * alphaScale).toInt()
+                else -> (255 * alphaScale).toInt()
+            }
         }
 
         if (stroke.points.size == 1) {
             val pt = stroke.points[0]
             p.style = Paint.Style.FILL
-            val r = max(1f, stroke.width * (if (isFountain) max(0.35f, pt.pressure) else 1f) * 0.5f)
+            val r = max(1f, stroke.width * (if (isFountain || isPencil) max(0.35f, pt.pressure) else 1f) * 0.5f)
             canvas.drawCircle(pt.x, pt.y, r, p)
             return
         }
 
-        if (isFountain) {
+        if (isTape) {
+            p.strokeWidth = max(18f, stroke.width)
+            val path = Path()
+            path.moveTo(stroke.points[0].x, stroke.points[0].y)
+            for (i in 1 until stroke.points.size) path.lineTo(stroke.points[i].x, stroke.points[i].y)
+            canvas.drawPath(path, p)
+            // Subtle white dashed stripe along tape center so it looks like masking study tape
+            val stripe = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.6f
+                color = if (stroke.revealed) stroke.colorInt else Color.argb(120, 255, 255, 255)
+                pathEffect = DashPathEffect(floatArrayOf(8f, 8f), 0f)
+            }
+            canvas.drawPath(path, stripe)
+            return
+        }
+
+        if (isFountain || isPencil) {
             var prevMidX = stroke.points[0].x
             var prevMidY = stroke.points[0].y
             val seg = Path()
+            if (isPencil) {
+                p.pathEffect = DashPathEffect(floatArrayOf(3.2f, 1.1f), 0f)
+            }
             for (i in 1 until stroke.points.size) {
                 val p0 = stroke.points[i - 1]
                 val p1 = stroke.points[i]
                 val midX = (p0.x + p1.x) * 0.5f
                 val midY = (p0.y + p1.y) * 0.5f
                 val avgP = max(0.18f, min(1.0f, (p0.pressure + p1.pressure) * 0.5f))
-                p.strokeWidth = max(0.8f, stroke.width * (0.32f + 1.15f * avgP))
+                if (isPencil) {
+                    p.strokeWidth = max(1.1f, stroke.width * (0.65f + 0.55f * avgP))
+                    p.alpha = ((95 + 115 * avgP) * alphaScale).toInt().coerceIn(20, 225)
+                } else {
+                    p.strokeWidth = max(0.8f, stroke.width * (0.32f + 1.15f * avgP))
+                }
                 seg.reset()
                 seg.moveTo(prevMidX, prevMidY)
                 seg.quadTo(p0.x, p0.y, midX, midY)
@@ -357,7 +402,7 @@ object PageRenderer {
                 prevMidX = midX; prevMidY = midY
             }
         } else {
-            p.strokeWidth = stroke.width
+            p.strokeWidth = if (isFeltTip) stroke.width * 1.18f else stroke.width
             val path = Path()
             path.moveTo(stroke.points[0].x, stroke.points[0].y)
             for (i in 1 until stroke.points.size - 1) {
@@ -369,6 +414,82 @@ object PageRenderer {
             path.lineTo(last.x, last.y)
             canvas.drawPath(path, p)
         }
+    }
+
+    /// Renders an interactive translucent graduated ruler (Screenshot 4) with tick marks & degree dial.
+    fun drawRuler(canvas: Canvas, cx: Float, cy: Float, angleDeg: Float, length: Float, thickness: Float) {
+        canvas.save()
+        canvas.translate(cx, cy)
+        canvas.rotate(angleDeg)
+
+        val halfL = length * 0.5f
+        val halfT = thickness * 0.5f
+        val rect = RectF(-halfL, -halfT, halfL, halfT)
+
+        val bodyP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(205, 245, 247, 250)
+        }
+        val borderP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(145, 71, 85, 105)
+            strokeWidth = 1.6f
+        }
+        val tickP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(195, 30, 41, 59)
+            strokeWidth = 1.4f
+        }
+        val numP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(215, 30, 41, 59)
+            textSize = 15f
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        canvas.drawRect(rect, bodyP)
+        canvas.drawRect(rect, borderP)
+
+        // Graduated ticks along top & bottom edges (1 unit = 96px, 8 subdivisions per unit)
+        val subStep = 12f
+        val totalSubs = (halfL / subStep).toInt()
+        for (i in -totalSubs..totalSubs) {
+            val x = i * subStep
+            val isMajor = (i % 8 == 0)
+            val isHalf = (i % 4 == 0)
+            val tickLen = when {
+                isMajor -> 22f
+                isHalf -> 15f
+                else -> 9f
+            }
+            // Top edge ticks
+            canvas.drawLine(x, -halfT, x, -halfT + tickLen, tickP)
+            // Bottom edge ticks
+            canvas.drawLine(x, halfT, x, halfT - tickLen, tickP)
+            if (isMajor && i != 0) {
+                val unitLabel = abs(i / 8).toString()
+                canvas.drawText(unitLabel, x, -halfT + 38f, numP)
+                canvas.save()
+                canvas.rotate(180f, x, halfT - 30f)
+                canvas.drawText(unitLabel, x, halfT - 25f, numP)
+                canvas.restore()
+            }
+        }
+
+        // Center Angle Dial Ring & Degree Text (e.g. "0°", "45°")
+        val dialP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.argb(145, 100, 116, 139)
+            strokeWidth = 4f
+            pathEffect = DashPathEffect(floatArrayOf(4f, 10f), 0f)
+        }
+        canvas.drawCircle(0f, 0f, min(halfT * 0.62f, 36f), dialP)
+        val normAngle = ((angleDeg % 360f) + 360f) % 360f
+        val dispAngle = if (normAngle > 180f) normAngle - 360f else normAngle
+        numP.textSize = 18f
+        canvas.drawText("${dispAngle.roundToInt()}°", 0f, 6f, numP)
+
+        canvas.restore()
     }
 
     fun drawShape(sh: NoteShape, canvas: Canvas) {
