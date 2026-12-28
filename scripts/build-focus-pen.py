@@ -363,8 +363,27 @@ def main():
         'done\n'
         'exit 0\n'
     )
+    restore_lock_cmd = (
+        'if security authorizationdb read system.login.screensaver 2>/dev/null | '
+        'grep -q "org.unixnu.sheng-fingerprint.unlock"; then\n'
+        '  security authorizationdb write system.login.screensaver <<\'PLIST\' >/dev/null 2>&1 || true\n'
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0"><dict>\n'
+        '<key>class</key><string>rule</string>\n'
+        '<key>comment</key><string>The owner or any administrator can unlock the screensaver.</string>\n'
+        '<key>rule</key><array><string>use-login-window-ui</string></array>\n'
+        '<key>version</key><integer>1</integer>\n'
+        '</dict></plist>\n'
+        'PLIST\n'
+        '  rm -f /var/db/sheng-fp/screensaver_enabled /var/db/sheng-fp/screensaver-original.plist\n'
+        'fi\n'
+        'if [ -f /Library/LaunchDaemons/org.unixnu.sheng-fingerprint.plist ]; then\n'
+        '  launchctl bootout system/org.unixnu.sheng-fingerprint >/dev/null 2>&1 || true\n'
+        'fi\n'
+    )
     lsreg_daemon = dict(Label='org.unixnu.lsregister-extensions', RunAtLoad=True,
-                        ProgramArguments=['/bin/sh', '-c', 'sleep 4\n' + lsreg_cmd])
+                        ProgramArguments=['/bin/sh', '-c', 'sleep 4\n' + restore_lock_cmd + lsreg_cmd])
     lsreg_agent = dict(Label='org.unixnu.lsregister-extensions.agent', RunAtLoad=True,
                        LimitLoadToSessionType='Aqua',
                        ProgramArguments=['/bin/sh', '-c', 'sleep 2\n' + lsreg_cmd])
