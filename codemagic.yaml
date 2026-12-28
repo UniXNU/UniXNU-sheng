@@ -96,7 +96,21 @@ workflows:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang python@3.14
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd glslang python@3.14
+          # Homebrew on this image rejects the blacktop/tap/ipsw cask
+          # ("invalid 'zap' stanza"), so fetch the prebuilt arm64 release binary instead.
+          IPSW_VERSION="3.1.763"
+          mkdir -p "$HOME/.local/bin" /tmp/ipsw-dl
+          curl -fsSL --retry 3 --retry-delay 5 \
+            "https://github.com/blacktop/ipsw/releases/download/v${IPSW_VERSION}/ipsw_${IPSW_VERSION}_macOS_arm64.tar.gz" \
+            -o /tmp/ipsw.tar.gz
+          tar -xzf /tmp/ipsw.tar.gz -C /tmp/ipsw-dl
+          IPSW_BIN="$(find /tmp/ipsw-dl -type f -name ipsw | head -n 1)"
+          [ -n "$IPSW_BIN" ] || { echo "ipsw binary not found in release archive" >&2; ls -laR /tmp/ipsw-dl >&2; exit 1; }
+          install -m 0755 "$IPSW_BIN" "$HOME/.local/bin/ipsw"
+          echo "export PATH=\"$HOME/.local/bin:\$PATH\"" >> "$CM_ENV"
+          export PATH="$HOME/.local/bin:$PATH"
+          ipsw version
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
           BISON_PREFIX=$(brew --prefix bison)
