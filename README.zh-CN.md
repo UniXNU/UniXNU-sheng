@@ -46,9 +46,8 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng)。**必须**�
 - **Seed (可选)**：输入 `unique_chip_id` 或 Secret `UNIXNU_UNIQUE_CHIP_ID` (8 位十六进制，默认 `00000001`)。首次初始化 Data (`aks-data-identity=2`) 会为每台设备生成独立 AKS 身份，日常启动/升级默认 `aks-data-identity=1` 以保留现有钥匙串与 Apple ID 登录；自定义 Seed 同时分配独立 Wi-Fi/蓝牙 MAC。
 - **Data 大小 (`data_size_gib`)**：默认 `210` GiB (iPadOS 27 为 `215` GiB)。双系统或分区小于 210 GiB 时按需填写 (仅 `init_data=true` 时生效)。
 
-### 3. 可选专有文件 (指纹 / Apple Music)
+### 3. 可选专有文件 (Apple Music)
 
-- **指纹 TA (可选)**：从本机 `sheng` 固件提取校验匹配的 `fpcsheng.mbn` + `keymint.mbn` (`firmware/fingerprint/manifest.json`)，放入 `.cache/firmware/qcom/sm8550/sheng/` (本地构建) 或平板 `/private/var/ngpu/firmware/qcom/sm8550/sheng/`，重启后在 `Xiaomi Fingerprint.app` 录入。
 - **Apple Music FairPlay (可选)**：默认通过 `MusicBridge` (EME) 播放。如需原生 FairPlay，从 `arm64-v8a` Android 版 Apple Music APK 提取 `libCoreFP.so`、`libFPDIFor3P.so`、`libCoreADI.so`、`libCoreLSKD.so`、`libstoreapi.so` 到平板 `/private/var/db/unixnu-corefp/lib/` 并重载 `org.unixnu.corefp-helper`。
 
 ### 4. 下载 Apple 官方固件并构建根镜像 (首次安装)
