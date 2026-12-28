@@ -1309,6 +1309,10 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
   { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
+  { uint32_t sleepOff = 0; if (PE_parse_boot_argn("wifi-sleep-off", &sleepOff, sizeof sleepOff)) {
+      if (sleepOff > 2u) sleepOff = 2u;
+      __atomic_store_n(&sheng_wifi_sleep_off_enabled, sleepOff, __ATOMIC_RELEASE);
+    } }
 #if SHENG_WIFI_ETHERNET
   (void)if_event_stub;
   // ShengEthernet starts with the late probes, long before the module's firmware is up; it is waited for a little all the same.
