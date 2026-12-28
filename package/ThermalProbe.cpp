@@ -227,7 +227,7 @@ void samplerThread(void *, wait_result_t) {
         const uint32_t period = thermal_sampler_period_ms(gPeriodMs, sleeping, panelOff);
         if (period == 0u) {
             wasSleeping = true;
-            IOSleep(100);
+            IOSleep(500);
             continue;
         }
         if (wasSleeping) {

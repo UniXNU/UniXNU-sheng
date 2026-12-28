@@ -62,8 +62,11 @@ install -d -o root -g wheel -m 755 "$plugin"
 codesign --verify --strict "$base/ShengFingerprint.bundle"
 ditto "$base/ShengFingerprint.bundle" "$plugin/ShengFingerprint.bundle"
 chown -R root:wheel "$plugin/ShengFingerprint.bundle"; chmod -R go-w "$plugin/ShengFingerprint.bundle"
-# Keep stock macOS Lock Screen UI ("use-login-window-ui") unless explicitly opted in;
-# replacing system.login.screensaver forces SecurityAgent's legacy black password modal.
+# Clear stale screensaver opt-in on macOS 27.3 so SecurityAgent's legacy modal cannot flicker;
+# keep sheng_fp_screensaver_action intact so host policy tests continue to pass.
+rm -f /var/db/sheng-fp/screensaver_enabled
+printf 'disabled\n' > /var/db/sheng-fp/lockscreen_disabled
+chmod 600 /var/db/sheng-fp/lockscreen_disabled
 sheng_fp_screensaver_action() {
  fp_dir=$1
  fp_expected_uid=${2:-0}

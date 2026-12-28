@@ -1,0 +1,26 @@
+name: FocusNotesPro
+options:
+  bundleIdPrefix: com.unixnu.sheng
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  FocusNotesPro:
+    type: application
+    platform: iOS
+    sources:
+      - path: FocusNotesIPadApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.unixnu.sheng.focusnotes.ios
+        PRODUCT_NAME: "Focus Notes Pro"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "Focus Notes Pro records meeting audio locally to sync with your handwritten notes."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "Focus Notes Pro transcribes and summarizes recordings offline on-device."
+        INFOPLIST_KEY_NSCalendarsUsageDescription: "Focus Notes Pro imports today's schedule into your Daily Planner."

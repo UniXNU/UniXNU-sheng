@@ -33,6 +33,7 @@ extern "C" {
 #define QSH_MSGID_SUID_EVENT            768u
 #define QSH_MSGID_STD_SENSOR_CFG        513u
 #define QSH_MSGID_STD_ON_CHANGE_CFG     514u
+#define QSH_MSGID_DEVICE_ORIENT_EVENT   776u
 #define QSH_MSGID_STD_SENSOR_EVENT      1025u
 
 #define QSH_CLIENT_PROC_SSC             0u
@@ -105,6 +106,34 @@ static inline int qsh_f32_bits_to_millilux(uint32_t bits, uint32_t *out_mlux)
     }
     if (mlux > SHENG_ALS_MAX_MILLILUX) mlux = SHENG_ALS_MAX_MILLILUX;
     *out_mlux = (uint32_t)mlux;
+    return 1;
+}
+
+/* Convert signed IEEE-754 binary32 bits to signed milli-units (e.g. m/s^2 -> milli-m/s^2) without FP instructions.
+ * Clamps to [-100000, 100000]. Returns 1 on valid finite input, 0 on NaN/Inf. */
+static inline int qsh_f32_bits_to_milli(uint32_t bits, int32_t *out_milli)
+{
+    const uint32_t sign = bits >> 31;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    const uint32_t frac = bits & 0x7FFFFFu;
+    if (!out_milli) return 0;
+    if (exp == 0xFFu) return 0;
+    if (exp == 0u) { *out_milli = 0; return 1; }
+    const int e = (int)exp - 127;
+    if (e < -10) { *out_milli = 0; return 1; }
+    if (e >= 7) { *out_milli = sign ? -100000 : 100000; return 1; }
+    uint64_t sig = (uint64_t)(0x800000u | frac) * 1000ull;
+    const int shift = e - 23;
+    uint64_t mag;
+    if (shift >= 0) {
+        mag = sig << (unsigned)shift;
+    } else {
+        const unsigned rs = (unsigned)(-shift);
+        if (rs >= 64u) mag = 0u;
+        else mag = (sig + (1ull << (rs - 1u))) >> rs;
+    }
+    if (mag > 100000ull) mag = 100000ull;
+    *out_milli = sign ? -(int32_t)mag : (int32_t)mag;
     return 1;
 }
 
@@ -291,6 +320,8 @@ typedef struct {
     uint8_t  ev_pay[8][16];
     uint32_t last_msg_id;
     uint32_t error_code;
+    int has_orient_event;
+    int32_t orient_state;
 } QshEventParsed;
 
 static inline int qsh_pb_parse_suid_msg(qshpb_reader *r, QshSuid *out)
@@ -390,6 +421,21 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         out->error_code = (uint32_t)code;
                     } else {
                         if (qshpb_skip(&er, erw) != QSHPB_OK) return -1;
+                    }
+                }
+                if (rc != QSHPB_END) return -1;
+            } else if (msg_id == QSH_MSGID_DEVICE_ORIENT_EVENT && pay && plen > 0u) {
+                qshpb_reader ordr;
+                qshpb_reader_init(&ordr, pay, plen);
+                uint32_t of = 0, ow = 0;
+                while ((rc = qshpb_next_field(&ordr, &of, &ow)) == QSHPB_OK) {
+                    if (of == 1u && ow == QSHPB_WT_VARINT) {
+                        uint64_t sv = 0;
+                        if (qshpb_get_uint64(&ordr, ow, &sv) != QSHPB_OK) return -1;
+                        out->orient_state = (int32_t)sv;
+                        out->has_orient_event = 1;
+                    } else {
+                        if (qshpb_skip(&ordr, ow) != QSHPB_OK) return -1;
                     }
                 }
                 if (rc != QSHPB_END) return -1;

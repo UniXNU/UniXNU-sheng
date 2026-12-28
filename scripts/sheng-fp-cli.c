@@ -752,29 +752,50 @@ static int cmd_identify(int fd, unsigned timeout_ms, const char *db_path)
     }
     printf("Touch the side fingerprint sensor to verify (timeout %u ms)...\n", timeout_ms);
     fflush(stdout);
-    int cap = wait_finger_down_and_capture(fd, timeout_ms, 0);
-    if (cap != 0) {
-        printf("No finger captured (rc=%d).\n", cap);
-        return 1;
-    }
-    if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0) {
-        fprintf(stderr, "identify io error\n");
-        return 1;
-    }
-    uint32_t matched = sheng_fp_get_le32(buf + 0x30);
-    uint32_t fid = sheng_fp_get_le32(buf + 0x38);
-    if (st == 0 && matched == 1) {
-        printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
-        /* Trigger adaptive template update if TA requests it */
-        int32_t ust = -1;
-        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
-            ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
-            (void)save_encrypted_db(fd, db_path);
+    uint64_t deadline = monotonic_ms() + timeout_ms;
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        if (attempt > 0u) {
+            if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_BEGIN_IDENTIFY, buf, sizeof(buf), &st) != 0 || st != 0) {
+                fprintf(stderr, "begin_identify failed: ta_status=%d (0x%x)\n", st, (uint32_t)st);
+                return 1;
+            }
         }
-        return 0;
+        int cap = 1;
+        for (;;) {
+            uint64_t now = monotonic_ms();
+            if (now >= deadline) break;
+            cap = wait_finger_down_and_capture(fd, (unsigned)(deadline - now), 0);
+            if (cap != 2) break;
+            usleep(120000);
+        }
+        if (cap != 0) {
+            printf("No finger captured (rc=%d).\n", cap);
+            return 1;
+        }
+        if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY, buf, sizeof(buf), &st) != 0) {
+            fprintf(stderr, "identify io error\n");
+            return 1;
+        }
+        uint32_t matched = sheng_fp_get_le32(buf + 0x30);
+        uint32_t fid = sheng_fp_get_le32(buf + 0x38);
+        if (st == 0 && matched == 1) {
+            printf("MATCH! fid=%u (0x%08x)\n", fid, fid);
+            /* Trigger adaptive template update if TA requests it */
+            int32_t ust = -1;
+            if (ta_cmd(fd, SHENG_FP_TA_TARGET_BIO, SHENG_FP_TA_BIO_IDENTIFY_UPDATE, buf, sizeof(buf), &ust) == 0 &&
+                ust == 0 && sheng_fp_get_le32(buf + 0x10) == 1) {
+                (void)save_encrypted_db(fd, db_path);
+            }
+            return 0;
+        }
+        printf("NO MATCH (attempt %u/3, ta_status=%d, matched=%u, fid=%u)\n", attempt + 1u, st, matched, fid);
+        if (attempt + 1u < 3u && monotonic_ms() < deadline) {
+            (void)wait_finger_up(fd, 2000u);
+            usleep(120000);
+        } else {
+            dump_words(buf, sizeof(buf), 0x40);
+        }
     }
-    printf("NO MATCH (ta_status=%d, matched=%u, fid=%u)\n", st, matched, fid);
-    dump_words(buf, sizeof(buf), 0x40);
     return 1;
 }
 

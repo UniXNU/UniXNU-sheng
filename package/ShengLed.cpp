@@ -18,7 +18,7 @@
 #include "ShengPowerPolicy.h"
 
 extern "C" {
-extern volatile uint32_t sheng_audio_mic_active __attribute__((weak_import));
+extern volatile uint32_t sheng_camera_active __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 // [0] stage (1 probing, 2 ready, -1 map failed, -2 verify refused, -3 thread failed)
 // [1] probe rc (0 ok, 1..10 refusal code from sheng_led_probe_ids)
@@ -26,7 +26,7 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 // [3] TRILED apid | type<<16 | subtype<<24
 // [4] current state (0 off, 1 on)
 // [5] apply count, [6] apply error count
-// [7] last desired (mode<<8 | mic<<4 | sleep<<2 | wantOn)
+// [7] last desired (mode<<8 | camera<<4 | sleep<<2 | wantOn)
 volatile int32_t native_led_stats[8];
 }
 
@@ -58,9 +58,9 @@ volatile uint32_t gDoneSeq;
 volatile uint32_t gLocalSleeping;
 int gWakeEvent;
 
-uint32_t readMicActive()
+uint32_t readCameraActive()
 {
-    return &sheng_audio_mic_active ? __atomic_load_n(&sheng_audio_mic_active, __ATOMIC_ACQUIRE) : 0u;
+    return &sheng_camera_active ? __atomic_load_n(&sheng_camera_active, __ATOMIC_ACQUIRE) : 0u;
 }
 
 uint32_t readSleeping()
@@ -187,10 +187,10 @@ void ledThread(void *, wait_result_t)
 #endif
         const uint32_t seq = __atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE);
         const uint32_t mode = sheng_power_read_led_mode();
-        const uint32_t mic = readMicActive();
+        const uint32_t camera = readCameraActive();
         const uint32_t sleeping = readSleeping();
-        const bool wantOn = sheng_led_should_light(mode, mic, sleeping);
-        native_led_stats[7] = (int32_t)(((mode & 0xfu) << 8) | ((mic ? 1u : 0u) << 4) |
+        const bool wantOn = sheng_led_should_light(mode, camera, sleeping);
+        native_led_stats[7] = (int32_t)(((mode & 0xfu) << 8) | ((camera ? 1u : 0u) << 4) |
                                         ((sleeping ? 1u : 0u) << 2) | (wantOn ? 1u : 0u));
 
         if (!haveState || wantOn != currentOn) {

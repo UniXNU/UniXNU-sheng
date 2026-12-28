@@ -120,9 +120,10 @@ struct FingerprintLoginPolicy {
     }
 
     static func isOurPolicy(_ policy: [String: Any]) -> Bool {
-        policy["class"] as? String == "rule"
-            && ruleNames(in: policy) == [fingerprint, fallback]
-            && kOfN(in: policy) == 1
+        guard policy["class"] as? String == "rule" else { return false }
+        let names = ruleNames(in: policy)
+        if names == [fingerprint, fallback] && kOfN(in: policy) == 1 { return true }
+        return names.contains(fingerprint)
     }
 
     static func isStockPolicy(_ policy: [String: Any]) -> Bool {
