@@ -556,17 +556,22 @@ class AppleSmartBattery : public IOPMPowerSource {
 
         ShengCtOutput out = {};
         sheng_ct_step(&chargeThermal, &in, &out);
-        if (out.write_due) {
+        const uint32_t speedCapUa = externalConnected
+            ? sheng_charge_speed_cap_ua(sheng_power_read_charge_speed())
+            : SHENG_CT_FCC_DEFAULT_UA;
+        const uint32_t effFccUa = out.fcc_ua < speedCapUa ? out.fcc_ua : speedCapUa;
+        const uint32_t effFccMa = effFccUa / 1000u;
+        const bool speedChanged = externalConnected && (effFccMa != lastCtFccMa);
+        if (out.write_due || speedChanged) {
             sheng_battmgr_set_thermal_level(&bm, (int)out.thermal_level);
-            sheng_battmgr_set_fcc_ua(&bm, out.fcc_ua);
-            const uint32_t fccMa = out.fcc_ua / 1000u;
-            if (out.profile != lastCtProfile || out.thermal_level != lastCtLevel || fccMa != lastCtFccMa) {
+            sheng_battmgr_set_fcc_ua(&bm, effFccUa);
+            if (out.profile != lastCtProfile || out.thermal_level != lastCtLevel || effFccMa != lastCtFccMa) {
                 lastCtProfile = out.profile;
                 lastCtLevel = out.thermal_level;
-                lastCtFccMa = fccMa;
+                lastCtFccMa = effFccMa;
                 IOLog("sheng battery: charge-thermal prof=%u v=%d lvl=%u fcc=%umA jeita=%u fb=%u\n",
                       (unsigned)out.profile, (int)out.virtual_mc, (unsigned)out.thermal_level,
-                      (unsigned)fccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
+                      (unsigned)effFccMa, (unsigned)out.jeita_tier, (unsigned)out.sensor_fallback);
             }
         }
         recordChargeThermalStats();
@@ -1163,6 +1168,9 @@ class AppleSmartBattery : public IOPMPowerSource {
         if (self->wasUp) {
             if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
             self->syncChargeLimit();
+            if (self->chargeThermalEnabled && self->lastExternal == 1 && !self->systemSleeping) {
+                self->stepChargeThermal(true);
+            }
             self->pump();
         }
         for (;;) {

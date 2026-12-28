@@ -276,6 +276,41 @@ def main():
     )
     (cam_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(cam_info))
 
+    # Build Xiaomi HyperOS-style root power/charging daemon + Xiaomi Battery.app menu bar & dashboard.
+    pwr_daemon_src = ROOT / 'scripts/battery/ShengPowerDaemon.swift'
+    pwr_daemon_bin = bin_dir / 'sheng-power-daemon'
+    with tempfile.TemporaryDirectory(prefix='sheng-pwr-daemon-') as pwr_tmp:
+        pwr_main = Path(pwr_tmp) / 'main.swift'
+        shutil.copy2(pwr_daemon_src, pwr_main)
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
+            '-framework', 'Foundation', pwr_main, '-o', pwr_daemon_bin)
+
+    bat_source = ROOT / 'scripts/battery/XiaomiBatteryApp.swift'
+    bat_icon_script = ROOT / 'scripts/battery/draw-icon.swift'
+    bat_app = out / 'Applications/Xiaomi Battery.app'
+    bat_bin = bat_app / 'Contents/MacOS'
+    bat_bin.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='sheng-battery-app-') as bat_tmp:
+        bat_main = Path(bat_tmp) / 'main.swift'
+        shutil.copy2(bat_source, bat_main)
+        run('xcrun', '--sdk', 'macosx', 'swiftc', '-swift-version', '5', '-O', '-target', 'arm64-apple-macos13.0',
+            '-framework', 'AppKit', '-framework', 'Foundation', bat_main, '-o', bat_bin / 'XiaomiBattery')
+    build_icns(bat_icon_script, bat_app / 'Contents/Resources/AppIcon.icns')
+    bat_info = dict(
+        CFBundleIdentifier='org.unixnu.xiaomi-battery',
+        CFBundleName='Xiaomi Battery',
+        CFBundleDisplayName='Xiaomi Battery',
+        CFBundleExecutable='XiaomiBattery',
+        CFBundleIconFile='AppIcon',
+        CFBundlePackageType='APPL',
+        CFBundleVersion='1',
+        CFBundleShortVersionString='1.0',
+        LSMinimumSystemVersion='13.0',
+        LSUIElement=True,
+        NSHighResolutionCapable=True,
+    )
+    (bat_app / 'Contents/Info.plist').write_bytes(plistlib.dumps(bat_info))
+
     # Native clients require system Bluetooth permissions, qualified on the target separately.
     # No platform-application, task-port, keychain, HCI or sandbox-bypass entitlement.
     pagesize = os.environ.get('UNIXNU_PAGE_SIZE', '16384')
@@ -283,6 +318,8 @@ def main():
         raise SystemExit(f'UNIXNU_PAGE_SIZE must be 4096 or 16384, got {pagesize!r}')
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--identifier', 'org.unixnu.focus-pen', pressure)
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', 'org.unixnu.sheng-power', pwr_daemon_bin)
     if appex is not None:
         run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
             '--identifier', 'org.unixnu.xiaomi-pen-status.live-activity', appex)
@@ -293,18 +330,25 @@ def main():
     cam_entitlements = ROOT / 'scripts/camera/camera.entitlements'
     run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
         '--identifier', 'org.unixnu.camera', '--entitlements', cam_entitlements, cam_app)
-    verify_targets = [pressure, app, kb_app, cam_app] + ([appex] if appex is not None else [])
+    run('codesign', '--force', '--sign', '-', '--pagesize', pagesize,
+        '--identifier', 'org.unixnu.xiaomi-battery', bat_app)
+    verify_targets = [pressure, pwr_daemon_bin, app, kb_app, cam_app, bat_app] + ([appex] if appex is not None else [])
     for target in verify_targets:
         run('codesign', '--verify', '--strict', target)
 
     daemon = dict(Label='org.unixnu.focus-pen', RunAtLoad=True, KeepAlive=True, ThrottleInterval=30,
                   ProgramArguments=['/private/var/ngpu/bin/unixnu-focus-pen'])
+    pwr_daemon = dict(Label='org.unixnu.sheng-power', RunAtLoad=True, KeepAlive=True, ThrottleInterval=15,
+                      ProgramArguments=['/private/var/ngpu/bin/sheng-power-daemon'])
     agent = dict(Label='org.unixnu.xiaomi-pen-status', RunAtLoad=True, ThrottleInterval=30,
                  LimitLoadToSessionType='Aqua',
                  ProgramArguments=['/Applications/Xiaomi Pen.app/Contents/MacOS/xiaomi-pen-status', '--menu'])
     kb_agent = dict(Label='org.unixnu.touch-keyboard', RunAtLoad=True, ThrottleInterval=30,
                     LimitLoadToSessionType='Aqua',
                     ProgramArguments=['/Applications/Touch Keyboard.app/Contents/MacOS/TouchKeyboard'])
+    bat_agent = dict(Label='org.unixnu.xiaomi-battery', RunAtLoad=True, ThrottleInterval=30,
+                     LimitLoadToSessionType='Aqua',
+                     ProgramArguments=['/Applications/Xiaomi Battery.app/Contents/MacOS/XiaomiBattery', '--menu'])
     lsreg_cmd = (
         'LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/'
         'LaunchServices.framework/Support/lsregister\n'
@@ -325,18 +369,21 @@ def main():
                        LimitLoadToSessionType='Aqua',
                        ProgramArguments=['/bin/sh', '-c', 'sleep 2\n' + lsreg_cmd])
     (daemons / 'org.unixnu.focus-pen.plist').write_bytes(plistlib.dumps(daemon))
+    (daemons / 'org.unixnu.sheng-power.plist').write_bytes(plistlib.dumps(pwr_daemon))
     (daemons / 'org.unixnu.lsregister-extensions.plist').write_bytes(plistlib.dumps(lsreg_daemon))
     (agents / 'org.unixnu.xiaomi-pen-status.plist').write_bytes(plistlib.dumps(agent))
     (agents / 'org.unixnu.touch-keyboard.plist').write_bytes(plistlib.dumps(kb_agent))
+    (agents / 'org.unixnu.xiaomi-battery.plist').write_bytes(plistlib.dumps(bat_agent))
     (agents / 'org.unixnu.lsregister-extensions.agent.plist').write_bytes(plistlib.dumps(lsreg_agent))
 
     extra_headers = [motion_header, settings_header] + ([ble_header] if ble_header.is_file() else [])
     sources = [ROOT / 'scripts/focus-pen.c', kb_source, kb_icon_script, cam_source, cam_icon_script,
-               cam_entitlements, Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
+               cam_entitlements, pwr_daemon_src, bat_source, bat_icon_script,
+               Path(__file__)] + extra_headers + sorted((ROOT / 'scripts/pen').rglob('*'))
     sources = {str(path.relative_to(ROOT)): sha(path) for path in sources if path.is_file() and '__pycache__' not in path.parts}
     files = {str(path.relative_to(out)): sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
-    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.xiaomi-pen-status', 'org.unixnu.touch-keyboard',
-                   'org.unixnu.camera',
+    runtime_ids = ['org.unixnu.focus-pen', 'org.unixnu.sheng-power', 'org.unixnu.xiaomi-pen-status',
+                   'org.unixnu.touch-keyboard', 'org.unixnu.camera', 'org.unixnu.xiaomi-battery',
                    'org.unixnu.lsregister-extensions', 'org.unixnu.lsregister-extensions.agent']
     if live_activity_enabled:
         runtime_ids.append('org.unixnu.xiaomi-pen-status.live-activity')
@@ -355,7 +402,7 @@ def main():
         sdk=subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip(),
     )
     (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    print(json.dumps(dict(out=str(out), target=args.target, compiled=5 if live_activity_enabled else 4,
+    print(json.dumps(dict(out=str(out), target=args.target, compiled=7 if live_activity_enabled else 6,
                           live_activity_enabled=live_activity_enabled,
                           live_activity_sdk_version=la_sdk['sdk_version'] if live_activity_enabled else None,
                           installed=False)))

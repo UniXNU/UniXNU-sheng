@@ -710,6 +710,8 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
 extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+extern int sheng_panel_rate_control(int set, int value) __attribute__((weak_import));
+extern unsigned sheng_panel_rate_diag_row(char *row, unsigned size) __attribute__((weak_import));
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
@@ -803,6 +805,21 @@ static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+static int unixnu_panel_hz SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_rate_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_rate_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_panel_rate_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_hz[] BDE_DC = "Confirmed panel refresh rate; set 60 or 120 (needs boot argument panel-hz)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_hz, "I", d_panel_hz);
 
 static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -979,6 +996,23 @@ static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
             d_charge_limit);
 
+static int unixnu_charge_speed SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_speed) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_speed, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_speed_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_charge_speed, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_speed[] BDE_DC = "HyperOS charge speed profile (0=120W boost, 1=cool standard ~45W, 2=gentle overnight ~20W)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_speed, "I",
+            d_charge_speed);
+
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_kb_backlight_level) return ENOTSUP;
@@ -1018,6 +1052,7 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const uint32_t mode = sheng_power_read_mode();
   const uint32_t mask = sheng_power_read_settings();
   const uint32_t charge_limit = sheng_power_read_charge_limit();
+  const uint32_t charge_speed = sheng_power_read_charge_speed();
   const uint32_t kb_bl = sheng_power_read_kb_backlight();
   const uint32_t led = sheng_power_read_led_mode();
   const uint32_t ac = (mask & SHENG_PM_BIT_AC_CONNECTED) ? 1u : 0u;
@@ -1029,9 +1064,9 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
   static const char f_pm[] BDE_DC =
-      "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
+      "mode=%u mask=0x%x charge_limit=%u charge_speed=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
   const int n = snprintf(text, sizeof text, f_pm,
-                         mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+                         mode, mask, charge_limit, charge_speed, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
 #pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
@@ -1710,6 +1745,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       if (!sheng_display_standby_diag_row(di, drow, sizeof drow)) break;
       DD_PUT(f_drow, drow);
     }
+  }
+  if (&sheng_panel_rate_diag_row) {
+    char prow[256];
+    static const char f_prow[] BL_DC_STR = "%s\n";
+    if (sheng_panel_rate_diag_row(prow, sizeof prow)) DD_PUT(f_prow, prow);
   }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];
