@@ -30,7 +30,8 @@ extern "C" {
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
 #define SHENG_BATTMGR_FCC_DEFAULT_UA 22000000u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
-#define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
+/* OS3.0 ADSP firmware shifted the board property table left: InputSuspend lives at 0x29, not 0x2a. */
+#define SHENG_BATTMGR_INPUT_SUSPEND 0x29u
 #define SHENG_BATTMGR_SMART_CHG 0x70u
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
 #define SHENG_SMART_CHG_NAV_DISABLE 0x02u

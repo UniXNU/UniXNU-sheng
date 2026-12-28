@@ -6,8 +6,9 @@
  * now 9 (uA), thermal level 10, its max 11, charge current 12 (uA), temperature 13 (hundredths of a degree), technology 14, charge
  * counter 15 (uAh), cycle count 16, full design 17 (uAh), full 18 (uAh), model 19 (a string), time to full 20 (s), time to empty 21 (s).
  * USB: online 0, voltage now 1 (uV), voltage max 2, current now 3 (uA), current max 4, input current limit 5, type 6, adapter type 7.
- * Board: battery authenticated 3, adapter type 7, PD adapter authenticated 0x18, input suspended 0x2a, adapter watts 0x33, smart_chg
- * 0x70, the fuel gauges 0x8a/0x8b and 0xa6/0xa7, second cell authenticated 0xa5. */
+ * Board (OS3.0 firmware, property table shifted left): battery authenticated 3, adapter type 7, PD adapter authenticated 0x17,
+ * input suspended 0x29, adapter watts 0x32, smart_chg 0x70, the fuel gauges 0x89/0x8a and 0xa1/0xa2 (uAh), second cell
+ * authenticated 0xa0. */
 static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmStatus] = {SHENG_BATTMGR_OP_BATTERY_GET, 0, 0},
     [BmPresent] = {SHENG_BATTMGR_OP_BATTERY_GET, 2, 0},
@@ -22,11 +23,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
-    /* the fuel gauges: remaining and full charge of each (mAh) */
-    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
-    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    /* the fuel gauges: remaining and full charge of each (uAh in OS3.0) */
+    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x89, 0},
+    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa1, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa2, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -37,10 +38,10 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
     [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x33, 0},
-    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x18, 0},
+    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x32, 0},
+    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x17, 0},
     [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa0, 1},
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_INPUT_SUSPEND, 0},
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
@@ -82,13 +83,14 @@ void sheng_battmgr_init(ShengBattmgr *b)
     b->thermal_wanted = b->thermal_acked = b->thermal_in_flight = -1;
 }
 
+/* Record the keyboard state locally only: the board's property table shifted left, so the old 0xe4 (228)
+ * write now fails -514 in pmic_glink every cycle; latching wanted == acked keeps it out of the GLINK queue. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
 {
     attached = attached != 0;
-    if (b->keyboard_wanted == attached) return;
     b->keyboard_wanted = (int8_t)attached;
+    b->keyboard_acked = (int8_t)attached;
     b->keyboard_tries = 0;
-    sheng_battmgr_refresh(b, 0);
 }
 
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct)
@@ -182,8 +184,8 @@ uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES])
     header(out, SHENG_BATTMGR_OP_REQUEST_NOTIFICATION);
     put32(out + 12, 0);    /* battery 0 */
     put32(out + 16, 0);    /* power state */
-    put32(out + 20, 1);    /* low capacity notification threshold, percent */
-    put32(out + 24, 100);  /* high */
+    put32(out + 20, 0);          /* low capacity notification threshold, mWh: 0 = never crossed */
+    put32(out + 24, 0x7fffffff); /* high: above any real capacity, never crossed */
     return SHENG_BATTMGR_ENABLE_BYTES;
 }
 
@@ -284,15 +286,24 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
     return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
 }
 
-/* After a cycle: match SharkyWoA bm_evaluate_sdp_cdp_icl(): never touch ICL on PD/PD_DRP/PD_PPS
- * (6..8) ports; otherwise prefer RealType over UsbAdapter/UsbType for SDP/CDP limits, up to 3 tries. */
+/* After a cycle: never touch ICL on PD/PD_DRP/PD_PPS (6..8) ports (wanted_limit returns 0 for them); prefer
+ * UsbAdapter over RealType/UsbType for SDP/CDP limits, up to 3 tries. Wait for 2 settled cycles and a sane
+ * Vbus/UsbMax before clamping an SDP to 900 mA so a C-to-C PD contract is never overridden mid-negotiation. */
 static void check_limit(ShengBattmgr *b)
 {
-    const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
-    if (adap == 6 || adap == 7 || adap == 8) return;
-    const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
-    const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
+    if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) {
+        b->limit_port = -1;
+        b->limit_tries = 0;
+        return;
+    }
+    int port = ((b->valid >> BmUsbAdapter) & 1u) && b->value[BmUsbAdapter] > 0 ? b->value[BmUsbAdapter]
+             : ((b->valid >> BmRealType) & 1u) && b->value[BmRealType] > 0 ? b->value[BmRealType]
+             : ((b->valid >> BmUsbType) & 1u) ? b->value[BmUsbType] : 0;
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
+    /* 至少等 2 个刷新周期且确认电压 <6.5V、最大电流 <=1.5A，防止 C-to-C PD 头握手前被误锁 900mA */
+    if (b->cycles_done < 2) return;
+    if (((b->valid >> BmUsbVoltage) & 1u) && b->value[BmUsbVoltage] >= 6500000) return;
+    if (port == 1 && ((b->valid >> BmUsbMax) & 1u) && b->value[BmUsbMax] > 1500000) return;
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
     if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
@@ -605,7 +616,7 @@ static uint32_t family(int type)
 {
     switch (type) {
     case 1: return 0xe0004000u;
-    case 2: return 0xe0004004u;
+    case 2: case 9: case 10: case 11: case 12: return 0xe0004004u;
     case 3: return 0xe0004005u;
     case 5: return 0xe0004009u;
     case 6: case 7: case 8: return 0xe000400au;
@@ -622,18 +633,38 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->external_known = HAS(BmUsbOnline);
     s->status_known = HAS(BmStatus);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
-    const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
-    const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
-    int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
+    /* OS3.0 firmware reports the fuel gauges in uAh; normalize to mAh for the range checks below. */
+    const int g1_rem = V(BmGauge1Remaining) / 1000, g1_full = V(BmGauge1Full) / 1000;
+    const int g2_rem = V(BmGauge2Remaining) / 1000, g2_full = V(BmGauge2Full) / 1000;
+    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full) &&
+                       g1_rem >= 0 && g2_rem >= 0 && g1_full > 500 && g2_full > 500 &&
+                       g1_full < 20000 && g2_full < 20000 && g1_rem <= g1_full * 2 && g2_rem <= g2_full * 2;
+    const int64_t remaining = gauges ? (int64_t)g1_rem + g2_rem : 0;
+    const int64_t full = gauges ? (int64_t)g1_full + g2_full : 0;
+    const int charge_mah = (HAS(BmCharge) && V(BmCharge) > 0) ? (V(BmCharge) / 1000) : 0;
+    const int full_prop_mah = (HAS(BmFull) && V(BmFull) > 100000) ? (V(BmFull) / 1000) : 0;
+    int percent = 0;
+    if (HAS(BmCapacity) && V(BmCapacity) >= 0 && V(BmCapacity) <= 10000) {
+        /* ADSP BmCapacity 恒为 0.01% 单位 (0..10000) */
+        const int cap = V(BmCapacity);
+        percent = (cap + 50) / 100;
+        if (percent == 0 && cap > 0) percent = 1;
+    } else if (full > 0) {
+        percent = (int)((remaining * 100 + full / 2) / full);
+    } else if (charge_mah > 0 && full_prop_mah > 0) {
+        percent = (int)(((int64_t)charge_mah * 100 + full_prop_mah / 2) / full_prop_mah);
+    }
+    if (percent == 0 && charge_mah > 50) percent = 1;
     s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    s->charge_known = full > 0 || HAS(BmCapacity);
+    s->charge_known = (HAS(BmCapacity) && V(BmCapacity) >= 0 && V(BmCapacity) <= 10000) ||
+                      full > 0 || (charge_mah > 0 && full_prop_mah > 0);
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
     s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
     int adapter = 0;
     if (s->external) {
-        adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
-        if (adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
+        adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter)
+                : HAS(BmRealType) && V(BmRealType) > 0 ? V(BmRealType)
+                : HAS(BmUsbType) ? V(BmUsbType) : 0;
     }
     /* A weak 500 mA SDP computer port with net battery drain is connected externally, not actively charging. */
     const int sdp_net_discharge = s->external && adapter == 1 && HAS(BmCurrent) && s->current_ma < -50;
@@ -641,14 +672,17 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
                                s->percent >= (int)b->charge_limit_pct && (!HAS(BmCurrent) || s->current_ma <= 150);
     s->charge_inhibited = bypass_holding;
     s->charging = s->external && status == 1 && !sdp_net_discharge && !bypass_holding;
-    s->fully_charged = s->external && (status == 4 || s->percent == 100);
+    const int cell_high = !HAS(BmVoltage) || s->voltage_mv >= 4250;
+    s->fully_charged = s->external && (status == 4 || (s->percent == 100 && cell_high));
     s->warn = s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
-    s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+    s->critical = s->present && s->external_known && !s->external && s->charge_known && s->percent <= 2;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
-    s->raw_mah = gauges && remaining > 0 ? (int)(remaining > 100000 ? remaining / 1000 : remaining)
-                                         : HAS(BmCharge) ? V(BmCharge) / 1000 : 0;
+    s->raw_mah = charge_mah > 0 ? charge_mah
+               : (gauges && remaining > 0) ? (int)remaining
+               : (full_prop_mah > 0 && HAS(BmCapacity) && V(BmCapacity) > 0)
+                   ? (int)(((int64_t)full_prop_mah * V(BmCapacity) + 5000) / 10000) : 0;
     s->full_mah = HAS(BmFull) ? V(BmFull) / 1000 : 0;
     s->design_mah = HAS(BmDesign) ? V(BmDesign) / 1000 : 0;
     s->cycles = HAS(BmCycles) ? V(BmCycles) : 0;
