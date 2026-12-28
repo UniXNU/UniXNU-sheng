@@ -980,13 +980,14 @@ final class NoteCanvasView: NSView {
 
     private func eraseAt(_ pt: CGPoint) {
         let radius = eraserSize == .auto ? max(10.0, min(36.0, 18.0 / max(0.5, Double(zoomScale)))) : eraserSize.baseRadius
+        let pageSnapshot = page
         var changed = false
 
         if eraserFilter != .shapesOnly {
             if eraseEntireStroke {
                 let before = page.strokes.count
                 page.strokes.removeAll { stroke in
-                    if stroke.isLocked || page.isLayerLocked(stroke.layerID) || !page.isLayerVisible(stroke.layerID) { return false }
+                    if stroke.isLocked || pageSnapshot.isLayerLocked(stroke.layerID) || !pageSnapshot.isLayerVisible(stroke.layerID) { return false }
                     if !strokeMatchesEraser(stroke) { return false }
                     guard stroke.boundingBox().insetBy(dx: -radius, dy: -radius).contains(pt) else { return false }
                     for p in stroke.points {
@@ -998,8 +999,8 @@ final class NoteCanvasView: NSView {
             } else {
                 // Partial stroke segment eraser
                 var rebuilt: [InkStroke] = []
-                for st in page.strokes {
-                    if st.isLocked || page.isLayerLocked(st.layerID) || !page.isLayerVisible(st.layerID) || !strokeMatchesEraser(st) {
+                for st in pageSnapshot.strokes {
+                    if st.isLocked || pageSnapshot.isLayerLocked(st.layerID) || !pageSnapshot.isLayerVisible(st.layerID) || !strokeMatchesEraser(st) {
                         rebuilt.append(st); continue
                     }
                     let hitR = radius + st.width * 0.45
@@ -1037,7 +1038,7 @@ final class NoteCanvasView: NSView {
         if eraserFilter == .all || eraserFilter == .shapesOnly {
             let beforeSh = page.shapes.count
             page.shapes.removeAll { shape in
-                if shape.isLocked || page.isLayerLocked(shape.layerID) || !page.isLayerVisible(shape.layerID) { return false }
+                if shape.isLocked || pageSnapshot.isLayerLocked(shape.layerID) || !pageSnapshot.isLayerVisible(shape.layerID) { return false }
                 return shape.boundingBox().insetBy(dx: -radius * 0.5, dy: -radius * 0.5).contains(pt)
             }
             if page.shapes.count != beforeSh { changed = true }
