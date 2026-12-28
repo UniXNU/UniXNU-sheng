@@ -253,8 +253,12 @@ final class ShengPowerDaemon {
             "ttyskeepawake", "0",
             "lessbright", "1",
             "halfdim", "1",
-            "displaysleep", effectiveProfile == "saver" ? "3" : "5",
-            "sleep", effectiveProfile == "saver" ? "5" : "10",
+            "hibernatemode", "0",
+            "standby", "1",
+            "standbydelaylow", "60",
+            "standbydelayhigh", "120",
+            "displaysleep", effectiveProfile == "saver" ? "2" : "5",
+            "sleep", effectiveProfile == "saver" ? "4" : "10",
             "disksleep", "5"
         ])
         _ = runCommand("/usr/bin/pmset", [
@@ -371,9 +375,9 @@ final class ShengPowerDaemon {
         loadConfig()
         stateQueue.sync { reconcile(forcePmset: true) }
 
-        // Lightweight 30-second background timer for Nighttime Charging, Bypass, and Auto Saver.
+        // Lightweight 60-second background timer for Nighttime Charging, Bypass, and Auto Saver.
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
-        timer.schedule(deadline: .now() + 30, repeating: 30)
+        timer.schedule(deadline: .now() + 60, repeating: 60)
         timer.setEventHandler { [weak self] in
             self?.reconcile(forcePmset: false)
         }
