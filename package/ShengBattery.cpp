@@ -100,6 +100,10 @@ namespace {
 volatile int gKeyboardAttached = -1;
 IOInterruptEventSource *volatile gKeyboardInbox;
 volatile uint32_t gPanReenablePending = 0;
+// Latched 48-bit Focus Pen BLE MAC (low32 | (high16 << 32) | (1 << 48) valid).
+// Retained across undocking so QcaBluetooth's BLE ADV fixup still matches the
+// pen while lifted off the magnetic dock to advertise and pair.
+uint64_t gLatchedPenMac = 0;
 constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kRefreshChgMs = 10000, kRefreshChgLowSocMs = 8000,
                    kRefreshChgOffMs = 20000, kSlowEvery = 10, kRing = 16, kMessage = 560,
                    kDefaultUcsiDelayMs = 100, kPanInitialDelayMs = 20, kPanRetryDelayMs = 1000,
@@ -206,6 +210,14 @@ class ShengBattery : public IOPMPowerSource {
         }
         setProperty("ShengPenState", dict);
         dict->release();
+        const unsigned macMask = (1u << PenMacLow) | (1u << PenMacHigh);
+        if ((penPower.valid & macMask) == macMask) {
+            const uint64_t low = penPower.value[PenMacLow] & 0xffffffffull;
+            const uint64_t high = penPower.value[PenMacHigh] & 0xffffull;
+            if (low || high) {
+                __atomic_store_n(&gLatchedPenMac, (1ull << 48) | (high << 32) | low, __ATOMIC_RELEASE);
+            }
+        }
         const uint32_t hallBits = (((penPower.valid >> PenHall3) & 1u) ? (penPower.value[PenHall3] & 0xffffu) : 0xffffu) |
             ((((penPower.valid >> PenHall4) & 1u) ? (penPower.value[PenHall4] & 0xffffu) : 0xffffu) << 16);
         if (hallBits != penLastHall) {
@@ -1311,4 +1323,21 @@ extern "C" void sheng_battery_pan_reenable(void) {
     __atomic_store_n(&gPanReenablePending, 1u, __ATOMIC_RELEASE);
     IOInterruptEventSource *event = __atomic_load_n(&gKeyboardInbox, __ATOMIC_ACQUIRE);
     if (event) event->interruptOccurred(nullptr, nullptr, 0);
+}
+
+// Returns the last valid docked Focus Pen BLE MAC in HCI little-endian wire order
+// for QcaBluetooth's kernel BLE advertising discoverability fixup.
+extern "C" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) {
+    const uint64_t packed = __atomic_load_n(&gLatchedPenMac, __ATOMIC_ACQUIRE);
+    if (!(packed & (1ull << 48))) return 0;
+    if (mac_le) {
+        mac_le[0] = (uint8_t)(packed & 0xffu);
+        mac_le[1] = (uint8_t)((packed >> 8) & 0xffu);
+        mac_le[2] = (uint8_t)((packed >> 16) & 0xffu);
+        mac_le[3] = (uint8_t)((packed >> 24) & 0xffu);
+        mac_le[4] = (uint8_t)((packed >> 32) & 0xffu);
+        mac_le[5] = (uint8_t)((packed >> 40) & 0xffu);
+    }
+    if (profile_idx) *profile_idx = 0u;
+    return 1;
 }
