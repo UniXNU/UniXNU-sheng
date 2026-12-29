@@ -7,8 +7,14 @@ import json
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
 SERIES = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(SERIES / 'UniXNU/kits/XnuPrelink'))
+for candidate in (ROOT / 'kits/XnuPrelink', SERIES / 'UniXNU/kits/XnuPrelink'):
+    if (candidate / 'kc_image.py').is_file():
+        sys.path.insert(0, str(candidate))
+        break
+else:
+    raise SystemExit('kits/XnuPrelink/kc_image.py not found')
 from kc_image import Image  # noqa: E402
 
 
