@@ -19,6 +19,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "ShengDisplayStandby.h"
+#include "ShengPanelPower.h"
 extern "C" {
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
@@ -388,6 +389,94 @@ bool sendDualDsiPacket(StandbyState *st, const uint8_t *packet, uint32_t bytes, 
     st->audit.last_err = -(int32_t)(0x100 + dcsCmd + (done[0] ? 0 : 0x1000) + (done[1] ? 0 : 0x2000));
     IOLog("sheng disp standby: DCS 0x%02x timeout (vid=%u dsi0=%u dsi1=%u %llu us)\n",
           dcsCmd, inVideoMode ? 1u : 0u, done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
+    return false;
+}
+
+constexpr uint32_t kDsiXmlTrigCtrl = 0x080u;
+constexpr uint32_t kDsiTrigBlockDmaWithinFrame = 1u << 12;
+constexpr uint32_t kDsiXmlDmaScheduleCtrl = 0x0fcu;   // physical 0x100 on DSI 6G v2.2+
+constexpr uint32_t kDsiDmaScheduleEnable = 1u << 28;
+// (vtotal - vsync_start) + vdisplay + 1 = (vsync + vbp) + vdisplay + 1.
+constexpr uint32_t kShengDmaScheduleLine = (2u + 138u) + 2032u + 1u;
+
+// Video-mode batched DCS long writes in high-speed mode, mirroring Linux
+// msm_dsi_host_cmd_tx() / dsi_cmd_dma_tx(). DSI 6G v2.2+ hardware DMA scheduling
+// targets the first VFP line so the panel command lands inside the current
+// frame's VBLANK instead of waiting for VIDEO_DONE + several ms. Used only when
+// the panel frame-rate control group changes.
+bool sendDualDsiVideoDcsLongBatch(StandbyState *st, const uint8_t *packets, uint32_t bytes) {
+    if (!st->dmaBuf || !st->dmaPa || !st->dsi[0].va || !st->dsi[1].va ||
+        !packets || !bytes || (bytes & 3u) || bytes > 1024u) return false;
+    const uint64_t t0 = mach_absolute_time();
+    memcpy(st->dmaBuf, packets, bytes);
+    for (uint32_t line = 0; line < bytes; line += 64u) {
+        cleanDmaLine(reinterpret_cast<const uint8_t *>(st->dmaBuf) + line);
+    }
+
+    uint32_t savedDmaCtl[2] = {0u, 0u};
+    uint32_t savedCtrl[2] = {0u, 0u};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t va = st->dsi[i].va;
+        savedDmaCtl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
+        savedCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL));
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL),
+             (savedDmaCtl[i] & ~SHENG_DSI_CMD_DMA_BROADCAST_EN & ~SHENG_DSI_CMD_DMA_LOW_POWER) |
+             SHENG_DSI_CMD_DMA_FROM_FB);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL),
+             savedCtrl[i] | SHENG_DSI_CTRL_ENABLE | SHENG_DSI_CTRL_CMD_MODE_EN);
+        const uint32_t trig = rd32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl));
+        wr32(va, sheng_dsi_reg_off(kDsiXmlTrigCtrl), trig | kDsiTrigBlockDmaWithinFrame);
+        const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+             sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE | SHENG_DSI_IRQ_VIDEO_DONE));
+    }
+
+    const uint32_t pa32 = static_cast<uint32_t>(st->dmaPa);
+    for (int i = 1; i >= 0; --i) {
+        const uintptr_t va = st->dsi[i].va;
+        if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_STATUS0)) & SHENG_DSI_STATUS0_VID_BUSY) {
+            wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl),
+                 kDsiDmaScheduleEnable | kShengDmaScheduleLine);
+        }
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_BASE), pa32);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_DMA_LEN), bytes);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_TRIG_DMA), 1u);
+    }
+
+    bool done[2] = {false, false};
+    for (unsigned poll = 0; poll < 200 && !(done[0] && done[1]); ++poll) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (done[i]) continue;
+            const uintptr_t va = st->dsi[i].va;
+            const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
+            if (intr & SHENG_DSI_IRQ_CMD_DMA_DONE) {
+                wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
+                     sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_CMD_DMA_DONE));
+                done[i] = true;
+            }
+        }
+        if (done[0] && done[1]) break;
+        if (poll < 40) IODelay(50);
+        else IOSleep(1);
+    }
+
+    for (unsigned i = 0; i < 2; ++i) {
+        const uintptr_t va = st->dsi[i].va;
+        wr32(va, sheng_dsi_reg_off(kDsiXmlDmaScheduleCtrl), 0u);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), savedCtrl[i]);
+        wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), savedDmaCtl[i]);
+    }
+
+    const uint64_t us = elapsedUs(t0);
+    st->audit.last_dcs_us = us > 0xffffffffu ? 0xffffffffu : static_cast<uint32_t>(us);
+    if (done[0] && done[1]) {
+        ++st->audit.dcs_tx_ok;
+        return true;
+    }
+    ++st->audit.dcs_tx_fail;
+    st->audit.last_err = -0x200;
+    IOLog("sheng panel frc: DCS timeout (dsi0=%u dsi1=%u %llu us)\n",
+          done[0] ? 1u : 0u, done[1] ? 1u : 0u, us);
     return false;
 }
 
@@ -926,6 +1015,51 @@ bool standbyWaitAwakeSlow() {
     return canFlip;
 }
 } // namespace
+
+static int panelFrcSendSequence(const uint8_t (*cmds)[2], unsigned count) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->dmaBuf || !st->dmaPa) return -1;
+    uint8_t packets[64];
+    size_t used = 0u;
+    for (unsigned i = 0u; i < count; ++i) {
+        const uint8_t payload[2] = {cmds[i][0], cmds[i][1]};
+        const size_t n = sheng_dsi_pack_packet(0u, SHENG_MIPI_DSI_DCS_LONG_WRITE, payload, 2u,
+                                               i + 1u == count, packets + used, sizeof packets - used);
+        if (!n) return -2;
+        used += n;
+    }
+    IOLockLock(st->lock);
+    const bool ready = !st->clocksGated && !st->inSystemSleep &&
+        (st->state == SHENG_DISP_STATE_AWAKE || st->state == SHENG_DISP_STATE_FAULTED);
+    const bool sent = ready && sendDualDsiVideoDcsLongBatch(st, packets, static_cast<uint32_t>(used));
+    IOLockUnlock(st->lock);
+    return sent ? 0 : -3;
+}
+
+// Linux nt36532e_seamless_mode_pre_kickoff(): a 60 Hz source moving to a different
+// frame-rate group first sends page 0x10, FB=0x01 and B2=0x80, then waits for the
+// next active frame before the DPU/DSI timing switch.
+extern "C" int sheng_display_standby_panel_frc_pre(uint32_t oldHz, uint32_t newHz) {
+    if (oldHz != 60u || newHz == 120u) return 0;
+    static const uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x80u}};
+    return panelFrcSendSequence(cmds, 3u);
+}
+
+// Linux nt36532e_seamless_mode_post_kickoff(): update the panel frame-rate controls
+// after the DPU/DSI timing switch. The values follow the refresh-rate group:
+// 60/120 use 0x91/0x40, 30/48/50/90 use 0x00/0x80, 144 uses 0x00/0x00.
+extern "C" int sheng_display_standby_panel_frc_post(uint32_t hz) {
+    uint8_t b2 = 0x00u, b3 = 0x00u;
+    if (hz == 60u || hz == 120u) {
+        b2 = 0x91u;
+        b3 = 0x40u;
+    } else if (hz == 30u || hz == 48u || hz == 50u || hz == 90u) {
+        b2 = 0x00u;
+        b3 = 0x80u;
+    }
+    uint8_t cmds[3][2] = {{0xffu, 0x10u}, {0xb2u, b2}, {0xb3u, b3}};
+    return panelFrcSendSequence(cmds, 3u);
+}
 
 extern "C" void sheng_display_standby_probe(void) {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
