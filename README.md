@@ -13,7 +13,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | --- | --- | --- |
 | CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
 | GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
-| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 UBWC 4.0 scanout, HW VSync, backlight |
+| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 multi-layer scanout (3 default, up to 4), UBWC 4.0, HW VSync, backlight |
 | External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
 | Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
 | Storage | ✅ Working | Native UFS root, persistent APFS Data |
@@ -28,7 +28,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Fingerprint | ✅ Working | FPC1020 TA, `Xiaomi Fingerprint.app`, `sudo` PAM (owner TAs) |
+| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd`, auto TA extraction) |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
@@ -38,7 +38,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 On macOS 27.3 (`26C5035r`), take two snapshots with
 `sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
 panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
-Four is the limit. The compositor can combine several windows into one surface.
+Three layers are enabled by default (four is the limit via `dpu-layers=4`). The compositor can combine several windows into one surface.
 
 The `[dpu9 video]` row counts video submissions and transitions off video.
 After a flush, `done` requires the CTL bits to clear and both DSI links to
@@ -49,11 +49,11 @@ Dedicated cursor and CPU video writeback support depend on the GOP frontend.
 
 ## Setup, CI Build, and Flashing
 
-### 1. Fork and Pin Release
+### 1. Fork and Select Release
 
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must** run CI from the **`v1.0.1`** Release tag (`main` is still a work in progress and is not ready to flash).
+Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from the latest Release tag or `main`.
 
-> **Note for `v1.0.1+`**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty. (For historical `v1.0.0`, manually set `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`.)
+> **Note**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty.
 
 ### 2. Account, Seed, and Data Size
 
@@ -69,7 +69,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must**
 
 1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
 2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
-3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` (for `v1.0.0`, `24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`) and build `userdata-root.img`:
+3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` and build `userdata-root.img`:
 
 ```sh
 ./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
@@ -78,7 +78,7 @@ Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). You **must**
 
 ### 5. Run CI
 
-In your fork: **Actions -> `package` -> Run workflow**, pick tag **`v1.0.1`** (do not use `main`, which is still a work in progress and not ready to flash), leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`; historical `v1.0.0` requires `unixnu_ref=24d4779e28a6536f18d42bdcb1ea5ce8f5a09009`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
+In your fork: **Actions -> `package` -> Run workflow**, pick the latest Release tag or `main`, leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
 
 ### 6. Flash (Match RAM SKU)
 
