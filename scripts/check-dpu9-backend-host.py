@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan test for package/ShengDpu9Backend.cpp."""
+import argparse
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,16 @@ def find_include(candidates, marker):
 
 
 def main():
-    gop = find_include([
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gop', type=Path)
+    parser.add_argument('--kit', type=Path)
+    args = parser.parse_args()
+    gop = args.gop or find_include([
         ROOT / 'drivers/GopFramebuffer',
         ORG / 'GopFramebuffer',
         ORG / 'UniXNU/drivers/GopFramebuffer',
     ], 'NativeDpuBackend.h')
-    sm8550 = find_include([
+    sm8550 = args.kit or find_include([
         ROOT / 'kits/Sm8550Platform',
         ORG / 'UniXNU-sm8550-common/kits/Sm8550Platform',
         ORG / 'UniXNU/kits/Sm8550Platform',
