@@ -319,7 +319,11 @@ def extract_brace_block(src, signature):
 # Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
+    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
+        raise SystemExit("external validation and submission must agree on the pitch")
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
+            '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -346,6 +350,10 @@ struct OSObject {
     void retain() { ++refs; }
     void release() { assert(refs > 0); --refs; }
 };
+static uint64_t planePitch = 15360u;
+static uint64_t native_legacy_surface_stride(OSObject *) { return 3840u; }
+static uint64_t (*native_legacy_surface_plane_stride)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planePitch; };
 struct IOMemoryDescriptor : OSObject {
     uint64_t pa = 0;
     uint64_t len = 4096;
@@ -441,6 +449,15 @@ struct ExtHarness {
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    // One-plane &BGA on 26C5035r reports width as its top-level stride.
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x52476841u, 0u) == 3840u);
+    planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    native_legacy_surface_plane_stride = nullptr;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;
