@@ -190,6 +190,19 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: patch ShengUfs to target linux partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("device/drivers/ShengUfs/RootLayout.h")
+          text = p.read_text()
+          old = 'static const char wanted[] = "userdata";'
+          new = 'static const char wanted[] = "linux";'
+          assert old in text, f"Expected target string not found in {p}"
+          p.write_text(text.replace(old, new, 1))
+          print("Patched RootLayout.h -> linux")
+          PY
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
@@ -353,6 +366,10 @@ jobs:
             args+=(--init-data)
           fi
           scripts/package.sh "${args[@]}"
+          grep -Fq 'static const char wanted[] = "linux";' drivers/ShengUfs/RootLayout.h || {
+            echo "ERROR: RootLayout.h was reverted away from linux!" >&2
+            exit 1
+          }
 
       - uses: actions/cache/save@v4
         if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
