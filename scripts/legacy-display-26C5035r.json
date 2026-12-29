@@ -1972,7 +1972,9 @@
   "protectionBits": 367,
   "are_timings_enabled": 470,
   "clear_up_swap_queue_gated": 471,
-  "getDigitalModeBlock": 333
+  "getDigitalModeBlock": 333,
+  "getMatrix": 308,
+  "setMatrix": 309
  },
  "leaves": [],
  "prototypes": {
@@ -2004,7 +2006,9 @@
   "protectionBits": "uint64_t protectionBits()",
   "are_timings_enabled": "bool are_timings_enabled() const",
   "clear_up_swap_queue_gated": "void clear_up_swap_queue_gated()",
-  "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const"
+  "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const",
+  "getMatrix": "IOReturn getMatrix(uint32_t,void *)",
+  "setMatrix": "IOReturn setMatrix(uint32_t,const void *)"
  },
  "bindings": {
   "__ZN25IOMobileFramebufferLegacyC2EPK11OSMetaClass": "0xfffffe000ac244b4",
@@ -2937,6 +2941,14 @@
   "getDigitalModeBlock": [
    "opaque333_35712",
    "EP4taskjjPKyjPhm"
+  ],
+  "getMatrix": [
+   "opaque308_19157",
+   "EjPv"
+  ],
+  "setMatrix": [
+   "opaque309_255734",
+   "EjPKv"
   ]
  },
  "caller_diversity": {},

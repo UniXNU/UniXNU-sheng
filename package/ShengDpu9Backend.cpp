@@ -45,6 +45,13 @@ uint32_t native_dpu9_video_stats[15];
 // Successful presents: address flip, cursor, combined, full. Split-crop
 // and refused fast hints are subsets, not additional frames.
 uint32_t native_dpu9_motion_stats[7];
+// [0]=set_matrix, [1]=set_swap_matrix, [2]=last_loc, [3]=last_func, [4]=last_flags,
+// [5]=pcc_applies, [6]=row0_gain_x10000, [7]=row2_gain_x10000
+volatile uint32_t native_dpu9_color_diag[8];
+// [0..6]=DSPP/CTL register snapshot, [7]=recompose error (0=ok, 1=no device, 2=invalid)
+volatile uint32_t native_dpu9_pcc_diag[8];
+volatile int32_t native_dpu9_pcc_gamma = 1;
+volatile int32_t native_dpu9_pcc_mask = 3;
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 void native_adreno_scanout_released(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
@@ -718,6 +725,167 @@ struct Dpu9State {
 };
 
 Dpu9State gDpu9;
+
+// DSPP PCC 4.0 color pipeline state for CoreBrightness True Tone / Night Shift.
+// Matrices arrive from IOMobileFramebufferLegacy setMatrix/swapSetColorMatrix and are
+// staged lock-free; all DSPP MMIO writes happen inside dpu9Present under hwLock().
+constexpr unsigned kMaxMatrixLocs = 16u;
+volatile uint32_t gPccSeq = 0u;
+volatile uint32_t gPccPending = 0u;
+uint32_t gAppliedPccSeq = 0xffffffffu;
+sm8550_dpu9::PccRegs gStagedPcc{};
+sm8550_dpu9::AffineMatrix gLocAffine[kMaxMatrixLocs]{};
+uint32_t gLocMask = 0u;
+bool gSwapSet = false;
+sm8550_dpu9::AffineMatrix gSwapAffine = sm8550_dpu9::kUnityAffine;
+
+static int64_t linearGainToSrgbQ32(int64_t q) {
+    if (q <= 0) return 0;
+    if (q >= sm8550_dpu9::kQ32One) return q;
+    static constexpr uint32_t kLut[65] = {
+            0u,  9897u, 13562u, 16307u, 18585u, 20569u, 22346u, 23968u,
+        25467u, 26868u, 28186u, 29434u, 30621u, 31756u, 32844u, 33890u,
+        34899u, 35874u, 36819u, 37735u, 38625u, 39491u, 40335u, 41158u,
+        41962u, 42748u, 43517u, 44270u, 45008u, 45731u, 46442u, 47139u,
+        47824u, 48498u, 49160u, 49812u, 50454u, 51087u, 51710u, 52324u,
+        52930u, 53527u, 54116u, 54698u, 55273u, 55840u, 56401u, 56955u,
+        57503u, 58044u, 58580u, 59110u, 59634u, 60152u, 60665u, 61173u,
+        61677u, 62175u, 62668u, 63157u, 63641u, 64121u, 64597u, 65069u,
+        65536u,
+    };
+    const uint64_t pos = static_cast<uint64_t>(q) >> 10;
+    unsigned idx = static_cast<unsigned>(pos >> 16);
+    if (idx >= 64u) return sm8550_dpu9::kQ32One;
+    const uint32_t frac = static_cast<uint32_t>(pos & 0xffffu);
+    const uint64_t v = (static_cast<uint64_t>(kLut[idx]) * (65536u - frac) +
+                        static_cast<uint64_t>(kLut[idx + 1u]) * frac) >> 16;
+    return static_cast<int64_t>(v << 16);
+}
+
+static void convertLinearAffineToSrgb(sm8550_dpu9::AffineMatrix &aff) {
+    if (sm8550_dpu9::isUnityAffine(aff)) return;
+    for (unsigned row = 0u; row < 3u; ++row) {
+        const int64_t rowSum = aff.m.q[row * 3u + 0u] + aff.m.q[row * 3u + 1u] +
+                               aff.m.q[row * 3u + 2u];
+        if (rowSum <= 0 || rowSum >= sm8550_dpu9::kQ32One) continue;
+        const int64_t targetSum = linearGainToSrgbQ32(rowSum);
+        const int64_t denomQ16 = rowSum >> 16;
+        if (denomQ16 <= 0) continue;
+        const int64_t ratioQ16 = ((targetSum >> 16) << 16) / denomQ16;
+        for (unsigned col = 0u; col < 3u; ++col)
+            aff.m.q[row * 3u + col] = (aff.m.q[row * 3u + col] >> 16) * ratioQ16;
+    }
+}
+
+static void stagePccRegs(const sm8550_dpu9::PccRegs &regs) {
+    uint32_t seq = __atomic_load_n(&gPccSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPccSeq, seq + 1u, __ATOMIC_RELEASE);
+    gStagedPcc = regs;
+    __atomic_store_n(&gPccSeq, seq + 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPccPending, 1u, __ATOMIC_RELEASE);
+}
+
+static int recomposeAndStagePcc() {
+    sm8550_dpu9::AffineMatrix acc = sm8550_dpu9::kUnityAffine;
+    for (unsigned i = 0u; i < kMaxMatrixLocs; ++i) {
+        if (!(gLocMask & (1u << i))) continue;
+        sm8550_dpu9::AffineMatrix next{};
+        if (!sm8550_dpu9::combineAffine(gLocAffine[i], acc, next)) {
+            native_dpu9_pcc_diag[7] = 2u;
+            return 22;
+        }
+        acc = next;
+    }
+    if (gSwapSet) {
+        sm8550_dpu9::AffineMatrix next{};
+        if (!sm8550_dpu9::combineAffine(gSwapAffine, acc, next)) {
+            native_dpu9_pcc_diag[7] = 2u;
+            return 22;
+        }
+        acc = next;
+    }
+    if (__atomic_load_n(&native_dpu9_pcc_gamma, __ATOMIC_ACQUIRE) != 0)
+        convertLinearAffineToSrgb(acc);
+    native_dpu9_color_diag[6] = static_cast<uint32_t>((acc.m.q[0] * 10000LL) >> 32);
+    native_dpu9_color_diag[7] = static_cast<uint32_t>((acc.m.q[8] * 10000LL) >> 32);
+    sm8550_dpu9::PccRegs regs{};
+    if (!sm8550_dpu9::encodePccRegs(acc, regs)) {
+        native_dpu9_pcc_diag[7] = 2u;
+        return 22;
+    }
+    stagePccRegs(regs);
+    native_dpu9_pcc_diag[7] = 0u;
+    return 0;
+}
+
+static inline uint32_t shengDsppBase(unsigned n) {
+    // SM8550 DPU 9.0 DSPP0=0x54000, DSPP1=0x56000: the shared catalog's
+    // 0x1000 stride overlaps DSPP0 PCC (+0x1700); sheng dual-LM uses 0x2000.
+    return sm8550_dpu9::kDsppBase + n * 0x2000u;
+}
+
+static void syncPccDiag() {
+    if (!gDpu9.io.rdMdp) return;
+    const uint32_t p0 = shengDsppBase(0u) + sm8550_dpu9::kDsppPccOffset;
+    native_dpu9_pcc_diag[0] = gDpu9.io.rdMdp(gDpu9.io.cookie, p0);
+    if (__atomic_load_n(&native_dpu9_pcc_mask, __ATOMIC_ACQUIRE) & 2) {
+        const uint32_t p1 = shengDsppBase(1u) + sm8550_dpu9::kDsppPccOffset;
+        native_dpu9_pcc_diag[1] = gDpu9.io.rdMdp(gDpu9.io.cookie, p1);
+    } else {
+        native_dpu9_pcc_diag[1] = 0u;
+    }
+    native_dpu9_pcc_diag[2] = gDpu9.io.rdMdp(gDpu9.io.cookie, p0 + 0x10u);
+    native_dpu9_pcc_diag[3] = gDpu9.io.rdMdp(gDpu9.io.cookie, p0 + 0x1cu + 4u);
+    native_dpu9_pcc_diag[4] = gDpu9.io.rdMdp(gDpu9.io.cookie, p0 + 0x28u + 8u);
+    native_dpu9_pcc_diag[5] = gDpu9.io.rdMdp(
+        gDpu9.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlDsppFlushBase);
+    native_dpu9_pcc_diag[6] = gDpu9.io.rdMdp(
+        gDpu9.io.cookie, sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush);
+}
+
+static uint32_t applyPendingPcc() {
+    Dpu9State &st = gDpu9;
+    if (!__atomic_load_n(&gPccPending, __ATOMIC_ACQUIRE)) return 0u;
+    if (!st.started || !st.io.wrMdp || !st.io.rdMdp) return 0u;
+    const uint32_t s1 = __atomic_load_n(&gPccSeq, __ATOMIC_ACQUIRE);
+    if (s1 & 1u) return 0u;
+    const sm8550_dpu9::PccRegs regs = gStagedPcc;
+    const uint32_t s2 = __atomic_load_n(&gPccSeq, __ATOMIC_ACQUIRE);
+    if (s1 != s2) return 0u;
+    if (s1 == gAppliedPccSeq) {
+        __atomic_store_n(&gPccPending, 0u, __ATOMIC_RELEASE);
+        return 0u;
+    }
+    const unsigned mixers = (st.topo.mixers > 0u && st.topo.mixers <= 2u) ? st.topo.mixers : 2u;
+    const uint32_t mask = static_cast<uint32_t>(
+        __atomic_load_n(&native_dpu9_pcc_mask, __ATOMIC_ACQUIRE));
+    for (unsigned s = 0u; s < mixers; ++s) {
+        if (!(mask & (1u << s))) continue;
+        const uint32_t base = shengDsppBase(s) + sm8550_dpu9::kDsppPccOffset;
+        st.io.wrMdp(st.io.cookie, base, regs.opMode);
+        if (regs.opMode) {
+            for (unsigned w = 0u; w < 33u; ++w)
+                st.io.wrMdp(st.io.cookie, base + 4u + w * 4u, regs.words[w]);
+        }
+    }
+    st.io.barrier(st.io.cookie);
+    const uint32_t ctl = sm8550_dpu9::ctlBase(0u);
+    for (unsigned s = 0u; s < mixers; ++s) {
+        if (!(mask & (1u << s))) continue;
+        st.io.wrMdp(st.io.cookie, ctl + sm8550_dpu9::kCtlDsppFlushBase + s * 4u, (1u << 4));
+    }
+    gAppliedPccSeq = s1;
+    native_dpu9_color_diag[5] = native_dpu9_color_diag[5] + 1u;
+    if (__atomic_load_n(&gPccSeq, __ATOMIC_ACQUIRE) == s1)
+        __atomic_store_n(&gPccPending, 0u, __ATOMIC_RELEASE);
+    syncPccDiag();
+    return (1u << 29); // DSPP_FLUSH_MASK merged into the frame's CTL_FLUSH
+}
+
+static void markPccForRestart() {
+    gAppliedPccSeq = 0xffffffffu;
+    __atomic_store_n(&gPccPending, 1u, __ATOMIC_RELEASE);
+}
 
 inline bool dpUsesDma45() {
     return (&sheng_dp_dpu_is_active != nullptr) && sheng_dp_dpu_is_active();
@@ -1941,6 +2109,9 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
         st->pendingLayers = Dpu9State::kNoPresent;
     }
     st->blanked = st->blankPendingClear || st->stopPendingClear;
+    // After stop/standby the DSPP may have lost its PCC state; force reapplication on next present.
+    markPccForRestart();
+    syncPccDiag();
     syncUbwcDiag();
     mmio.release();
     hwUnlock();
@@ -2271,7 +2442,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
 #else
         constexpr bool sameFetch = false;
 #endif
-        uint32_t flushMask = 0u;
+        uint32_t flushMask = applyPendingPcc();
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (a.rect != 0u) continue;
@@ -2313,6 +2484,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     } else {
         uint32_t extraFlush = 0u;
         cleanupRemovedPipes(*st, plan.pipeMask, plan.mrPipeMask, dpActive, extraFlush);
+        extraFlush |= applyPendingPcc();
 
         // Pass 1: program all REC0 items (VIG + DMA) so YSTRIDE0[15:0] is finalized first.
         for (unsigned i = 0; i < plan.count; ++i) {
@@ -2739,6 +2911,61 @@ volatile uint32_t native_dpu9_ubwc_diag[10];
 volatile uint32_t native_dpu9_live_diag[16];
 volatile uint32_t native_dpu9_lm1_diag[2];
 volatile int32_t native_dpu9_ubwc_mode = 0;
+
+// IOMobileFramebufferLegacy color matrix entry points called by GopFramebuffer's
+// NativeLegacyDisplay when CoreBrightness drives True Tone / Night Shift.
+int sheng_dpu9_set_matrix(uint32_t loc, const void *mat72) {
+    native_dpu9_color_diag[0] = native_dpu9_color_diag[0] + 1u;
+    native_dpu9_color_diag[2] = loc;
+    const unsigned slot = (loc < kMaxMatrixLocs) ? loc : (kMaxMatrixLocs - 1u);
+    if (!mat72) {
+        gLocMask &= ~(1u << slot);
+    } else {
+        sm8550_dpu9::Matrix m{};
+        memcpy(&m, mat72, sizeof(m));
+        if (!sm8550_dpu9::validMatrix(m)) return 22;
+        gLocAffine[slot] = {m, {0, 0, 0}};
+        gLocMask |= 1u << slot;
+    }
+    return recomposeAndStagePcc();
+}
+
+int sheng_dpu9_get_matrix(uint32_t loc, void *mat72) {
+    if (!mat72) return 22;
+    const unsigned slot = (loc < kMaxMatrixLocs) ? loc : (kMaxMatrixLocs - 1u);
+    if (gLocMask & (1u << slot))
+        memcpy(mat72, &gLocAffine[slot].m, sizeof(sm8550_dpu9::Matrix));
+    else
+        memcpy(mat72, &sm8550_dpu9::kUnityMatrix, sizeof(sm8550_dpu9::Matrix));
+    return 0;
+}
+
+int sheng_dpu9_set_swap_matrix(const void *mat120, uint32_t func, uint32_t flags) {
+    native_dpu9_color_diag[1] = native_dpu9_color_diag[1] + 1u;
+    native_dpu9_color_diag[3] = func;
+    native_dpu9_color_diag[4] = flags;
+    if (!mat120) {
+        gSwapSet = false;
+    } else {
+        sm8550_dpu9::SwapMatrix sm{};
+        memcpy(&sm, mat120, sizeof(sm));
+        sm8550_dpu9::AffineMatrix aff{};
+        if (!sm8550_dpu9::swapToAffine(sm, aff)) return 22;
+        gSwapAffine = aff;
+        gSwapSet = true;
+    }
+    return recomposeAndStagePcc();
+}
+
+int sheng_dpu9_set_pcc_gamma(int32_t enable) {
+    __atomic_store_n(&native_dpu9_pcc_gamma, enable ? 1 : 0, __ATOMIC_RELEASE);
+    return recomposeAndStagePcc();
+}
+
+int sheng_dpu9_set_pcc_mask(int32_t mask) {
+    __atomic_store_n(&native_dpu9_pcc_mask, mask & 3, __ATOMIC_RELEASE);
+    return recomposeAndStagePcc();
+}
 
 void syncUbwcDiag(void) {
     native_dpu9_stats[1] = int32_t(gDpu9.presents);
