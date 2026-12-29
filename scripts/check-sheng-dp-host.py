@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
+import re
 import subprocess
 import sys
 import tempfile
@@ -187,9 +188,68 @@ for marker in (
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')
-cancel_fn = ext_src[ext_src.index('bool cancelSwapsAfterTimeout()'):ext_src.index('IOReturn collectCompletionReports(')]
-if 'return false;' not in cancel_fn or 'return true;' in cancel_fn:
-    raise SystemExit('FAIL: ShengExternalDisplay::cancelSwapsAfterTimeout() (macOS are_timings_enabled) must return false')
+# Querying timing during a flip cannot clear either timer. Clearing twice
+# releases the family request once, while the hardware flip remains pinned.
+latch = ext_src[ext_src.index('    void checkLatchComplete()'):ext_src.index('    void finishTransfer(')]
+queue = ext_src[ext_src.index('    void resetSwapQueue('):ext_src.index('    IOReturn collectCompletionReports(')]
+hooks = r'''
+#include <cassert>
+#include <cstdint>
+#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
+struct Timer {
+    unsigned cancels=0, arms=0;
+    void cancelTimeout() { ++cancels; }
+    void setTimeoutUS(unsigned) { ++arms; }
+};
+struct OriginalLegacySwapRequest {};
+struct IOMobileFramebufferLegacy {
+    unsigned clears=0;
+    virtual bool are_timings_enabled() const=0;
+    virtual void clear_up_swap_queue_gated() { ++clears; }
+};
+struct Test : IOMobileFramebufferLegacy {
+    bool pendingDpuStop=false, connected=true, transferred=true, detachedLatch=false, fenceCaptured=true;
+    bool pending=true;
+    int shownSlot=0, pendingSlot=1;
+    unsigned fenceTarget=1, fenceSince=1, latchFrameCount=20, count=20, kicks=0;
+    uint64_t latchStart=0;
+    Timer fence, latch;
+    Timer *fenceTimer=&fence, *latchTimer=&latch;
+    OriginalLegacySwapRequest request;
+    const OriginalLegacySwapRequest *latchRequest=&request, *fenceFor=&request;
+    uint64_t mach_absolute_time() { return 1000; }
+    void absolutetime_to_nanoseconds(uint64_t n, uint64_t *out) { *out=n; }
+    bool sheng_dp_dpu_flush_pending() { return pending; }
+    uint32_t sheng_dp_dpu_frame_count() { return count; }
+    void clearValidated() {}
+    void kickSwapQueue() { ++kicks; }
+    void finishTransfer(const OriginalLegacySwapRequest *) { assert(false); }
+''' + latch + queue + r'''
+};
+int main() {
+    Test t;
+    assert(!t.are_timings_enabled() && t.latchRequest && !t.fence.cancels && !t.latch.cancels);
+    t.clear_up_swap_queue_gated();
+    t.clear_up_swap_queue_gated();
+    assert(t.clears==2 && t.detachedLatch && !t.latchRequest && !t.fenceFor);
+    assert(t.fence.cancels==2 && !t.latch.cancels && t.shownSlot==0 && t.pendingSlot==1);
+    t.checkLatchComplete();
+    t.pending=false;
+    t.checkLatchComplete();
+    assert(t.latch.arms==2 && !t.kicks && t.pendingSlot==1);
+    ++t.count;
+    t.checkLatchComplete();
+    t.checkLatchComplete();
+    assert(!t.detachedLatch && t.shownSlot==1 && t.pendingSlot==-1 && t.kicks==1);
+}
+'''
+with tempfile.TemporaryDirectory(prefix='sheng-dp-queue-') as tmp:
+    exe = Path(tmp) / 'queue'
+    subprocess.run(['c++', '-x', 'c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-', '-o', exe], input=hooks, text=True, check=True)
+    subprocess.run([exe], check=True)
+    print('PASS external timing query and repeated cancellation with an outstanding CTL_1 flush')
+
 if 'native_legacy_ioav_color(2, 8, 0, 0, 0, 16,' in ext_src:
     raise SystemExit('FAIL: ShengExternalDisplay.cpp must NOT use Colorimetry=16 (triggers b3a8/mtlFmt=550 crash on external display)')
 
@@ -198,11 +258,42 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
     if marker not in bld_src:
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker!r}')
 
-ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
-if ufs_path.is_file():
-    ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
+# Compile the display's declarations against the actual UFS window when available.
+# Standalone device checks still validate the external allocation without submodules.
+slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
+for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+    declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
+    if not declaration:
+        raise SystemExit(f'FAIL: missing external display constant {name}')
+    slot_check += declaration.group() + '\n'
+slot_check += '''
+static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
+static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
+static_assert(kExtMaxPages == 8192);
+'''
+ufs = ROOT / 'drivers/ShengUfs'
+includes = ['-I', str(ufs)]
+if (ufs / 'NativeUfs.cpp').is_file():
+    slot_check += '''
+#include "SmmuTakeover.h"
+static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
+static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+'''
+    for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+                ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
+        if (gop / 'NativeDpuBackend.h').is_file():
+            includes += ['-I', str(gop)]
+            slot_check += '''
+#include "NativeDpuBackend.h"
+constexpr unsigned dpSlots = ((1u << (kExtDirectSlots + 1)) - 1) << kExtSmmuSlotBase;
+static_assert((native_dpu::kDefaultSlotMaskMultiDpSafe & dpSlots) == 0);
+static_assert(native_dpu::kMaxDirectSlots <= kDpuSmmuWritebackSlot);
+static_assert(native_dpu::kMaxSlotPages <= kDpuSmmuSlotPages);
+'''
+            break
+subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-x', 'c++', *includes, '-'],
+               input=slot_check, text=True, check=True)
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
@@ -341,7 +432,7 @@ struct ExtHarness {
     int pendingSlot = -1;
     uint32_t activeWidth = 1920u;
     uint32_t activeHeight = 1080u;
-    bool pendingDpuStop = false;
+    bool pendingDpuStop = false, detachedLatch = true;
     IOTimerEventSource timer{};
     IOTimerEventSource *stopRetryTimer = &timer;
 #include "ext_methods.inc"
@@ -382,13 +473,13 @@ int main() {
     gStopSucceeds = false;
     const unsigned unmapsBefore = gUnmaps;
     assert(!h.tryStopDpuAndReleaseSlots());
-    assert(h.pendingDpuStop && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
+    assert(h.pendingDpuStop && h.detachedLatch && h.timer.timeouts == 1u && h.timer.lastMs == 100u);
     assert(gUnmaps == unmapsBefore && h.directSlots[s1].surface == &surf && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
 
     // 5. Once stop succeeds, tryStopDpuAndReleaseSlots() cancels retry and cleanly releases all slots.
     gStopSucceeds = true;
     assert(h.tryStopDpuAndReleaseSlots());
-    assert(!h.pendingDpuStop && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
+    assert(!h.pendingDpuStop && !h.detachedLatch && h.timer.cancels == 1u && h.shownSlot == -1 && h.pendingSlot == -1);
     assert(gSlotMapped[4] == 0u && gSlotMapped[5] == 0u && gSlotMapped[6] == 0u);
     assert(surf.refs == 1 && linMem.refs == 1 && linMem.prepares == 0);
     assert(compA.refs == 1 && compA.prepares == 0 && compB.refs == 1 && compB.prepares == 0);

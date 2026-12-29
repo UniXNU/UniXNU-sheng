@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan test for package/ShengDpu9Backend.cpp."""
+import argparse
 import subprocess
 import sys
 import tempfile
@@ -17,12 +18,16 @@ def find_include(candidates, marker):
 
 
 def main():
-    gop = find_include([
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gop', type=Path)
+    parser.add_argument('--kit', type=Path)
+    args = parser.parse_args()
+    gop = args.gop or find_include([
         ROOT / 'drivers/GopFramebuffer',
         ORG / 'GopFramebuffer',
         ORG / 'UniXNU/drivers/GopFramebuffer',
     ], 'NativeDpuBackend.h')
-    sm8550 = find_include([
+    sm8550 = args.kit or find_include([
         ROOT / 'kits/Sm8550Platform',
         ORG / 'UniXNU-sm8550-common/kits/Sm8550Platform',
         ORG / 'UniXNU/kits/Sm8550Platform',
@@ -30,15 +35,20 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='sheng-dpu9-') as td:
         exe = Path(td) / 'sheng_dpu9_backend_host'
-        subprocess.run([
-            'clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
-            '-O1', '-g', '-fsanitize=address,undefined',
-            '-I', str(gop),
-            '-I', str(sm8550),
-            str(ROOT / 'package/tests/sheng_dpu9_backend_host.cpp'),
-            '-o', str(exe),
-        ], check=True)
-        subprocess.run([str(exe)], check=True)
+        cases = [
+            ("sheng_dpu9_backend_host", []),
+            ("sheng_dpu9_video_host", ["-DSHENG_DPU_PHYSICAL_DISPLAY=1"]),
+        ]
+        if 'NATIVE_DPU_HAS_DEDICATED_CURSOR' in (gop / 'NativeDpuBackend.h').read_text():
+            cases.append(("sheng_dpu9_drag_host", ["-DSHENG_DPU_PHYSICAL_DISPLAY=1"]))
+        for name, options in cases:
+            subprocess.run([
+                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-O1", "-g", "-fsanitize=address,undefined", *options,
+                "-I", str(gop), "-I", str(sm8550),
+                str(ROOT / f"package/tests/{name}.cpp"), "-o", str(exe),
+            ], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':
