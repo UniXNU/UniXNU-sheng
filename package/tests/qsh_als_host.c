@@ -18,6 +18,9 @@ static unsigned gChecks;
 extern volatile int32_t native_als_stats[16];
 extern volatile uint32_t native_als_ev_stats[16];
 extern char native_als_pkt_log[640];
+extern volatile int32_t native_als_cct_stats[16];
+extern volatile uint32_t native_als_cct_bits[8];
+extern volatile int32_t native_als_cct_milli[8];
 extern int sheng_als_enabled(void);
 extern void sheng_als_attach(void);
 extern void sheng_als_notify_manual(int32_t nits_16_16);
@@ -209,6 +212,32 @@ static size_t build_als_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t
     return w.pos;
 }
 
+static size_t build_cct_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t kelvin_bits)
+{
+    uint8_t inner[64];
+    uint8_t fp[4];
+    qshpb_writer iw;
+    qshpb_writer_init(&iw, inner, sizeof inner);
+    wr32(fp, kelvin_bits);
+    qshpb_put_bytes(&iw, 1u, fp, sizeof fp);
+    qshpb_put_uint64(&iw, 2u, 3u);
+    CHECK(iw.err == QSHPB_OK);
+
+    qshpb_writer w;
+    size_t m1 = 0, m2 = 0;
+    qshpb_writer_init(&w, out, cap);
+    qshpb_submsg_begin(&w, 1u, &m1);
+    qshpb_put_fixed64(&w, 1u, src.low);
+    qshpb_put_fixed64(&w, 2u, src.high);
+    qshpb_submsg_end(&w, m1);
+    qshpb_submsg_begin(&w, 2u, &m2);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_bytes(&w, 3u, inner, iw.pos);
+    qshpb_submsg_end(&w, m2);
+    CHECK(w.err == QSHPB_OK);
+    return w.pos;
+}
+
 static uint32_t decode_last_tx_msgid(void)
 {
     CHECK(gLastTxLen > 32u + 12u);
@@ -312,6 +341,7 @@ static void test_controller_behavior(void)
 static void test_lifecycle(void)
 {
     const QshSuid als = {0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+    const QshSuid cct = {0x2233445566778899ULL, 0xAABBCCDDEEFF0011ULL};
     uint8_t pb[160];
 
     /* als=0: completely inert */
@@ -328,14 +358,31 @@ static void test_lifecycle(void)
     sheng_als_attach();
     CHECK(sheng_als_enabled());
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
     size_t n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(native_als_stats[6] == 1 && native_als_stats[8] == 150000 && native_als_stats[10] == 140);
     CHECK(gBlUpdates == 0u);
+
+    /* Front CCT sensor: SUID lookup, enable, and Kelvin data[0] event */
+    n = build_suid_event_pb(pb, sizeof pb, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 4u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(native_als_cct_stats[0] == 4 && native_als_cct_stats[1] == (int32_t)(uint32_t)cct.low &&
+          native_als_cct_stats[2] == (int32_t)(uint32_t)cct.high);
+    const uint32_t cct_bits = f32_bits(6382.0f);
+    const unsigned hid_reports_before = gHidReports;
+    n = build_cct_event_pb(pb, sizeof pb, cct, cct_bits);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(native_als_cct_stats[0] == 5 && native_als_cct_stats[3] == 1 && native_als_cct_stats[5] == 1);
+    CHECK(native_als_cct_stats[6] == 1 && native_als_cct_bits[0] == cct_bits &&
+          native_als_cct_bits[1] == 0u);
+    CHECK(native_als_cct_milli[0] == 6382000 && native_als_cct_stats[10] == 6382000 &&
+          native_als_cct_stats[11] == 6382);
+    CHECK(native_als_stats[6] == 1 && gHidReports == hid_reports_before && gBlUpdates == 0u);
 
     /* als=2: closed-loop writes backlight, display-off disables on ADSP thread, BYE resets */
     gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gNowMs = 1000u;
@@ -352,11 +399,11 @@ static void test_lifecycle(void)
     sheng_als_notify_display(0);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(10.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && native_als_stats[12] == 1 && gBlUpdates == 1u);
+    CHECK(gTxCount == 3u && native_als_stats[12] == 1 && gBlUpdates == 1u);
 
     /* Duplicate NEW_SERVER for the same node:port must not restart the stream */
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 2u && native_als_stats[1] == 6);
+    CHECK(gTxCount == 3u && native_als_stats[1] == 6);
 
     /* NaN sample increments parse errors; display-on resumes updates immediately */
     sheng_als_notify_display(1);
@@ -377,10 +424,10 @@ static void test_lifecycle(void)
     sheng_als_attach();
     sheng_als_notify_display(0);
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG && native_als_stats[1] == 5);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG && native_als_stats[1] == 5);
     const int32_t sup_before = native_als_stats[12];
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
@@ -484,16 +531,16 @@ static void test_lifecycle(void)
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u);
+    CHECK(gTxCount == 2u);
     const QshSuid zero = {0u, 0u};
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", zero);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 1u && native_als_stats[1] == 3);
+    CHECK(gTxCount == 2u && native_als_stats[1] == 3);
     CHECK(strstr(native_als_pkt_log, "768:") != NULL);
 
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
 }
 
 static void test_als_hid_core(void)

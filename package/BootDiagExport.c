@@ -426,6 +426,11 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charger_diag, CTLTYPE_STRING | CTLFLAG_RD | 
 extern volatile int32_t native_als_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_als_ev_stats[16] __attribute__((weak_import));
 extern char native_als_pkt_log[640] __attribute__((weak_import));
+extern volatile int32_t native_als_cct_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_als_cct_bits[8] __attribute__((weak_import));
+extern volatile int32_t native_als_cct_milli[8] __attribute__((weak_import));
+extern volatile uint8_t native_als_cct_raw[32] __attribute__((weak_import));
+extern volatile int32_t native_als_cct_raw_len __attribute__((weak_import));
 extern volatile int32_t native_qrtr_stats[16] __attribute__((weak_import));
 extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
@@ -434,7 +439,7 @@ extern char native_fastrpc_misses[192] __attribute__((weak_import));
 extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  const size_t cap = 2304u;
+  const size_t cap = 3072u;
   char *text = IOMallocData(cap);
   if (!text) return ENOMEM;
   size_t at = 0;
@@ -447,6 +452,41 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, cap - at, f_als,
                      a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_cct_stats) {
+    static const char f_cct[] BDE_DC =
+      "cct: st=%d suid=%x:%x rx=%d err=%d smp=%d n=%d src=%x ec=%d acc=%d K=%d\n";
+    const volatile int32_t *r = native_als_cct_stats;
+    int n = snprintf(text + at, cap - at, f_cct,
+                     r[0], (unsigned)r[1], (unsigned)r[2], r[3], r[4], r[5], r[6],
+                     (unsigned)r[7], r[8], r[9], r[11]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_cct_stats && native_als_cct_stats[5] > 0 &&
+      &native_als_cct_bits && &native_als_cct_milli) {
+    static const char f_cctd[] BDE_DC =
+      "cct-data: bits=%08x,%08x,%08x,%08x,%08x,%08x milli=%d,%d,%d,%d,%d,%d\n";
+    const volatile uint32_t *rb = native_als_cct_bits;
+    const volatile int32_t *rm = native_als_cct_milli;
+    int n = snprintf(text + at, cap - at, f_cctd,
+                     (unsigned)rb[0], (unsigned)rb[1], (unsigned)rb[2],
+                     (unsigned)rb[3], (unsigned)rb[4], (unsigned)rb[5],
+                     rm[0], rm[1], rm[2], rm[3], rm[4], rm[5]);
+    if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
+  }
+  if (&native_als_cct_raw_len && native_als_cct_raw_len > 0 && &native_als_cct_raw) {
+    static const char hexd[] = "0123456789abcdef";
+    char raw_hex[65];
+    const int raw_len = native_als_cct_raw_len < 32 ? native_als_cct_raw_len : 32;
+    for (int i = 0; i < raw_len; ++i) {
+      const unsigned b = native_als_cct_raw[i];
+      raw_hex[i * 2] = hexd[(b >> 4) & 15u];
+      raw_hex[i * 2 + 1] = hexd[b & 15u];
+    }
+    raw_hex[raw_len * 2] = 0;
+    static const char f_cctraw[] BDE_DC = "cct-raw: len=%d hex=%s\n";
+    int n = snprintf(text + at, cap - at, f_cctraw, native_als_cct_raw_len, raw_hex);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
   if (&native_als_ev_stats) {

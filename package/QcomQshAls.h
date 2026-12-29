@@ -39,6 +39,7 @@ extern "C" {
 #define QSH_CLIENT_PROC_APSS            1u
 #define QSH_DELIVERY_WAKEUP             0u
 #define QSH_DELIVERY_NO_WAKEUP          1u
+#define QSH_MAX_SENSOR_VALUES           8u
 
 /* Auto-brightness curve bounds matching AppleARMBacklight.cpp (sheng minimum DBV 100) */
 #define SHENG_ALS_MIN_MILLINITS         1355u       /* kMacMarketingTable[0] = 0x00015ae1 */
@@ -282,7 +283,9 @@ typedef struct {
     QshSuid found_suid;
     int has_sensor_data;
     uint32_t data_count;
-    uint32_t data_bits[4]; /* raw IEEE-754 float bits */
+    uint32_t data_bits[QSH_MAX_SENSOR_VALUES]; /* raw IEEE-754 float bits */
+    uint8_t standard_payload[32];
+    uint32_t standard_payload_len;
     uint32_t accuracy;
     uint32_t suid_count;
     uint32_t ev_count;
@@ -394,6 +397,9 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                 }
                 if (rc != QSHPB_END) return -1;
             } else if (msg_id == QSH_MSGID_STD_SENSOR_EVENT && pay && plen > 0u) {
+                out->standard_payload_len = (uint32_t)plen;
+                const size_t raw_cpy = plen < sizeof(out->standard_payload) ? plen : sizeof(out->standard_payload);
+                for (size_t k = 0; k < raw_cpy; k++) out->standard_payload[k] = pay[k];
                 qshpb_reader dr;
                 qshpb_reader_init(&dr, pay, plen);
                 uint32_t df = 0, dw = 0;
@@ -404,14 +410,14 @@ static inline int qsh_pb_parse_client_event(const uint8_t *pb, size_t pb_len, Qs
                         if (qshpb_get_bytes(&dr, dw, &fp, &flen) != QSHPB_OK) return -1;
                         if (flen % 4u != 0u) return -1;
                         size_t cnt = flen / 4u;
-                        for (size_t k = 0; k < cnt && out->data_count < 4u; k++) {
+                        for (size_t k = 0; k < cnt && out->data_count < QSH_MAX_SENSOR_VALUES; k++) {
                             out->data_bits[out->data_count++] = qsh_rd32(fp + k * 4u);
                         }
                         out->has_sensor_data = 1;
                     } else if (df == 1u && dw == QSHPB_WT_I32) {
                         uint32_t bits = 0;
                         if (qshpb_get_fixed32(&dr, dw, &bits) != QSHPB_OK) return -1;
-                        if (out->data_count < 4u) out->data_bits[out->data_count++] = bits;
+                        if (out->data_count < QSH_MAX_SENSOR_VALUES) out->data_bits[out->data_count++] = bits;
                         out->has_sensor_data = 1;
                     } else if (df == 2u && dw == QSHPB_WT_VARINT) {
                         uint64_t st = 0;

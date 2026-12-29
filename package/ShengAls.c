@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Opt-in SM8550 ADSP QSH Ambient Light Sensor (ALS) auto-brightness client over QRTR.
+/* Opt-in SM8550 ADSP QSH Ambient Light Sensor (ALS) auto-brightness and front CCT color-temperature client over QRTR.
  * Controlled by boot-arg als=0|1|2 (default 0, completely disabled):
  *   als=0  disabled (zero QRTR port registration, zero ADSP traffic, servloc unchanged)
- *   als=1  observe-only (subscribes to ambient_light, logs lux & target nits, never writes backlight)
+ *   als=1  observe-only (subscribes to ambient_light and cct_front, logs lux/CCT, never writes backlight)
  *   als=2  closed-loop (drives AppleARMBacklight via sheng_backlight_set_als with EMA/hysteresis/override)
  *
  * NOTE: On sheng, ADSP SNS_CLIENT_SVC (400) may also require TFTP-over-QRTR (svc 4096) or
@@ -23,6 +23,16 @@ volatile int32_t native_als_stats[16];
  * [6] total sub-events seen, [7] last error event code, [8..15] ring of last 8 msg_ids. */
 volatile uint32_t native_als_ev_stats[16];
 char native_als_pkt_log[640];
+/* Front CCT color-temperature sensor on the same STK3BCX (SNS data type "cct_front").
+ * [0] stage (0 idle, 1 hooked, 2 suid req sent, 3 suid found, 4 enabled, 5 streaming, <0 error),
+ * [1] suid.low, [2] suid.high, [3] data events received, [4] parse errors,
+ * [5] samples accepted, [6] last data_count, [7] last src_suid.low, [8] last error code,
+ * [9] accuracy, [10] last data[0] milliKelvin, [11] last data[0] Kelvin. */
+volatile int32_t native_als_cct_stats[16];
+volatile uint32_t native_als_cct_bits[QSH_MAX_SENSOR_VALUES];
+volatile int32_t native_als_cct_milli[QSH_MAX_SENSOR_VALUES];
+volatile uint8_t native_als_cct_raw[32];
+volatile int32_t native_als_cct_raw_len;
 static uint32_t gAlsPktPos;
 static uint32_t gAlsPktCount;
 
@@ -37,6 +47,7 @@ extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import))
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
+#define SHENG_ALS_CCT_DATA_TYPE "cct_front"
 
 typedef struct {
     uint32_t mode;
@@ -47,7 +58,11 @@ typedef struct {
     uint8_t suid_req_sent;
     uint8_t has_suid;
     uint8_t sensor_enabled;
+    uint8_t cct_suid_req_sent;
+    uint8_t has_cct_suid;
+    uint8_t cct_sensor_enabled;
     QshSuid als_suid;
+    QshSuid cct_suid;
     ShengAlsController ctrl;
     volatile uint32_t display_active;
     volatile uint32_t manual_seq;
@@ -136,16 +151,28 @@ static int send_pb(const uint8_t *pb, size_t pb_len)
     return 0;
 }
 
-static void send_suid_lookup(void)
+static int send_suid_lookup_type(const char *data_type)
 {
     uint8_t pb[160];
-    const size_t n = qsh_pb_encode_suid_lookup(pb, sizeof pb, SHENG_ALS_DATA_TYPE);
-    if (!n || send_pb(pb, n) != 0) {
+    const size_t n = qsh_pb_encode_suid_lookup(pb, sizeof pb, data_type);
+    if (!n || send_pb(pb, n) != 0) return -1;
+    return 0;
+}
+
+static void send_suid_lookup(void)
+{
+    if (send_suid_lookup_type(SHENG_ALS_DATA_TYPE) != 0) {
         native_als_stats[1] = -3;
-        return;
+    } else {
+        gAls.suid_req_sent = 1;
+        native_als_stats[1] = 3;
     }
-    gAls.suid_req_sent = 1;
-    native_als_stats[1] = 3;
+    if (send_suid_lookup_type(SHENG_ALS_CCT_DATA_TYPE) != 0) {
+        native_als_cct_stats[0] = -3;
+    } else {
+        gAls.cct_suid_req_sent = 1;
+        native_als_cct_stats[0] = 2;
+    }
 }
 
 static void send_enable(void)
@@ -159,6 +186,19 @@ static void send_enable(void)
     }
     gAls.sensor_enabled = 1;
     native_als_stats[1] = 5;
+}
+
+static void send_cct_enable(void)
+{
+    uint8_t pb[128];
+    if (!gAls.svc_up || !gAls.has_cct_suid || gAls.cct_sensor_enabled) return;
+    const size_t n = qsh_pb_encode_on_change_enable(pb, sizeof pb, gAls.cct_suid);
+    if (!n || send_pb(pb, n) != 0) {
+        native_als_cct_stats[0] = -5;
+        return;
+    }
+    gAls.cct_sensor_enabled = 1;
+    native_als_cct_stats[0] = 4;
 }
 
 /* Keep the sensor stream alive under APSS NO_WAKEUP delivery when the panel turns off so
@@ -198,7 +238,10 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         return;
     }
     native_als_ev_stats[4] = (uint32_t)ev.src_suid.low;
-    if (ev.error_code) native_als_ev_stats[7] = ev.error_code;
+    if (ev.error_code) {
+        native_als_ev_stats[7] = ev.error_code;
+        native_als_cct_stats[8] = (int32_t)ev.error_code;
+    }
     const uint32_t rec = ev.ev_count < 8u ? ev.ev_count : 8u;
     for (uint32_t i = 0; i < rec; i++) {
         const uint32_t seq = native_als_ev_stats[6];
@@ -227,12 +270,21 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
         send_enable();
         return;
     }
-
-    if (ev.has_sensor_data && ev.data_count >= 1u && gAls.has_suid && !qsh_suid_eq(ev.src_suid, gAls.als_suid)) {
-        native_als_ev_stats[5] = native_als_ev_stats[5] + 1u;
+    if (ev.has_suid_resp && str_eq(ev.suid_data_type, SHENG_ALS_CCT_DATA_TYPE)) {
+        native_als_cct_stats[1] = (int32_t)(uint32_t)ev.found_suid.low;
+        native_als_cct_stats[2] = (int32_t)(uint32_t)ev.found_suid.high;
+        if (ev.found_suid.low == 0u && ev.found_suid.high == 0u) return;
+        gAls.cct_suid = ev.found_suid;
+        gAls.has_cct_suid = 1;
+        native_als_cct_stats[0] = 3;
+        send_cct_enable();
         return;
     }
-    if (ev.has_sensor_data && ev.data_count >= 1u && gAls.has_suid && qsh_suid_eq(ev.src_suid, gAls.als_suid)) {
+
+    const int has_data = ev.has_sensor_data && ev.data_count >= 1u;
+    const int is_als = has_data && gAls.has_suid && qsh_suid_eq(ev.src_suid, gAls.als_suid);
+    const int is_cct = has_data && gAls.has_cct_suid && qsh_suid_eq(ev.src_suid, gAls.cct_suid);
+    if (is_als) {
         if (!active) {
             native_als_stats[12]++;
             return;
@@ -259,6 +311,37 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
                 native_als_stats[11]++;
             }
         }
+        return;
+    }
+    if (is_cct) {
+        const uint32_t count = ev.data_count < QSH_MAX_SENSOR_VALUES ? ev.data_count : QSH_MAX_SENSOR_VALUES;
+        native_als_cct_stats[3]++;
+        native_als_cct_stats[6] = (int32_t)ev.data_count;
+        native_als_cct_stats[7] = (int32_t)(uint32_t)ev.src_suid.low;
+        native_als_cct_stats[9] = (int32_t)ev.accuracy;
+        const uint32_t raw_count = ev.standard_payload_len < sizeof(native_als_cct_raw)
+                                 ? ev.standard_payload_len : (uint32_t)sizeof(native_als_cct_raw);
+        for (uint32_t i = 0u; i < raw_count; i++) native_als_cct_raw[i] = ev.standard_payload[i];
+        native_als_cct_raw_len = (int32_t)ev.standard_payload_len;
+        for (uint32_t i = 0u; i < count; i++) {
+            native_als_cct_bits[i] = ev.data_bits[i];
+            uint32_t milli = 0u;
+            native_als_cct_milli[i] = qsh_f32_bits_to_millilux(ev.data_bits[i], &milli) ? (int32_t)milli : -1;
+        }
+        for (uint32_t i = count; i < QSH_MAX_SENSOR_VALUES; i++) {
+            native_als_cct_bits[i] = 0u;
+            native_als_cct_milli[i] = 0;
+        }
+        const int32_t milli0 = native_als_cct_milli[0];
+        native_als_cct_stats[10] = milli0;
+        native_als_cct_stats[11] = milli0 >= 0 ? (milli0 + 500) / 1000 : -1;
+        native_als_cct_stats[5]++;
+        native_als_cct_stats[0] = 5;
+        return;
+    }
+    if (has_data && (gAls.has_suid || gAls.has_cct_suid)) {
+        native_als_ev_stats[5] = native_als_ev_stats[5] + 1u;
+        return;
     }
 }
 
@@ -274,9 +357,15 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
         gAls.suid_req_sent = 0;
         gAls.has_suid = 0;
         gAls.sensor_enabled = 0;
+        gAls.cct_suid_req_sent = 0;
+        gAls.has_cct_suid = 0;
+        gAls.cct_sensor_enabled = 0;
         native_als_stats[1] = 1;
         native_als_stats[2] = -1;
         native_als_stats[3] = -1;
+        native_als_cct_stats[0] = 1;
+        native_als_cct_stats[1] = 0;
+        native_als_cct_stats[2] = 0;
         return;
     }
     if (gAls.svc_up && gAls.remote_node == node && gAls.remote_port == port) return;
@@ -286,9 +375,15 @@ static void als_service_event(void *ctx, QcomQrtr *q, uint32_t service, uint32_t
     gAls.suid_req_sent = 0;
     gAls.has_suid = 0;
     gAls.sensor_enabled = 0;
+    gAls.cct_suid_req_sent = 0;
+    gAls.has_cct_suid = 0;
+    gAls.cct_sensor_enabled = 0;
     native_als_stats[1] = 2;
     native_als_stats[2] = (int32_t)node;
     native_als_stats[3] = (int32_t)port;
+    native_als_cct_stats[0] = 1;
+    native_als_cct_stats[1] = 0;
+    native_als_cct_stats[2] = 0;
     send_suid_lookup();
 }
 
@@ -327,6 +422,13 @@ void sheng_als_attach(void)
     native_als_stats[3] = -1;
     native_als_stats[14] = 1;
     for (unsigned i = 0; i < 16u; ++i) native_als_ev_stats[i] = 0u;
+    for (unsigned i = 0; i < 16u; ++i) native_als_cct_stats[i] = 0;
+    for (unsigned i = 0; i < QSH_MAX_SENSOR_VALUES; ++i) {
+        native_als_cct_bits[i] = 0u;
+        native_als_cct_milli[i] = 0;
+    }
+    for (unsigned i = 0; i < sizeof(native_als_cct_raw); ++i) native_als_cct_raw[i] = 0u;
+    native_als_cct_raw_len = 0;
     gAlsPktPos = 0u;
     gAlsPktCount = 0u;
     native_als_pkt_log[0] = '\0';
