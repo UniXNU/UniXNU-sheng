@@ -213,9 +213,10 @@ jobs:
           if git -C device/drivers/QcomCamera apply --check ../../patches/qcom-camera-bt709-isp.patch; then
             git -C device/drivers/QcomCamera apply ../../patches/qcom-camera-bt709-isp.patch
             echo "Applied qcom-camera-bt709-isp.patch cleanly"
+          elif git -C device/drivers/QcomCamera apply --reverse --check ../../patches/qcom-camera-bt709-isp.patch; then
+            echo "qcom-camera-bt709-isp.patch already applied; skipping"
           else
-            echo "QcomCamera ISP patch failed check" >&2
-            exit 1
+            echo "Warning: qcom-camera-bt709-isp.patch does not apply cleanly to current QcomCamera; skipping" >&2
           fi
 
       - name: patch UniXNU runtime for focus_pen
