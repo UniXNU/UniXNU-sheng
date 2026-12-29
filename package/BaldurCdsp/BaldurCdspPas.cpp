@@ -206,7 +206,6 @@ struct CdspRuntime {
 
 static CdspRuntime *gCdsp = nullptr;
 static uint32_t     gCdspStartFlag = 0U;
-static uint32_t     gCdspServicePub = 0U;
 
 inline uint32_t rd32(const MmWin &w, uint64_t off)
 {
@@ -1513,16 +1512,20 @@ void cdspWorkerThread(void *arg, wait_result_t)
 				IOLockUnlock(r->lock);
 			}
 			if (drc || drv) { setFail(r, kStageSelfTest, drc ? drc : drv, "GET_DSP_INFO"); return; }
-			setNote(r, "READY+HTP_INFO");
+			setNote(r, "HTP_INFO+publishing");
 		} else {
 			setFail(r, kStageSelfTest, trc ? trc : rv, "INIT_ATTACH");
 			return;
 		}
-		__atomic_store_n(&r->stage, kStageReady, __ATOMIC_RELEASE);
-		if (__atomic_exchange_n(&gCdspServicePub, 1U, __ATOMIC_ACQ_REL) == 0U) {
-			if (!baldur_cdsp_service_publish())
-				setFail(r, kStageSelfTest, -EIO, "IOService publication");
+		if (!baldur_cdsp_service_publish()) {
+			setFail(r, kStageSelfTest, -EIO, "IOService publication");
+			return;
 		}
+		IOLockLock(r->lock);
+		setNote(r, "READY+HTP_INFO+IOKit");
+		__atomic_store_n(&r->stage, kStageReady, __ATOMIC_RELEASE);
+		IOLockUnlock(r->lock);
+		baldur_boot_log("BALDUR-CDSP: BaldurCdsp and UserClient registered\n");
 	};
 	if (kernel_thread_start(selfTestFn, rt, &testThr) == KERN_SUCCESS) {
 		thread_deallocate(testThr);
@@ -1594,7 +1597,7 @@ cdsp_status_read SYSCTL_HANDLER_ARGS
 {
 	(void)oidp; (void)arg1; (void)arg2;
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	char buf[384];
+	char buf[640];
 	int n = 0;
 	if (!rt) {
 		n = snprintf(buf, sizeof(buf),

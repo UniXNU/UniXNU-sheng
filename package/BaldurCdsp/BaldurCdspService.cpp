@@ -4,6 +4,7 @@
  * IOKit Service ("BaldurCdsp") & UserClient ("BaldurCdspUserClient") exposing
  * zero-copy Hexagon HTP v73 FastRPC sessions to macOS userspace (libcdsprpc.dylib).
  */
+#include <mach/kmod.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -14,18 +15,17 @@
 #include "BaldurCdsp.h"
 #include "BaldurCdspAbi.h"
 
+extern kmod_info_t g_kernel_kmod_info;
 extern "C" void baldur_cdsp_meta_init(void)
     __asm__("__GLOBAL__sub_I_BaldurCdspService.cpp");
 
 class BaldurCdsp : public IOService {
 	OSDeclareDefaultStructors(BaldurCdsp)
 public:
-	bool startCdsp() {
-		setProperty("IOUserClientClass", "BaldurCdspUserClient");
-		setProperty("BaldurCdspAbiVersion", static_cast<uint64_t>(BALDUR_CDSP_ABI_VERSION), 32U);
-		setProperty("BaldurCdspArch", "Hexagon-HTP-v73");
-		registerService();
-		return true;
+	bool configureCdsp() {
+		return setProperty("IOUserClientClass", "BaldurCdspUserClient") &&
+		       setProperty("BaldurCdspAbiVersion", static_cast<uint64_t>(BALDUR_CDSP_ABI_VERSION), 32U) &&
+		       setProperty("BaldurCdspArch", "Hexagon-HTP-v73");
 	}
 };
 OSDefineMetaClassAndStructors(BaldurCdsp, IOService)
@@ -212,19 +212,45 @@ OSDefineMetaClassAndStructors(BaldurCdspUserClient, IOUserClient)
 extern "C" bool
 baldur_cdsp_service_publish(void)
 {
-	static uint32_t gMetaInited = 0U;
-	if (__atomic_exchange_n(&gMetaInited, 1U, __ATOMIC_ACQ_REL) == 0U) {
-		baldur_cdsp_meta_init();
+	// Called once by the sole cold-boot self-test thread. Never re-run
+	// static constructors after a failed postModLoad.
+	static uint32_t attempted = 0U;
+	if (__atomic_exchange_n(&attempted, 1U, __ATOMIC_ACQ_REL)) return false;
+	IOService *provider = IOService::getPlatform();
+	if (!provider) return false;
+	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+	if (!handle) {
+		printf("BALDUR-CDSP: preModLoad failed\n");
+		return false;
+	}
+	baldur_cdsp_meta_init();
+	const OSReturn rc = OSMetaClass::postModLoad(handle);
+	if (rc != kOSReturnSuccess) {
+		printf("BALDUR-CDSP: postModLoad failed 0x%x\n", (unsigned)rc);
+		return false;
+	}
+	// IOServiceMatching and IOServiceOpen require both names in the registry.
+	const auto registered = [](const OSMetaClass *meta) {
+		const OSSymbol *name = meta->getClassNameSymbol();
+		return name && OSMetaClass::getMetaClassWithName(name) == meta;
+	};
+	if (!registered(BaldurCdsp::metaClass) || !registered(BaldurCdspUserClient::metaClass)) {
+		printf("BALDUR-CDSP: metaclass lookup failed\n");
+		return false;
 	}
 	BaldurCdsp *svc = OSTypeAlloc(BaldurCdsp);
-	if (!svc || !svc->init() || !svc->attach(IOService::getPlatform())) {
+	if (!svc || !svc->init() || !svc->configureCdsp() || !svc->attach(provider)) {
 		if (svc) svc->release();
 		return false;
 	}
-	if (!svc->start(IOService::getPlatform()) || !svc->startCdsp()) {
-		svc->detach(IOService::getPlatform());
+	if (!svc->start(provider)) {
+		svc->detach(provider);
 		svc->release();
 		return false;
 	}
-	return true;
+	svc->registerService(kIOServiceSynchronous);
+	const bool published = (svc->getState() & kIOServiceRegisteredState) && !svc->isInactive();
+	if (!published) svc->terminate();
+	svc->release(); // The registry retains an attached service.
+	return published;
 }
