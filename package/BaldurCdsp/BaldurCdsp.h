@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Hexagon HTP v81 Compute DSP (CDSP / NPU) Public Kernel API.
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Hexagon HTP v73 Compute DSP (CDSP / NPU) Public Kernel API.
  */
 #ifndef BALDUR_CDSP_H
 #define BALDUR_CDSP_H

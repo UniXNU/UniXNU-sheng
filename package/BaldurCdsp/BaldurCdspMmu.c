@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
  * Dynamic Apps-SMMU Stage-1 4 KiB IOVA allocator & page-table manager for
- * Hexagon CDSP compute-cb buffers in [0x10040000, 0x90000000).
+ * Hexagon CDSP compute-cb buffers in [0x60080000, 0xE0000000).
  */
 #include "BaldurCdspMmu.h"
 
@@ -27,13 +27,13 @@ static uint64_t *
 ensure_l2_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 {
 	const uint32_t l1_idx = iova >> 30;
-	if (l1_idx == 0U) {
-		return mmu->l2_0_va;
+	if (l1_idx == 1U) {
+		return mmu->l2_static_va;
 	}
-	if (l1_idx > 2U) {
+	if (l1_idx < 2U || l1_idx > 3U) {
 		return NULL;
 	}
-	struct baldur_cdsp_mmu_pt_page *l2e = &mmu->l2_extra[l1_idx - 1U];
+	struct baldur_cdsp_mmu_pt_page *l2e = &mmu->l2_extra[l1_idx - 2U];
 	if (!l2e->va) {
 		uint64_t *va = NULL;
 		uint64_t pa = 0ULL;
@@ -93,8 +93,8 @@ ensure_l3_for_iova(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 		mmu->ops.clean_cache(mmu->ops.ctx, &l2[l2_idx], sizeof(uint64_t));
 	}
 	const uint32_t l1_idx = iova >> 30;
-	if (l1_idx == 1U || l1_idx == 2U) {
-		mmu->l2_extra[l1_idx - 1U].live_entries++;
+	if (l1_idx == 2U || l1_idx == 3U) {
+		mmu->l2_extra[l1_idx - 2U].live_entries++;
 	}
 	return l3;
 }
@@ -148,15 +148,15 @@ bool
 baldur_cdsp_mmu_init(struct baldur_cdsp_mmu *mmu,
                      const struct baldur_cdsp_mmu_ops *ops,
                      uint64_t *l1_va,
-                     uint64_t *l2_0_va)
+                     uint64_t *l2_static_va)
 {
-	if (!mmu || !ops || !ops->alloc_pt_page || !ops->free_pt_page || !l1_va || !l2_0_va) {
+	if (!mmu || !ops || !ops->alloc_pt_page || !ops->free_pt_page || !l1_va || !l2_static_va) {
 		return false;
 	}
 	memset(mmu, 0, sizeof(*mmu));
 	mmu->ops = *ops;
 	mmu->l1_va = l1_va;
-	mmu->l2_0_va = l2_0_va;
+	mmu->l2_static_va = l2_static_va;
 	return true;
 }
 
@@ -290,23 +290,23 @@ baldur_cdsp_mmu_unmap(struct baldur_cdsp_mmu *mmu, uint32_t iova)
 		}
 	}
 
-	/* Unlink empty dynamic L3 tables (disjoint from static arena [0x10000000, 0x10200000)). */
+	/* Unlink empty dynamic L3 tables (disjoint from static arena [0x60000000, 0x60200000)). */
 	bool unlinked = false;
 	for (uint32_t s = first_l3; s <= last_l3 && s < BALDUR_CDSP_MMU_MAX_L3; ++s) {
 		if (!mmu->l3[s].va || mmu->l3[s].live_entries != 0U) continue;
 		const uint32_t s_iova = BALDUR_CDSP_DYN_IOVA_BASE + s * BALDUR_CDSP_MMU_L3_SPAN;
 		const uint32_t l1_idx = s_iova >> 30;
 		const uint32_t l2_idx = (s_iova >> 21) & 0x1FFU;
-		uint64_t *l2 = (l1_idx == 0U) ? mmu->l2_0_va :
-		               (l1_idx <= 2U ? mmu->l2_extra[l1_idx - 1U].va : NULL);
+		uint64_t *l2 = (l1_idx == 1U) ? mmu->l2_static_va :
+		               (l1_idx >= 2U && l1_idx <= 3U ? mmu->l2_extra[l1_idx - 2U].va : NULL);
 		if (l2) {
 			l2[l2_idx] = 0ULL;
 			if (mmu->ops.clean_cache) {
 				mmu->ops.clean_cache(mmu->ops.ctx, &l2[l2_idx], sizeof(uint64_t));
 			}
-			if (l1_idx == 1U || l1_idx == 2U) {
-				if (mmu->l2_extra[l1_idx - 1U].live_entries > 0U) {
-					mmu->l2_extra[l1_idx - 1U].live_entries--;
+			if (l1_idx == 2U || l1_idx == 3U) {
+				if (mmu->l2_extra[l1_idx - 2U].live_entries > 0U) {
+					mmu->l2_extra[l1_idx - 2U].live_entries--;
 				}
 			}
 			unlinked = true;
@@ -354,9 +354,9 @@ baldur_cdsp_mmu_teardown(struct baldur_cdsp_mmu *mmu)
 	}
 	for (uint32_t e = 0U; e < 2U; ++e) {
 		if (mmu->l2_extra[e].va) {
-			mmu->l1_va[e + 1U] = 0ULL;
+			mmu->l1_va[e + 2U] = 0ULL;
 			if (mmu->ops.clean_cache) {
-				mmu->ops.clean_cache(mmu->ops.ctx, &mmu->l1_va[e + 1U], sizeof(uint64_t));
+				mmu->ops.clean_cache(mmu->ops.ctx, &mmu->l1_va[e + 2U], sizeof(uint64_t));
 			}
 		}
 	}

@@ -133,7 +133,7 @@ struct ExtCmd {
     int arg = 0;
     int rc = 0;
     volatile uint32_t pending = 0;
-    volatile uint32_t done = 0;
+    volatile uint32_t done = 1;
 };
 ExtCmd gExtCmd;
 bool gCdspRailsLoaded;
@@ -468,9 +468,11 @@ int voteCdspProxyOnThread(bool enable) {
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
     while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
+    const bool done = ((__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) |
+                        rd(gRsc, kRscTcs + gLayout.irq_status)) & gRscIrqBits) != 0;
     const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 20);
     for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    return 0;
+    return done ? 0 : -ETIMEDOUT;
 }
 
 void serviceExtCmd();
@@ -501,8 +503,8 @@ void serviceExtCmd() {
     if (gExtCmd.kind == 1u) {
         if (gQmp.state != QcomQmpOpen) rc = -ENOTCONN;
         else {
-            qcom_qmp_send(&gQmp, gExtCmd.msg);
-            if (!waitUntil(gExtCmd.timeoutMs, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
+            if (qcom_qmp_send(&gQmp, gExtCmd.msg) != QcomQmpSending) rc = -EIO;
+            else if (!waitUntil(gExtCmd.timeoutMs, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
                 qcom_qmp_abandon(&gQmp);
                 rc = -ETIMEDOUT;
             } else {
@@ -790,7 +792,6 @@ extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
-    gExtCmd.lock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.
@@ -808,8 +809,10 @@ extern "C" int sheng_ipcc_register(uint32_t client, uint32_t signal, ShengIpccHa
     const uint32_t cnt = __atomic_load_n(&gExtIpccCount, __ATOMIC_RELAXED);
     for (unsigned i = 0; i < cnt && i < kExtIpccMax; ++i) {
         if (gExtIpcc[i].id == id) {
-            gExtIpcc[i].context = context;
-            gExtIpcc[i].handler = handler;
+            if (gExtIpcc[i].context != context || gExtIpcc[i].handler != handler) {
+                IOLockUnlock(gClientLock);
+                return -EBUSY;
+            }
             IOLockUnlock(gClientLock);
             wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
             return 0;
@@ -841,8 +844,18 @@ extern "C" void sheng_ipcc_get_stats(uint32_t *irqs, uint32_t *unhandled, uint32
 }
 
 static int runExtCmd(uint32_t kind, const char *msg, uint32_t timeoutMs, int arg) {
-    if (!gExtCmd.lock || native_adsp_stats[0] < StReady) return -EAGAIN;
-    IOLockLock(gExtCmd.lock);
+    if (!gClientLock || native_adsp_stats[0] < StReady) return -EAGAIN;
+    IOLockLock(gClientLock);
+    if (!gExtCmd.lock) gExtCmd.lock = IOLockAlloc();
+    IOLock *lock = gExtCmd.lock;
+    IOLockUnlock(gClientLock);
+    if (!lock) return -ENOMEM;
+    // A timed-out caller may still have a command executing on the ADSP thread.
+    IOLockLock(lock);
+    if (!__atomic_load_n(&gExtCmd.done, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(lock);
+        return -EBUSY;
+    }
     gExtCmd.kind = kind;
     gExtCmd.arg = arg;
     gExtCmd.timeoutMs = timeoutMs ? timeoutMs : 1000u;
@@ -862,7 +875,9 @@ static int runExtCmd(uint32_t kind, const char *msg, uint32_t timeoutMs, int arg
         thread_block(THREAD_CONTINUE_NULL);
     }
     const int rc = __atomic_load_n(&gExtCmd.done, __ATOMIC_ACQUIRE) ? gExtCmd.rc : -ETIMEDOUT;
-    IOLockUnlock(gExtCmd.lock);
+    if (rc == -ETIMEDOUT && __atomic_exchange_n(&gExtCmd.pending, 0u, __ATOMIC_ACQ_REL))
+        __atomic_store_n(&gExtCmd.done, 1u, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
     return rc;
 }
 

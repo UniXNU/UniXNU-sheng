@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
  * Dynamic Apps-SMMU Stage-1 4 KiB IOVA allocator & page-table manager for
- * Hexagon CDSP compute-cb buffers in [0x10040000, 0x90000000) (2 GiB dynamic IOVA).
+ * Hexagon CDSP compute-cb buffers in [0x60080000, 0xE0000000) (2 GiB dynamic IOVA).
  *
- * Strictly disjoint from the 256 KiB kernel FastRPC arena [0x10000000, 0x10040000).
+ * Strictly disjoint from the 512 KiB kernel FastRPC arena [0x60000000, 0x60080000).
  * Separates allocations by 4 KiB guard holes and invalidates TLB exclusively
  * via CB_TLBIASID + TLBSYNC (never CB_TLBIALL).
  * Pure freestanding C11; host ASan/UBSan testable.
@@ -20,16 +20,16 @@
 extern "C" {
 #endif
 
-#define BALDUR_CDSP_ARENA_IOVA_BASE  0x10000000U /* 512 KiB dual-slot kernel FastRPC arena (static L3) */
+#define BALDUR_CDSP_ARENA_IOVA_BASE  0x60000000U /* 512 KiB dual-slot kernel FastRPC arena (static L3) */
 #define BALDUR_CDSP_SLOT_SIZE        0x00040000U /* 256 KiB per slot (forward + reverse listener) */
 #define BALDUR_CDSP_ARENA_IOVA_SIZE  0x00080000U
 #define BALDUR_CDSP_LISTENER_IOVA    (BALDUR_CDSP_ARENA_IOVA_BASE + BALDUR_CDSP_SLOT_SIZE)
-#define BALDUR_CDSP_DYN_IOVA_BASE    0x10200000U /* 2 MiB-aligned dynamic user DMA start */
-#define BALDUR_CDSP_DYN_IOVA_END     0x90000000U /* 2046 MiB dynamic IOVA */
+#define BALDUR_CDSP_DYN_IOVA_BASE    0x60200000U /* 2 MiB-aligned dynamic user DMA start */
+#define BALDUR_CDSP_DYN_IOVA_END     0xE0000000U /* 2046 MiB dynamic IOVA */
 #define BALDUR_CDSP_MMU_PAGE_SIZE    4096U
 #define BALDUR_CDSP_MMU_L3_SPAN      (512U * 4096U) /* 2 MiB per L3 table */
 #define BALDUR_CDSP_MMU_MAX_MAPS     128U
-#define BALDUR_CDSP_MMU_MAX_L3       1023U /* covers [0x10200000, 0x90000000) */
+#define BALDUR_CDSP_MMU_MAX_L3       1023U /* covers [0x60200000, 0xE0000000) */
 
 struct baldur_cdsp_mmu_pt_page {
 	uint64_t *va;
@@ -55,8 +55,8 @@ struct baldur_cdsp_mmu_ops {
 struct baldur_cdsp_mmu {
 	struct baldur_cdsp_mmu_ops     ops;
 	uint64_t                      *l1_va;
-	uint64_t                      *l2_0_va; /* [0x00000000, 0x40000000) */
-	struct baldur_cdsp_mmu_pt_page l2_extra[2]; /* [0x40000000, 0x80000000), [0x80000000, 0xC0000000) */
+	uint64_t                      *l2_static_va; /* L1 index 1 */
+	struct baldur_cdsp_mmu_pt_page l2_extra[2]; /* L1 indices 2 and 3 */
 	struct baldur_cdsp_mmu_pt_page l3[BALDUR_CDSP_MMU_MAX_L3];
 	struct baldur_cdsp_mmu_map     maps[BALDUR_CDSP_MMU_MAX_MAPS];
 	uint32_t                       active_maps;
@@ -67,7 +67,7 @@ struct baldur_cdsp_mmu {
 bool baldur_cdsp_mmu_init(struct baldur_cdsp_mmu *mmu,
                           const struct baldur_cdsp_mmu_ops *ops,
                           uint64_t *l1_va,
-                          uint64_t *l2_0_va);
+                          uint64_t *l2_static_va);
 
 uint32_t baldur_cdsp_mmu_map_pages(struct baldur_cdsp_mmu *mmu,
                                    const uint64_t *phys_pages,

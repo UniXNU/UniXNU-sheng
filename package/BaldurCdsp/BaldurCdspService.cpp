@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
  * IOKit Service ("BaldurCdsp") & UserClient ("BaldurCdspUserClient") exposing
- * zero-copy Hexagon HTP v81 FastRPC sessions to macOS userspace (libcdsprpc.dylib).
+ * zero-copy Hexagon HTP v73 FastRPC sessions to macOS userspace (libcdsprpc.dylib).
  */
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>

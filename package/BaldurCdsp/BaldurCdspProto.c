@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Hexagon HTP v81 CDSP FastRPC Wire Engine & Carveout Validator.
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Hexagon HTP v73 CDSP FastRPC Wire Engine & Carveout Validator.
  */
 #include "BaldurCdspProto.h"
 

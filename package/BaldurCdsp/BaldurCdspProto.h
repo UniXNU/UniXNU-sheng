@@ -1,15 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Hexagon HTP v81 CDSP FastRPC Wire Engine & Carveout Validator.
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Hexagon HTP v73 CDSP FastRPC Wire Engine & Carveout Validator.
  *
  * Pure freestanding C11 (-mgeneral-regs-only, zero FP/SIMD, zero bzero/memset
  * on WC memory), host ASan+UBSan testable.
  *
- * Verified SM8850P constants (kaanapali.dtsi, qcom,kaanapali-fastrpc):
- *   - qcom,dsp-iova-format = <1> -> sid_pos = 56
- *   - msg.addr & pages[i].addr   = ((uint64_t)cb_reg << 56) | iova32
- *   - rpra[i].pv                 = plain 32-bit IOVA (NO << 56!)
+ * sheng uses the legacy FastRPC format (no qcom,dsp-iova-format override).
+ *   - msg.addr & pages[i].addr   = ((uint64_t)cb_reg << 32) | iova32
+ *   - rpra[i].pv                 = plain 32-bit IOVA (NO << 32!)
  *   - 484-byte metadata trailer (fdlist 128 + crc 256 + poll 4 + perf 96),
  *     always zeroed and passed as a 4 KiB-aligned metadata page.
  */
@@ -24,7 +23,7 @@
 extern "C" {
 #endif
 
-#define BALDUR_FRPC_SID_POS          56U
+#define BALDUR_FRPC_SID_POS          32U
 #define BALDUR_FRPC_META_OFF         0x00000000U
 #define BALDUR_FRPC_META_PAGE_SZ     0x00001000U
 #define BALDUR_FRPC_META_TRAILER     0x000001E4U /* 484 B */
@@ -66,7 +65,7 @@ extern "C" {
 #define BALDUR_FRPC_SC_INIT_MEM_UNMAP   BALDUR_FRPC_SCALARS_MAKE(11U, 1U, 0U) /* 0x0B010000 */
 #define BALDUR_FRPC_SC_DSP_GET_INFO     BALDUR_FRPC_SCALARS_MAKE(0U, 1U, 1U)  /* 0x00010100 */
 
-/* SM8850P DSP IOVA encoding: (cb_reg << 56) | iova32 */
+/* SM8550 DSP IOVA encoding: (cb_reg << 32) | iova32 */
 static inline uint64_t
 baldur_cdsp_dsp_addr(uint32_t cb_reg, uint32_t iova32)
 {

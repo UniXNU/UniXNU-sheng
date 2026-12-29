@@ -115,26 +115,13 @@ static inline uint32_t baldur_adsp_boot_state(void)
 /* ---- Apps SMMU lock & bank picker (coexists with UFS/USB/ADSP/DPU/Iris) ---- */
 static inline int baldur_apps_smmu_lock(void)
 {
-    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return 0;
+    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return -ENODEV;
     return sm8550_apps_smmu_lock() ? 0 : -EBUSY;
 }
 
 static inline void baldur_apps_smmu_unlock(void)
 {
     if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
-}
-
-#define BALDUR_SMMU_OWNER_FREE 0U
-#define BALDUR_SMMU_OWNER_CDSP 1U
-static inline uint32_t baldur_apps_smmu_cb_owner(uint32_t bank)
-{
-    (void)bank;
-    return BALDUR_SMMU_OWNER_FREE;
-}
-static inline void baldur_apps_smmu_reserve_cb(uint32_t bank, uint32_t owner)
-{
-    (void)bank;
-    (void)owner;
 }
 
 /* Pick the highest context bank not referenced by any valid SMR/S2CR, not

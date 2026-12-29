@@ -1,17 +1,10 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
- * Hexagon HTP v81 Compute DSP (CDSP / NPU) PAS Cold-Boot, Shared IPCC/SMP2P/GLINK
+ * Adapted from Baldur for Xiaomi Pad 6S Pro (sheng, SM8550)
+ * Hexagon HTP v73 Compute DSP (CDSP / NPU) PAS Cold-Boot, Shared IPCC/SMP2P/GLINK
  * Multiplexer, Apps-SMMU compute-cb@1 Manager, and FastRPC Transport Engine.
  *
- * Verified hardware constants (kaanapali.dtsi + baldur-cdsp.dtsi + TB323FU modem_a):
- *   - PAS_ID_CDSP_DTB = 37 @ 0x9CE00000 (512 KiB, no-map)
- *   - PAS_ID_CDSP     = 18 @ 0x9B500000 (25.00 MiB, no-map)
- *   - Firmware: read-only UFS LUN 4 modem_a/b FAT16 (image/cdsp_dtb.mdt+.bNN, image/cdsp.mdt+.bNN)
- *   - IPCC: shared SPI 246 / INTID 278 via baldur_ipcc_register (CLIENT_CDSP=5, SMP2P=2, GLINK=0)
- *   - SMEM partition (0, 5): SMP2P IN=94 / OUT=432, GLINK 478/479/480, crash item=601 (global)
- *   - Apps-SMMU compute-cb@1 (reg=1, dma-coherent, SID<<56|iova, BALDUR_SMMU_OWNER_CDSP)
- *
+ * SM8550 PAS, IPCC and CB1 constants are defined in ShengCdspPlatform.h and QcomScm.h.
  * Opt-in via boot-arg `cdsp=1` or runtime root `sysctl -w hw.baldur_cdsp_probe=1`.
  * Zero static C++ constructors; 100% inert until enabled; never invokes PAS_SHUTDOWN.
  */
@@ -495,7 +488,7 @@ int reverseLookup(void *opaque, const char *path, uint8_t **data, uint32_t *len)
 	unsigned idx = 0U;
 	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
 		idx = 0U;
-	} else if (strcmp(base, "libggml-htp-v81.so") == 0) {
+	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
 		idx = 1U;
 	} else {
 		return -1;
@@ -517,7 +510,7 @@ int reverseOpenFd(void *opaque, const char *path, int32_t *outFd, int32_t *outLe
 	unsigned idx = 0U;
 	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
 		idx = 0U;
-	} else if (strcmp(base, "libggml-htp-v81.so") == 0) {
+	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
 		idx = 1U;
 	} else {
 		return -1;
@@ -958,7 +951,7 @@ int setupCdspSmmu(CdspRuntime *rt)
 	if (!rt->arenaVa) return -ENOMEM;
 	bzero(rt->arenaVa, BALDUR_CDSP_ARENA_IOVA_SIZE);
 
-	/* 3 x 4 KiB contiguous static page-table pages: L1, L2_0, L3_arena ([0x10000000, 0x10040000)). */
+	/* 3 x 4 KiB contiguous static page-table pages: L1, L2_static, L3_arena ([0x60000000, 0x60080000)). */
 	constexpr size_t kPtBytes = 3U * 4096U;
 	const uint64_t mask36 = ((UINT64_C(1) << 36) - 1ULL) & ~static_cast<uint64_t>(PAGE_MASK);
 	rt->ptBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
@@ -979,14 +972,14 @@ int setupCdspSmmu(CdspRuntime *rt)
 	}
 	bzero(reinterpret_cast<void *>(rt->ptVa), kPtBytes);
 	auto *l1      = reinterpret_cast<uint64_t *>(rt->ptVa + 0U * 4096U);
-	auto *l2_0    = reinterpret_cast<uint64_t *>(rt->ptVa + 1U * 4096U);
+	auto *l2_static    = reinterpret_cast<uint64_t *>(rt->ptVa + 1U * 4096U);
 	auto *l3Arena = reinterpret_cast<uint64_t *>(rt->ptVa + 2U * 4096U);
 
-	l1[0] = (rt->ptPa + 1ULL * 4096ULL) | 3ULL;
-	const uint32_t l2ArenaIdx = (BALDUR_CDSP_ARENA_IOVA_BASE >> 21) & 0x1FFU; /* 0x80 */
-	l2_0[l2ArenaIdx] = (rt->ptPa + 2ULL * 4096ULL) | 3ULL;
+	l1[BALDUR_CDSP_ARENA_IOVA_BASE >> 30] = (rt->ptPa + 1ULL * 4096ULL) | 3ULL;
+	const uint32_t l2ArenaIdx = (BALDUR_CDSP_ARENA_IOVA_BASE >> 21) & 0x1FFU;
+	l2_static[l2ArenaIdx] = (rt->ptPa + 2ULL * 4096ULL) | 3ULL;
 
-	constexpr uint32_t kArenaPages = BALDUR_CDSP_ARENA_IOVA_SIZE / 4096U; /* 64 */
+	constexpr uint32_t kArenaPages = BALDUR_CDSP_ARENA_IOVA_SIZE / 4096U;
 	uint32_t pageIdx = 0U;
 	uint64_t off = 0ULL;
 	while (off < BALDUR_CDSP_ARENA_IOVA_SIZE && pageIdx < kArenaPages) {
@@ -1014,23 +1007,20 @@ int setupCdspSmmu(CdspRuntime *rt)
 	const uint32_t ncb  = id1 & 0xFFU;
 	const uint32_t page = (id1 & (1U << 31)) ? 0x10000U : 0x1000U;
 	const uint32_t numpage = 1U << (((id1 >> 28) & 7U) + 1U);
-	if ((id1 >> 31) != 0U || nsmr == 0U || ncb < 8U || ncb > 128U ||
+	if ((id1 >> 31) != 0U || nsmr == 0U || nsmr > 128U || ncb < 8U || ncb > 128U ||
 	    numpage > 128U || (uint64_t)(numpage + ncb) * page > BALDUR_APPS_SMMU_SIZE) {
 		baldur_apps_smmu_unlock();
 		return -ENODEV;
 	}
 
 	uint32_t smrs[128] = {}, s2crs[128] = {}, sctlrs[128] = {};
-	const uint32_t scan = nsmr < 128U ? nsmr : 128U;
+	const uint32_t scan = nsmr;
 	for (uint32_t i = 0U; i < scan; ++i) {
 		smrs[i]  = rd32Abs(smmuVa, 0x800U + 4U * i);
 		s2crs[i] = rd32Abs(smmuVa, 0xC00U + 4U * i);
 	}
 	for (uint32_t b = 0U; b < ncb; ++b) {
 		sctlrs[b] = rd32Abs(smmuVa, (numpage + b) * page);
-		if (baldur_apps_smmu_cb_owner(b) != BALDUR_SMMU_OWNER_FREE) {
-			sctlrs[b] |= 1U;
-		}
 	}
 
 	const uint32_t bank = baldur_dpu_pick_free_bank(smrs, s2crs, scan, sctlrs, ncb);
@@ -1064,7 +1054,7 @@ int setupCdspSmmu(CdspRuntime *rt)
 			}
 		}
 		if (exact != ~0U) {
-			if (claimed[exact]) {
+			if (claimed[exact] || ((s2crs[exact] >> 16) & 3U) == 0U) {
 				baldur_apps_smmu_unlock();
 				return -EBUSY;
 			}
@@ -1147,7 +1137,6 @@ int setupCdspSmmu(CdspRuntime *rt)
 		return -EIO;
 	}
 
-	baldur_apps_smmu_reserve_cb(bank, BALDUR_SMMU_OWNER_CDSP);
 	rt->cbBank    = bank;
 	rt->cbReg     = BALDUR_CDSP_CB1_REG;
 	rt->cbVa      = cbVa;
@@ -1157,7 +1146,7 @@ int setupCdspSmmu(CdspRuntime *rt)
 	struct baldur_cdsp_mmu_ops mops = {
 		rt, mmuAllocPtPage, mmuFreePtPage, mmuCleanCache, mmuTlbSyncCb
 	};
-	rt->mmuInited = baldur_cdsp_mmu_init(&rt->mmu, &mops, l1, l2_0);
+	rt->mmuInited = baldur_cdsp_mmu_init(&rt->mmu, &mops, l1, l2_static);
 	baldur_boot_log("BALDUR-CDSP: Apps-SMMU compute-cb@%u ready bank=%u smr=%u,%u,%u\n",
 	                rt->cbReg, rt->cbBank, rt->smrIdx[0], rt->smrIdx[1], rt->smrIdx[2]);
 	return rt->mmuInited ? 0 : -ENOMEM;
@@ -1548,8 +1537,9 @@ void cdspWorkerThread(void *arg, wait_result_t)
 
 int triggerCdspBootOnce(void)
 {
-	if (__atomic_exchange_n(&gCdspStartFlag, 1U, __ATOMIC_ACQ_REL) != 0U) {
-		return 0;
+	uint32_t state = 0U;
+	if (!__atomic_compare_exchange_n(&gCdspStartFlag, &state, 1U, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return state == 2U ? -ENOMEM : (state == 1U ? -EBUSY : 0);
 	}
 	auto *rt = static_cast<CdspRuntime *>(IOMallocData(sizeof(CdspRuntime)));
 	if (!rt) {
@@ -1578,9 +1568,11 @@ int triggerCdspBootOnce(void)
 	thread_t thr = nullptr;
 	if (kernel_thread_start(&cdspWorkerThread, rt, &thr) != KERN_SUCCESS) {
 		setFail(rt, kStageOff, -ENOMEM, "worker thread failed");
+		__atomic_store_n(&gCdspStartFlag, 2U, __ATOMIC_RELEASE);
 		return -ENOMEM;
 	}
 	thread_deallocate(thr);
+	__atomic_store_n(&gCdspStartFlag, 3U, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -1640,10 +1632,10 @@ cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, cdsp_status_read, "A", "SM8850P Hexagon HTP v81 CDSP/NPU PAS, SMMU & FastRPC status");
+    NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot SM8850P Hexagon HTP v81 CDSP/NPU");
+    NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot SM8550 Hexagon HTP v73 CDSP/NPU");
 
 } /* namespace */
 
@@ -1654,7 +1646,7 @@ baldur_cdsp_start(void)
 {
 	uint32_t enable = 0U;
 	(void)PE_parse_boot_argn("cdsp", &enable, sizeof(enable));
-	if (enable != 0U) {
+	if (enable == 1U) {
 		(void)triggerCdspBootOnce();
 	}
 }
