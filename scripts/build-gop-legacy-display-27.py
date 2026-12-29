@@ -698,10 +698,26 @@ if HAS_ALS_HID:
     input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
     print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
 ACM_ABI_PATH = Path(__file__).resolve().with_name(f'fingerprint-acm-{BUILD}.json')
-HAS_ACM_SYMBOLS = MACOS and ACM_ABI_PATH.is_file()
+HAS_ACM_SYMBOLS = MACOS
 if HAS_ACM_SYMBOLS:
-    acm_abi = json.loads(ACM_ABI_PATH.read_text())
-    require(acm_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'fingerprint ACM fixture of the same collection')
+    acm_abi = None
+    if ACM_ABI_PATH.is_file():
+        candidate = json.loads(ACM_ABI_PATH.read_text())
+        if candidate.get('kernelcache_sha256') == abi['kernelcache_sha256']:
+            acm_abi = candidate
+    if acm_abi is None:
+        kernelcache = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED') or os.environ.get('UNIXNU_KERNELCACHE')
+        require(bool(kernelcache) and Path(kernelcache).is_file(),
+                'fingerprint ACM fixture missing or mismatched and no kernelcache is available')
+        acm_gen = ROOT / 'scripts/gen-fingerprint-acm-abi.py'
+        require(acm_gen.is_file(), f'fingerprint ACM generator missing: {acm_gen}')
+        generated = OUT / 'generated'
+        generated.mkdir(parents=True, exist_ok=True)
+        ACM_ABI_PATH = generated / ACM_ABI_PATH.name
+        run([sys.executable, str(acm_gen), '--kernelcache', str(kernelcache), '--output', str(ACM_ABI_PATH)])
+        acm_abi = json.loads(ACM_ABI_PATH.read_text())
+        require(acm_abi.get('kernelcache_sha256') == abi['kernelcache_sha256'],
+                'generated fingerprint ACM fixture of the same collection')
     require(int(acm_abi['collection_slide'], 16) == slide, 'fingerprint ACM fixture same collection slide')
     require(acm_abi.get('kext') == 'com.apple.driver.AppleCredentialManager', 'fingerprint ACM fixture kext')
     ACM_WRAPPERS = (
