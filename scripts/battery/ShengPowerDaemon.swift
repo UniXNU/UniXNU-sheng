@@ -377,7 +377,7 @@ final class ShengPowerDaemon {
 
         // Lightweight 60-second background timer for Nighttime Charging, Bypass, and Auto Saver.
         let timer = DispatchSource.makeTimerSource(queue: stateQueue)
-        timer.schedule(deadline: .now() + 60, repeating: 60)
+        timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(15))
         timer.setEventHandler { [weak self] in
             self?.reconcile(forcePmset: false)
         }
@@ -407,7 +407,7 @@ final class ShengPowerDaemon {
 
         while true {
             let client = accept(fd, nil, nil)
-            if client < 0 { continue }
+            if client < 0 { usleep(100_000); continue }
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 defer { close(client) }
                 var peerUid: uid_t = 0
