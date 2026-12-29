@@ -2788,6 +2788,9 @@ uint32_t gDcvsArmed = 0;
 bool gDcvsDisplayWake = true;
 IOLock *gGpuHfiLock = nullptr;
 volatile uint32_t gGpuHfiReady = 0;
+extern "C" bool sheng_gpu_hfi_ready(void) {
+    return __atomic_load_n(&gGpuHfiReady, __ATOMIC_ACQUIRE) != 0;
+}
 extern "C" void sheng_gpu_note_display_wait(void) {
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&gDcvsLastDisplayWait, now, __ATOMIC_RELAXED);

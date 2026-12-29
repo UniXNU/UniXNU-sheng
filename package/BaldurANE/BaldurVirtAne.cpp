@@ -1167,8 +1167,8 @@ AneUC::submit(uint32_t selector, IOExternalMethodArguments *a)
                 box->args[2]=r.inputSize;
                 box->args[3]=r.clientID;
                 __atomic_store_n(&ack.state,BAN_REPLY_WAIT,__ATOMIC_RELAXED);
-                uint32_t ready=BAN_PORT_LISTEN;
-                posted=__atomic_compare_exchange_n(&box->port,&ready,BAN_PORT_POSTED,
+                uint32_t expectedPort=BAN_PORT_LISTEN;
+                posted=__atomic_compare_exchange_n(&box->port,&expectedPort,BAN_PORT_POSTED,
                     false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
             }
         }

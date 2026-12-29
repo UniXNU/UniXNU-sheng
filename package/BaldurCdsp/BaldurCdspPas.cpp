@@ -37,7 +37,7 @@ extern "C" {
 }
 
 extern "C" {
-int  baldur_a840_ready(void) __attribute__((weak_import));
+bool sheng_gpu_hfi_ready(void);
 void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr);
 boolean_t pmap_valid_page(ppnum_t pn);
 }
@@ -1291,11 +1291,13 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	auto *rt = static_cast<CdspRuntime *>(arg);
 	if (!rt) return;
 
-	/* Serialize CDSP cold-boot strictly AFTER GPU ready & ADSP cold-boot settle. */
-	for (unsigned w = 0U; w < 200U; ++w) {
-		const bool gpuOk  = !baldur_a840_ready || baldur_a840_ready() != 0;
-		const bool adspOk = baldur_adsp_boot_state() != 1U;
-		if (gpuOk && adspOk) break;
+	/* Wait for the sheng A740 HFI and the shared ADSP transport before PAS. */
+	for (unsigned w = 0U; !sheng_gpu_hfi_ready() || baldur_adsp_boot_state() != 2U; ++w) {
+		if (w >= 200U) {
+			setFail(rt, kStageOff, -ETIMEDOUT,
+			    !sheng_gpu_hfi_ready() ? "A740 HFI not ready" : "ADSP not ready");
+			return;
+		}
 		IOSleep(100);
 	}
 
