@@ -35,10 +35,13 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='sheng-dpu9-') as td:
         exe = Path(td) / 'sheng_dpu9_backend_host'
-        for name, options in (
+        cases = [
             ("sheng_dpu9_backend_host", []),
             ("sheng_dpu9_video_host", ["-DSHENG_DPU_PHYSICAL_DISPLAY=1"]),
-        ):
+        ]
+        if 'NATIVE_DPU_HAS_DEDICATED_CURSOR' in (gop / 'NativeDpuBackend.h').read_text():
+            cases.append(("sheng_dpu9_drag_host", ["-DSHENG_DPU_PHYSICAL_DISPLAY=1"]))
+        for name, options in cases:
             subprocess.run([
                 "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
                 "-O1", "-g", "-fsanitize=address,undefined", *options,

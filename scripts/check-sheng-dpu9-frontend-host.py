@@ -76,6 +76,7 @@ def run_swaps(gop, target):
 for inc in repo.glob('ShengDpu9*.inc'):
     text = text.replace(f'#include "{inc.name}"', inc.read_text())''')
     source = once(source, 'struct IOMemoryDescriptor : OSObject {', '''
+#include "ShengDpu9Motion.h"
 enum { kIOMemoryRemote = 1, kIOMemoryIncoherentIOStore = 2 };
 static uint64_t splitSample;
 extern "C" uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *) { return splitSample; }

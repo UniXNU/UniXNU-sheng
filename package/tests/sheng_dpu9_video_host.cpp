@@ -39,7 +39,7 @@ int main() {
     assert(ops->capabilities & native_dpu::kCapCursorPosition);
     assert(ops->capabilities & native_dpu::kCapWakeCounters);
     assert(ops->capabilities & native_dpu::kCapOpaqueRgbBase);
-    assert(nativeDpuBackendDefaultLayers(ops) == 4);
+    assert(nativeDpuBackendDefaultLayers(ops) == 3);
 #endif
 #if defined(NATIVE_DPU_HAS_VIDEO_CPU_STORE)
     assert(ops->capabilities & native_dpu::kCapVideoCpuStore);
