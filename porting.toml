@@ -740,6 +740,13 @@ revision = "a5c17946fd3351568f6437670862502afb610509"
 command = "./unixnu build kernel --device ../UniXNU-sheng --os macos-27.3-26C5035r --kernelcache \"$UNIXNU_KERNELCACHE\""
 result = "The 26C5035r arm64e kernel built with UniXNU 45d3308c. Both display objects matched 483 ABI slots. The prelink included 91 components with zero unresolved closure references and zero stubbed functions. Device qualification is pending."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/tests/sheng_dpu9_drag_host.cpp"
+revision = "b9dd283e650695ecda97f3a9ae8e56993ca423b9"
+command = "python3 scripts/check-sheng-dpu9-frontend-host.py && python3 scripts/check-dpu9-backend-host.py"
+result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. The staged backend matched full register programming through desktop rotation, split cursor crops and NV12/P010 movement, including a three-slot video case. With linear RGB and DP idle, 240 combined updates took 960 mock writes versus 19920 for forced full programming. The unmodified GOP header also passed the compatibility tests. Device retest pending."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -2905,6 +2912,13 @@ reference = "scripts/check-plane-diag-host.py"
 revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-plane-diag-host.py && python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-log-formats.py"
 result = "Host tests checked proposal and latch masks, the distinct video pair count, 64-bit store counters, absent providers, maximum values and output bounds. The split video report passed and all 183 IOLog calls used literal formats. The offline frame reader consumed rendered counter rows, distinguished proposals from paired latches and rejected missing fields and cross-boot captures."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-dpu9-video-diag-host.py"
+revision = "611012b11eaf63c5c9631144757cf74af945e759"
+command = "python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
+result = "Verified the motion and video rows with absent counters, ordered values, maximum values and the report length guard. Plane and video store parsing passed. All 183 IOLog calls used literal formats. Motion counts successful submissions. Panel confirmation still uses the layer latch counters."
 
 [[area]]
 id = "arm64e-os"
