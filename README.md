@@ -13,7 +13,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | --- | --- | --- |
 | CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
 | GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
-| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 multi-layer scanout (3 default, up to 4), UBWC 4.0, HW VSync, backlight |
+| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 4-layer scanout, UBWC 4.0, HW VSync, backlight |
 | External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
 | Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
 | Storage | ✅ Working | Native UFS root, persistent APFS Data |
@@ -37,14 +37,68 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 On macOS 27.3 (`26C5035r`), take two snapshots with
 `sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
 panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
-Three layers are enabled by default (four is the limit via `dpu-layers=4`). The compositor can combine several windows into one surface.
+Four layers are enabled by default (dedicated cursor in slot 3). The compositor can combine several windows into one surface.
+
+The `[dpu9 motion]` row counts successful submissions. `flip` updates addresses,
+`cursor` moves a pointer, `combined` moves the dedicated cursor and switches
+desktop buffers in one flush, `video` moves a video plane, and `full` programs
+the entire route. `split_crop` and `fallback` are subsets. A submission can
+still be waiting for the panel. Check the latched counters separately.
 
 The `[dpu9 video]` row counts video submissions and transitions off video.
 After a flush, `done` requires the CTL bits to clear and both DSI links to
 advance. `wait_left` and `wait_right` count submissions that waited on one
 link. `catchup` counts cases where the slower link caught up while its peer
 stayed still. Check `superseded` when a stop replaces a pending flush.
-Dedicated cursor and CPU video writeback support depend on the GOP frontend.
+
+The sheng builder stages its own frontend for the pinned GopFramebuffer
+`9c23b508` on `26C5035r`. It verifies the two source files before patching
+build copies. When updating the pin, review the patch and both sets of
+hashes in `scripts/sheng_dpu9_frontend.py`. The iPadOS build keeps the
+shared frontend. Use `dpu-layers=1` for a single-layer comparison.
+
+**Device retest pending.** With screen capture and mirroring off, play two
+distinct native videos side by side, then in picture-in-picture, and move the
+pointer. Compare the counters over each interval.
+
+- `[planes in]` shows which slots received new surfaces and how many YUV
+  requests were accepted. An unchanged YUV count can mean the application
+  or compositor already combined the videos.
+- `[planes out] desktop_pair_cursor` increases only on a confirmed frame
+  with a panel-sized RGB layer, two distinct video backings and a small top
+  RGB plane on slot 3. `active=f yuv=6` is one possible layout. These masks
+  describe the last confirmed frame.
+- `[video store]` counts fenced CPU writeback for updated NV12 and P010
+  planes. Check for increases in `fail` or `stale` and watch `max_us` on
+  high-resolution video.
+
+On sheng, save a sample before and after each scene. Keep these files
+private. The first line contains a boot identifier.
+
+```sh
+(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > before.txt
+# Exercise the scene, then run the second capture.
+(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > after.txt
+```
+
+On the host, run `python3 scripts/read-dpu9-frames.py before.txt after.txt`.
+Exit 0 requires increases in `latched4`, `four_dual` and `desktop_pair_cursor`.
+Exit 1 means the interval did not establish that combination. Exit 2 means
+the samples cannot be compared. Check `store_fail`, `stale` and the visible
+picture even when the counters confirm the layer combination.
+
+Run the host checks from this repository with the pinned companion
+checkouts in sibling directories. Pass `--gop` and `--kit` to the frontend
+check for other checkout locations.
+
+```sh
+python3 scripts/check-sheng-dpu9-frontend-host.py
+python3 scripts/check-dpu9-planar-host.py
+python3 scripts/check-plane-diag-host.py
+python3 scripts/check-dpu9-video-diag-host.py
+python3 scripts/check-vmm-hide-policy-host.py
+python3 scripts/check-sheng-dp-host.py
+```
 
 ## Setup, CI Build, and Flashing
 

@@ -14,7 +14,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
-from kernel_target import ARCH, IOS_VERSION, TRIPLE
+from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
 
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
@@ -103,15 +103,26 @@ PROTOTYPES = {
 # A macOS fixture carries its own prototypes (the reference labels plus the family hooks it implements).
 PROTOTYPES = abi.get('prototypes', PROTOTYPES)
 by_slot = {slot: name for name, slot in abi['methods'].items()}
+if MACOS:
+    # Both displays override cleanup. Only the internal one overrides setProperties.
+    # Qualified calls need the originals even when neither vtable imports them.
+    for slot, symbol, declaration in (
+        (100, '__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject', '_ZN15IORegistryEntry13setPropertiesEP8OSObject'),
+        (471, '__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv', '_ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'),
+    ):
+        require(abi['bindings'].get(symbol) == hex(slots[slot][0]) and
+                slots[slot][1] == discriminator(declaration), f'Invalid original binding for slot {slot}: {symbol}')
 PLANAR_BINDINGS = {'_native_legacy_surface_plane_' + field for field in
                    ('offset', 'stride', 'width', 'height', 'element', 'size')} | {'_native_legacy_surface_copy_value'}
 HAS_PLANAR_IOSURFACE = all(int(abi['bindings'].get(symbol, '0'), 16) != 0 for symbol in PLANAR_BINDINGS)
-require(HAS_PLANAR_IOSURFACE or PLANAR_BINDINGS.isdisjoint(abi['bindings']), 'Incomplete planar IOSurface bindings')
+require(HAS_PLANAR_IOSURFACE or (not MACOS and PLANAR_BINDINGS.isdisjoint(abi['bindings'])),
+        'Incomplete planar IOSurface bindings')
 PURE_TARGET = int(abi['pure_target'], 16) if 'pure_target' in abi else slots[214][0]
 pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
 renames = []
 for base, (name, suffix) in abi['names'].items():
-    mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+    cv = 'K' if PROTOTYPES.get(base, '').endswith(' const') else ''
+    mangled = f'_ZN{cv}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
     slot = abi['methods'].get(base) or int(base[len('opaque'):])
     require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
     renames.append(f'#define {base} {name}\n')
@@ -124,6 +135,11 @@ MACOS_CONSTANTS = ('#define NATIVE_LEGACY_MACOS 1\n'
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
     ) if MACOS else ''
 PROTECTION_DEFINE = '#define NATIVE_LEGACY_PROTECTION_BITS 1\n' if 'protectionBits' in abi['methods'] else ''
+CLEAR_QUEUE_DEFINE = (
+    '#define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1\n' if 'clear_up_swap_queue_gated' in abi['methods']
+    else '#define NATIVE_LEGACY_CANCEL_SWAPS 1\n'
+)
+DIGITAL_MODE_BLOCK_DEFINE = '#define NATIVE_LEGACY_DIGITAL_MODE_BLOCK 1\n' if 'getDigitalModeBlock' in abi['methods'] else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Opaque ABI storage for the original iPadOS 27 (24A446) class, generated from {ABI_PATH.name}. Each original slot is declared
 // under a name whose pointer-authentication discriminator is the original slot's diversity (the names below), so original
@@ -139,8 +155,7 @@ static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},
 #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
 #define NATIVE_LEGACY_DEFAULT_SURFACE 1
 #define NATIVE_LEGACY_HAS_PLANAR_IOSURFACE {int(HAS_PLANAR_IOSURFACE)}
-#define NATIVE_LEGACY_CANCEL_SWAPS 1
-{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
+{CLEAR_QUEUE_DEFINE}{DIGITAL_MODE_BLOCK_DEFINE}{PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
 {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
  OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
  unsigned char originalPrivate[{abi['instance_size']}-sizeof(IOService)];
@@ -209,8 +224,56 @@ for i in range(BASE, len(slots)):
         header += f' virtual __attribute__((deprecated("Unclassified ABI: never call from source"))) void opaque{i}();\n'
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
+# The board probe and the owned support code, compiled with the kernel's own C++ flags.
+r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+
+
+def compile_cpp(src, dst, extra=(), *, record=False):
+    cmd, args, i = [], r['arguments'], 0
+    while i < len(args):
+        value = args[i]
+        if value == r['file']:
+            cmd.append(str(src))
+        elif value == '-o':
+            cmd += ['-o', str(dst)]
+            i += 1
+        elif value in ('-MF', '-MT', '-MJ'):
+            i += 1
+        elif value == '-Xclang' and args[i + 1].startswith('-W'):
+            i += 1
+        elif not value.startswith('-W'):
+            cmd.append(value)
+        i += 1
+    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    if record:
+        (OUT / 'compile-command.json').write_text(json.dumps(cmd, indent=2) + '\n')
+        result = subprocess.run(cmd, cwd=r['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=300)
+        (OUT / 'compile.log').write_text(result.stdout)
+        require(not result.returncode, result.stdout[-6000:])
+    else:
+        run(cmd, cwd=r['directory'])
+
+
+frontend = OUT / 'sheng-gop'
+paired = MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE
+if paired:
+    from sheng_dpu9_frontend import INCLUDES, OUTPUTS, stage_frontend
+
+    gop = ROOT / 'drivers/GopFramebuffer'
+    display = ROOT / 'kits/sheng/display'
+    stage_frontend(gop, display, frontend)
+    destination = OUT / 'NativeLegacyDisplay.o'
+    compile_cpp(frontend / 'NativeLegacyDisplay.cpp', destination,
+                ('-I', str(OUT), '-I', str(gop)), record=True)
+    check_object(destination.read_bytes(), 'NativeLegacyDisplay')
+    library = OUT / 'libNativeLegacyDisplay.a'
+    library.unlink(missing_ok=True)
+    run(['xcrun', 'ar', 'rcs', library, destination])
+else:
+    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
 
 def macho(data):
@@ -283,30 +346,7 @@ llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
-# The board probe and the owned support code, compiled with the kernel's own C++ flags.
-r = json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 source = ROOT / 'kits/sheng/LegacyDisplayProbe.cpp'
-
-
-def compile_cpp(src, dst, extra=()):
-    cmd, args, i = [], r['arguments'], 0
-    while i < len(args):
-        value = args[i]
-        if value == r['file']:
-            cmd.append(str(src))
-        elif value == '-o':
-            cmd += ['-o', str(dst)]
-            i += 1
-        elif value in ('-MF', '-MT', '-MJ'):
-            i += 1
-        elif value == '-Xclang' and args[i + 1].startswith('-W'):
-            i += 1
-        elif not value.startswith('-W'):
-            cmd.append(value)
-        i += 1
-    cmd += ['-Os', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
-            '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
-    run(cmd, cwd=r['directory'])
 
 
 def compile_c(src, dst, recipe='osfmk/DEVELOPMENT/startup.o.json', extra=()):
@@ -678,10 +718,9 @@ USE_UPSTREAM_QCOM_DEVAUTH = False
 board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
 dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
-# Scope the split-panel video latch to this board object and the reviewed
-# macOS fixture. Additional cursor and store capabilities need matching GOP headers.
-if MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE:
-    dpu9_extra += ('-DSHENG_DPU_PHYSICAL_DISPLAY=1',)
+if paired:
+    # Compile both translation units against the same optional capabilities.
+    dpu9_extra = ('-I', str(frontend), '-DSHENG_DPU_PHYSICAL_DISPLAY=1', *dpu9_extra)
 for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
@@ -1250,6 +1289,11 @@ if stock_manifest:
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
+if paired:
+    sources += [ROOT / 'scripts/sheng_dpu9_frontend.py', display / 'GopFramebuffer.patch']
+    sources += [frontend / name for name in (*OUTPUTS, *INCLUDES)]
+
+
 def source_name(path):
     try:
         return str(path.relative_to(ROOT))
@@ -1258,7 +1302,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    page_size=PAGE_SIZE,
+    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
