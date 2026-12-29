@@ -24,7 +24,6 @@ extern "C" {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
-extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 #endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
