@@ -718,8 +718,9 @@ struct Dpu9State {
 };
 
 Dpu9State gDpu9;
-// Reserve the source-split scaler pair only for explicit single-layer mode.
-static bool gDpSingleLayer;
+// CTL1 borrows VIG2/3 as a pair. Serialized with all CTL0 plans by hwLock.
+constexpr uint32_t kDpScalerPipes = (1u << 2) | (1u << 3);
+static bool gDpScalerHeld;
 
 inline bool dpUsesDma45() {
     return (&sheng_dp_dpu_is_active != nullptr) && sheng_dp_dpu_is_active();
@@ -1224,7 +1225,7 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
         if (!sm8550_dpu9::rm::allocate(st.topo, active, geom, vid, caps, allowDma45, true, outPlan, st.srcSplit))
             return false;
     }
-    if (gDpSingleLayer && dpUsesDma45() && (outPlan.pipeMask & 0xcu)) return false;
+    if (gDpScalerHeld && (outPlan.pipeMask & kDpScalerPipes)) return false;
     return withinLineLimits(layers, layerCount, outPlan);
 }
 
@@ -2333,7 +2334,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
 
         programCtl0Mixers(*st, plan, plan.count == 0u, backgroundArgb, extraFlush, nextVideo);
         // A pipe removed by this present still belongs to CTL_0 until routing latches.
-        st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & kDma45PipeMask);
+        st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & (kDma45PipeMask | kDpScalerPipes));
         st->usedMrMask = plan.mrPipeMask;
         ++st->fullPrograms;
     }
@@ -2779,6 +2780,23 @@ void syncUbwcDiag(void) {
     native_dpu9_live_diag[15] = gDpu9.bootVig0Op;
     native_dpu9_lm1_diag[0] = gDpu9.curLm1B3Op;
     native_dpu9_lm1_diag[1] = gDpu9.curLm1B4Op;
+}
+
+// Called with the DP lock held. Never call back into DP under hwLock.
+// usedPipeMask includes incoming and retiring CTL0 routes until latch.
+bool sheng_dpu9_dp_scaler(bool acquire) {
+    if (!gDpu9HwLock) return false;
+    hwLock();
+    if (acquire && (gDpScalerHeld || !gDpu9.started || gDpu9.stopPendingClear ||
+                    gDpu9.stopNeedsDetach || (gDpu9.usedPipeMask & kDpScalerPipes))) {
+        hwUnlock();
+        return false;
+    }
+    gDpScalerHeld = acquire;
+    // DP programs different SSPP defaults. Force fresh initialization on return.
+    gDpu9.initedPipeMask &= ~kDpScalerPipes;
+    hwUnlock();
+    return true;
 }
 
 // Called by ShengDp.cpp before external DP takes over DMA4/DMA5 on CTL_1.
@@ -3322,8 +3340,6 @@ void sheng_dpu9_backend_probe(void) {
 #ifndef SHENG_DPU9_HOST_TEST
     unsigned enabled = 1u;
     if (PE_parse_boot_argn("dpu9", &enabled, sizeof(enabled)) && enabled == 0u) return;
-    unsigned layers = 0u;
-    gDpSingleLayer = PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers)) && layers == 1u;
     unsigned scanout = 0u;
     if (!PE_parse_boot_argn("dpu-scanout", &scanout, sizeof(scanout)) || scanout < 2u) return;
 #endif

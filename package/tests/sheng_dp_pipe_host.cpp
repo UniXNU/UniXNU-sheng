@@ -200,6 +200,14 @@ static void IOSleep(unsigned ms) {
     CHECK(gDp->lock->depth == 0);
     if (asleep) asleep();
 }
+static bool scalerBusy, scalerOwned;
+static bool sheng_dpu9_dp_scaler(bool acquire) {
+    CHECK(acquire != scalerOwned);
+    if (acquire && scalerBusy) return false;
+    scalerOwned = acquire;
+    return true;
+}
+
 #include "sheng-dp-pipe.inc"
 
 static ShengDpTiming timingOf(uint16_t w, uint16_t h, uint32_t khz) {
@@ -430,7 +438,11 @@ static void scaledFlips(ShengDpState &st) {
     CHECK(!scale(false, 58982400) && !pending && !st.scaled);
     reg[panelFetch] = 3u << 16;
     CHECK(!scale(false, 58982399) && !pending && !st.scaled);
-    CHECK(scale(false, 58982400) && st.scaled);
+    CHECK(!scalerOwned);
+    scalerBusy = true; // CTL0 has an incoming route even with a clear live fetch mask.
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled && !scalerOwned);
+    scalerBusy = false;
+    CHECK(scale(false, 58982400) && st.scaled && scalerOwned);
     CHECK(live.fetch == 0x30 && (pending & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
     vsync();
     CHECK(!starved() && live.fetch == SHENG_HIDPI_FETCH && !live.lm4 && !live.lm5);
@@ -550,7 +562,11 @@ int main() {
         start(dual);
         scaledFlips(st);
         resetCleanupTrace();
-        CHECK(sheng_dp_dpu_stop());
+        fetchStuck = true;
+        CHECK(!sheng_dp_dpu_stop() && scalerOwned);
+        fetchStuck = false;
+        CHECK(sheng_dp_dpu_stop() && !scalerOwned);
+        CHECK(!reg[SHENG_HIDPI_VIG2 + 0xa04] && !reg[SHENG_HIDPI_VIG3 + 0xa04]);
         CHECK((lastDetachFlushMask & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
         CHECK(!st.scaled && !st.snap.scaler_width && !st.snap.scaler_height);
         CHECK(cleanupFlushMask == kCleanupFlush);

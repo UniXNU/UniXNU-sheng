@@ -34,6 +34,7 @@ void sheng_ext_vblank_enable(bool on) __attribute__((weak_import));
 uint32_t sheng_ext_vblank_count(void) __attribute__((weak_import));
 uint32_t sheng_ext_underrun_count(void) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+bool sheng_dpu9_dp_scaler(bool acquire) __attribute__((weak_import));
 void sheng_ext_display_stats(uint32_t out[18]) __attribute__((weak_import));
 bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 uint32_t native_dpu_ubwc_hbb(void) __attribute__((weak_import));
@@ -103,6 +104,7 @@ struct ShengDpState {
     bool pendingTeardownSinkD3;
     bool dpuDual;
     bool scaled;
+    bool scalerHeld; // Keep ownership across mode flips until confirmed CTL1 teardown.
     bool dpuUbwcActive;
     volatile uint32_t dpuActiveFlag;
     volatile uint32_t dpActiveFlag;
@@ -1218,10 +1220,13 @@ bool dpDpuStopLocked(ShengDpState *st) {
          SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 |
          SHENG_DPU_FLUSH_MERGE3D | SHENG_DPU_FLUSH_PERIPH | SHENG_DPU_FLUSH_INTF | SHENG_DPU_FLUSH_CTL);
     wr32(m, SHENG_DPU_CTL1 + 0x01cu, 1u);                // CTL_START
-    if (st->scaled) {
+    if (st->scalerHeld) {
+        wr32(m, SHENG_HIDPI_VIG2 + 0xa04u, 0u);
+        wr32(m, SHENG_HIDPI_VIG3 + 0xa04u, 0u);
         dpDpuResetUbwcPipe(m, SHENG_HIDPI_VIG2);
         dpDpuResetUbwcPipe(m, SHENG_HIDPI_VIG3);
-        st->scaled = false;
+        sheng_dpu9_dp_scaler(false);
+        st->scalerHeld = st->scaled = false;
     }
     st->snap.scaler_width = st->snap.scaler_height = 0;
     // Leave DMA4/DMA5 in clean linear defaults before releasing them back to ShengDpu9Backend.
@@ -1438,7 +1443,7 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
     const bool scale = sw || sh;
     ShengScalePlan p{};
     if (scale) {
-        // CTL0 owns the internal panel. R2 allows scaling only in single-layer mode.
+        // Check the live CTL0 route as well as the backend reservation below.
         const uint32_t busy = rd32(m, SHENG_DPU_CTL1 - 0x1000u + 0xfcu);
         if (!dual || solidBlack || w != st->dpuWidth || h != st->dpuHeight ||
             !sheng_hidpi_plan(sw, sh, w, h, stride, bytes, iova, busy, &p)) {
@@ -1480,6 +1485,14 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
     const bool cleanLinear = !wantUbwc && (wasUbwc || change);
     uint32_t flush = SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
     if (scale) {
+        // Acquire only after validating both halves, before writing either pipe.
+        if (!st->scalerHeld) {
+            if (!&sheng_dpu9_dp_scaler || !sheng_dpu9_dp_scaler(true)) {
+                ++st->snap.scaler_rejects;
+                return false;
+            }
+            st->scalerHeld = true;
+        }
         if (change) {
             // Clone R1 QoS and clock settings with an inert solid fill before the first commit.
             dpDpuProgramSspp(st, SHENG_HIDPI_VIG2, 0, 0, sliceL, h, w, h, 0, 0, true);
@@ -2422,12 +2435,14 @@ bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint
     return ok;
 }
 
+bool sheng_dp_scaler_available(void) {
+    return &sheng_dpu9_dp_scaler != nullptr;
+}
+
 bool sheng_dp_dpu_scale(uint32_t iova, uint32_t stride, uint32_t bytes,
                        uint32_t sw, uint32_t sh, const struct ShengDpUbwc *ubwc) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !sw || !sh) return false;
-    unsigned layers = 0;
-    if (!PE_parse_boot_argn("dpu-layers", &layers, sizeof(layers)) || layers != 1u) return false;
     IOLockLock(st->lock);
     const bool ok = dpDpuFlipLocked(st, iova, stride, 3840u, 2160u, false, ubwc, sw, sh, bytes);
     IOLockUnlock(st->lock);

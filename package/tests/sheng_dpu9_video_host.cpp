@@ -258,6 +258,12 @@ int main() {
     planes[3].surface = {0x930000000ull, 0x930002000ull, 0x930003000ull,
                          planes[3].iova, 4u, 5u, 0x930000000ull};
     planes[3].geom = {0, 0, 64, 64, 100, 20, 64, 64};
+    gHostDpActive = true;
+    assert(sheng_dpu9_dp_scaler(true));
+    assert(ops->canScanout(ctx, &video, 1u));
+    assert(!ops->canScanout(ctx, planes, 4u));
+    assert(!ops->present(ctx, planes, 4u, false, nullptr));
+    assert(sheng_dpu9_dp_scaler(false));
     const auto four = native_dpu9_layer_stats[1][4];
     assert(ops->canScanout(ctx, planes, 4u));
     assert(ops->present(ctx, planes, 4u, false, nullptr));
@@ -271,12 +277,22 @@ int main() {
         vigMask |= 1u << a.pipe;
     }
     assert(vigMask == 0xfu);
+    assert(!sheng_dpu9_dp_scaler(true)); // entering split video
     m.hwLatchClearAll();
     ++right;
     assert(!poll() && native_dpu9_layer_stats[1][4] == four);
     ++left;
     done();
     assert(native_dpu9_layer_stats[1][4] == four + 1u);
+    assert(!sheng_dpu9_dp_scaler(true)); // live
+    present(rgb);
+    assert(!sheng_dpu9_dp_scaler(true)); // video exit queued
+    m.hwLatchClearAll();
+    ++left; ++right; done();
+    assert(sheng_dpu9_dp_scaler(true));
+    assert(sheng_dpu9_dp_scaler(false));
+    assert(!(gDpu9.initedPipeMask & kDpScalerPipes));
+    std::puts("PASS VIG2/3 ownership across DP scaling, split video and video exit");
     assert(!gHostMmioActive && gHostMmioEnters == gHostMmioExits);
     std::puts("PASS four-layer latch: desktop, two split NV12 surfaces on four VIGs and cursor");
     return 0;

@@ -54,6 +54,7 @@ bool sheng_dp_dpu_start(const struct ShengDpTiming *mode, uint32_t iova, uint32_
 bool sheng_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solid_black);
 bool sheng_dp_dpu_flip_ubwc(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
                             bool solid_black, const struct ShengDpUbwc *ubwc);
+bool sheng_dp_scaler_available(void);
 bool sheng_dp_dpu_scale(uint32_t iova, uint32_t stride, uint32_t bytes,
                        uint32_t sw, uint32_t sh, const struct ShengDpUbwc *ubwc);
 bool sheng_dp_dpu_stop(void);
