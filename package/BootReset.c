@@ -248,3 +248,46 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   psci(PsciSystemReset, 0);
   return 99;   // SYSTEM_RESET returned
 }
+
+// Writes PIANO_BOOTFLAG_ONCE_ANDROID (0x01) into SPMI SDAM PPID 0x071 offset 0x49
+// (preserving DEFAULT_ANDROID bit 0x04), verifies read-back, then PSCI SYSTEM_RESET.
+int boot_reset_hyperos(char *text, unsigned cap) {
+  struct reset_maps m;
+  uint8_t before = 0xff, after = 0xff;
+  int rc = open_maps(&m, 1);
+  if (rc) {
+    snprintf(text, cap, "hyperos refused: open=%d find=%d", rc, m.find);
+    unmap_all(&m);
+    return rc;
+  }
+  if (m.f.owner != m.a.ee) {
+    snprintf(text, cap, "hyperos refused: apid %d is owned by EE %d", m.f.apid, m.f.owner);
+    unmap_all(&m);
+    return 5;
+  }
+  rc = br_read8(m.obs, &m.a, m.f.apid, 0x49u, &before);
+  if (rc) {
+    snprintf(text, cap, "hyperos refused: read rc=%d", rc);
+    unmap_all(&m);
+    return 10 + rc;
+  }
+  if (before != 0u && (((before & 0xf8u) != 0xa0u) || ((before & 0x03u) == 0x03u))) {
+    snprintf(text, cap, "hyperos refused: foreign flag %02x", before);
+    unmap_all(&m);
+    return 6;
+  }
+  const uint8_t bits = (uint8_t)(((before ? (before & 0x07u) : 0u) & ~0x03u) | 0x01u);
+  const uint8_t target = (uint8_t)(0xa0u | bits);
+  rc = br_write8(m.chn, m.f.apid, 0x49u, target);
+  if (rc) {
+    snprintf(text, cap, "hyperos refused: write rc=%d", rc);
+    unmap_all(&m);
+    return 20 + rc;
+  }
+  rc = br_read8(m.obs, &m.a, m.f.apid, 0x49u, &after);
+  snprintf(text, cap, "hyperos: flag %02x -> %02x rc=%d", before, after, rc);
+  unmap_all(&m);
+  if (rc || after != target) return 30 + rc;
+  psci(PsciSystemReset, 0);
+  return 99;
+}
