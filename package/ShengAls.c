@@ -44,6 +44,7 @@ extern void sheng_backlight_set_als(int32_t nits_16_16) __attribute__((weak_impo
 extern uint64_t sheng_als_now_ms(void) __attribute__((weak_import));
 extern int sheng_als_hid_active(void) __attribute__((weak_import));
 extern void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import));
+extern void sheng_als_hid_report_cct(uint32_t kelvin) __attribute__((weak_import));
 
 #define SHENG_ALS_CLIENT_PORT 0x4001u
 #define SHENG_ALS_DATA_TYPE   "ambient_light"
@@ -333,8 +334,11 @@ static void als_receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, ui
             native_als_cct_milli[i] = 0;
         }
         const int32_t milli0 = native_als_cct_milli[0];
+        const int32_t kelvin0 = milli0 >= 0 ? (milli0 + 500) / 1000 : -1;
         native_als_cct_stats[10] = milli0;
-        native_als_cct_stats[11] = milli0 >= 0 ? (milli0 + 500) / 1000 : -1;
+        native_als_cct_stats[11] = kelvin0;
+        if (kelvin0 > 0 && &sheng_als_hid_report_cct)
+            sheng_als_hid_report_cct((uint32_t)kelvin0);
         native_als_cct_stats[5]++;
         native_als_cct_stats[0] = 5;
         return;

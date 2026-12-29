@@ -436,7 +436,7 @@ extern char native_qrtr_text[96] __attribute__((weak_import));
 extern volatile int32_t native_tftp_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_fastrpc_stats[16] __attribute__((weak_import));
 extern char native_fastrpc_misses[192] __attribute__((weak_import));
-extern volatile int32_t native_als_hid_stats[8] __attribute__((weak_import));
+extern volatile int32_t native_als_hid_stats[16] __attribute__((weak_import));
 static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   const size_t cap = 3072u;
@@ -541,10 +541,10 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_als_hid_stats) {
     static const char f_alshid[] BDE_DC =
-      "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d\n";
+      "als-hid: st=%d in=%d tx=%d cp=%d ri=%d lux=%d us=%d cct=%d cin=%d ctx=%d\n";
     const volatile int32_t *h = native_als_hid_stats;
     int n = snprintf(text + at, cap - at, f_alshid,
-                     h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9]);
     if (n > 0) at += (size_t)n < cap - at ? (size_t)n : cap - at - 1;
   }
 #pragma clang diagnostic pop
@@ -1021,6 +1021,12 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   return SYSCTL_OUT(req, text, len + 1);
 }
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_color_diag[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_pcc_diag[8] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_pcc_gamma __attribute__((weak_import));
+extern volatile int32_t native_dpu9_pcc_mask __attribute__((weak_import));
+extern int sheng_dpu9_set_pcc_gamma(int32_t enable) __attribute__((weak_import));
+extern int sheng_dpu9_set_pcc_mask(int32_t mask) __attribute__((weak_import));
 extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
@@ -1042,6 +1048,40 @@ static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 static const char d_dpu_ubwc_scanout[] BDE_DC = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)";
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_dpu_ubwc_scanout, "I", d_dpu_ubwc_scanout);
+
+static int unixnu_dpu9_pcc_gamma SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_pcc_gamma) return ENOTSUP;
+  int value = (int)__atomic_load_n(&native_dpu9_pcc_gamma, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 1) return EINVAL;
+  if (!&sheng_dpu9_set_pcc_gamma) return ENOTSUP;
+  return sheng_dpu9_set_pcc_gamma((int32_t)value) == 0 ? 0 : EINVAL;
+}
+static const char d_dpu9_pcc_gamma[] BDE_DC =
+  "DPU9 DSPP PCC gamma adaptation (1=linear->sRGB LUT, 0=raw linear)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_pcc_gamma, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_pcc_gamma, "I", d_dpu9_pcc_gamma);
+
+static int unixnu_dpu9_pcc_mask SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_dpu9_pcc_mask) return ENOTSUP;
+  int value = (int)__atomic_load_n(&native_dpu9_pcc_mask, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 3) return EINVAL;
+  if (!&sheng_dpu9_set_pcc_mask) return ENOTSUP;
+  return sheng_dpu9_set_pcc_mask((int32_t)value) == 0 ? 0 : EINVAL;
+}
+static const char d_dpu9_pcc_mask[] BDE_DC =
+  "DPU9 DSPP PCC address mask (bit0=DSPP0@0x54000, bit1=DSPP1)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dpu9_pcc_mask, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu9_pcc_mask, "I", d_dpu9_pcc_mask);
 
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
@@ -1573,6 +1613,16 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
           counts[row][n] = __atomic_load_n(&native_dpu9_layer_stats[row][n], __ATOMIC_RELAXED);
       DD_PUT(f_layers, counts[0][0], counts[0][1], counts[0][2], counts[0][3], counts[0][4],
              counts[1][0], counts[1][1], counts[1][2], counts[1][3], counts[1][4]);
+    }
+    if (&native_dpu9_color_diag && &native_dpu9_pcc_diag) {
+      static const char f_color[] BL_DC_STR =
+        "[dpu9 color] set=%u swap=%u loc=%u fn=%u fl=%u apply=%u r10k=%u b10k=%u pcc=%x/%x/%x/%x/%x/%x/%x err=%u gamma=%d mask=%d\n";
+      const volatile uint32_t *c = native_dpu9_color_diag;
+      const volatile uint32_t *p = native_dpu9_pcc_diag;
+      const int gamma = &native_dpu9_pcc_gamma ? __atomic_load_n(&native_dpu9_pcc_gamma, __ATOMIC_ACQUIRE) : 0;
+      const int mask = &native_dpu9_pcc_mask ? __atomic_load_n(&native_dpu9_pcc_mask, __ATOMIC_ACQUIRE) : 0;
+      DD_PUT(f_color, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+             p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], gamma, mask);
     }
   }
   if (&native_legacy_phase1_snapshot && native_legacy_phase1_snapshot(dobs, 40)) {

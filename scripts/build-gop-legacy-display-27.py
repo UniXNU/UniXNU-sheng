@@ -620,8 +620,10 @@ if HAS_ALS_HID:
         'typedef uint32_t IOHIDPowerType;\n'
         'typedef uint32_t IOHIDPowerSubType;\n'
         'typedef uint32_t IOHIDProximityDetectionMask;\n'
+        'typedef uint8_t IOHIDEventColorSpace;\n'
         'typedef double IOHIDDouble;\n'
         'typedef double IOHIDFloat;\n'
+        '#define IOHIDEventFieldBase(type) ((uint32_t)(type) << 16)\n'
         'enum {\n'
         '    kIOHIDEventTypeNULL = 0,\n'
         '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
@@ -629,6 +631,24 @@ if HAS_ALS_HID:
         'enum {\n'
         '    kIOHIDEventOptionNone = 0,\n'
         '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
+        '};\n'
+        'enum {\n'
+        '    kIOHIDEventColorSpaceUndefined = 0,\n'
+        '    kIOHIDEventColorSpaceXYZ = 1,\n'
+        '};\n'
+        'enum {\n'
+        '    kIOHIDEventFieldAmbientLightSensorLevel = IOHIDEventFieldBase(kIOHIDEventTypeAmbientLightSensor),\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel0,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel1,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel2,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel3,\n'
+        '    kIOHIDEventFieldAmbientLightDisplayBrightnessChanged,\n'
+        '    kIOHIDEventFieldAmbientLightColorSpace,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent0,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent1,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent2,\n'
+        '    kIOHIDEventFieldAmbientLightSensorColorTemperature,\n'
+        '    kIOHIDEventFieldAmbientLightSensorIlluminance,\n'
         '};\n'
         '#endif\n'
     )
@@ -688,6 +708,25 @@ if HAS_ALS_HID:
         else:
             als_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
             als_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    # The kernel driver compiles with -mgeneral-regs-only, so C++ cannot materialize the double
+    # arguments of the public IOHIDEvent color overload/setDoubleValue. Bridge pre-encoded binary64
+    # bit patterns from integer registers into d0-d2 and tail-call the bound public symbols.
+    als_text += (
+        '.globl _sheng_als_ambient_event_color\n'
+        '_sheng_als_ambient_event_color:\n'
+        ' bti c\n'
+        ' fmov d0, x3\n'
+        ' fmov d1, x4\n'
+        ' fmov d2, x5\n'
+        ' mov x3, x6\n'
+        ' b __ZN10IOHIDEvent23ambientLightSensorEventEyjhdddj\n'
+        '.globl _sheng_als_event_set_double\n'
+        '_sheng_als_event_set_double:\n'
+        ' bti c\n'
+        ' fmov d0, x2\n'
+        ' mov w2, w3\n'
+        ' b __ZN10IOHIDEvent14setDoubleValueEjdj\n'
+    )
     (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)
     (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)
     for stem in ('als-hid-bindings', 'als-hid-addresses'):
