@@ -868,6 +868,31 @@ static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_s
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
+extern int boot_reset_hyperos(char *text, unsigned cap) __attribute__((weak));
+extern int boot_reset_bootloader(char *text, unsigned cap) __attribute__((weak));
+
+static int unixnu_reboot_target SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  char msg[128];
+  if (value == 1) {
+    if (!&boot_reset_hyperos) return ENOTSUP;
+    return boot_reset_hyperos(msg, sizeof(msg)) == 0 ? 0 : EIO;
+  }
+  if (value == 2) {
+    if (!&boot_reset_bootloader) return ENOTSUP;
+    return boot_reset_bootloader(msg, sizeof(msg)) == 0 ? 0 : EIO;
+  }
+  return EINVAL;
+}
+static const char d_reboot_target[] BDE_DC = "Direct dual-boot reset (1=HyperOS ONCE_ANDROID, 2=Fastboot)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_reboot_target, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_reboot_target, "I", d_reboot_target);
+
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&native_ufs_ah8_control) return ENOTSUP;
