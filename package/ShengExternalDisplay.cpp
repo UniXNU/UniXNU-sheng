@@ -45,6 +45,7 @@ IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
 uint64_t native_legacy_surface_width(OSObject *);
 uint64_t native_legacy_surface_height(OSObject *);
 uint64_t native_legacy_surface_stride(OSObject *);
+uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t) __attribute__((weak_import));
 uint64_t native_legacy_surface_allocation(OSObject *);
 uint32_t native_legacy_surface_format(OSObject *);
 uint32_t native_legacy_surface_planes(OSObject *);
@@ -111,6 +112,17 @@ constexpr unsigned kExtMaxPages     = 8192; // 32 MiB in 4 KiB pages (fits 3840x
 // [8]=flips [9]=retires [10]=vsync [11]=hotplugs
 static volatile uint32_t gExtStats[12];
 static uint8_t *volatile gExtHalfLut = nullptr;
+
+// Match NativeLegacyDisplay::nativeSurfaceStride. WindowServer can put
+// the pitch of a one-plane &BGA surface on plane 0. Validate and present
+// with the same pitch. A registered UBWC companion retains its own pitch.
+inline uint64_t extSurfaceStride(OSObject *surface, uint32_t fmt, uint32_t planes) {
+    if (fmt == 0x26424741u && planes == 1u && &native_legacy_surface_plane_stride) {
+        const uint64_t pitch = native_legacy_surface_plane_stride(surface, 0u);
+        if (pitch) return pitch;
+    }
+    return native_legacy_surface_stride(surface);
+}
 
 inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x42475241u && planes == 0u) || (fmt == 0x26424741u && planes <= 1u);
@@ -995,7 +1007,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         const uint32_t fmt = native_legacy_surface_format(surface);
         const uint32_t planes = native_legacy_surface_planes(surface);
-        const uint64_t srcStride = native_legacy_surface_stride(surface);
+        const uint64_t srcStride = extSurfaceStride(surface, fmt, planes);
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
 
@@ -1526,9 +1538,10 @@ public:
                     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
                     const uint32_t fmt = native_legacy_surface_format(surface);
                     const uint32_t planes = native_legacy_surface_planes(surface);
-                    const uint64_t stride = native_legacy_surface_stride(surface);
+                    const uint64_t stride = extSurfaceStride(surface, fmt, planes);
                     const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
-                    if (native_legacy_surface_width(surface) >= width &&
+                    if (stride <= 0xffffu && !(stride & 3u) &&
+                        native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
                         (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
