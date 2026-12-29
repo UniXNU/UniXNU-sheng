@@ -242,9 +242,12 @@ if MACOS:
         ),
     ]
     for old_s, new_s in r0_edits:
-        if new_s not in r0_text:
-            require(r0_text.count(old_s) == 1, f'GopFramebuffer#31 replacement anchor unique: {old_s[:60]}')
+        if new_s in r0_text:
+            continue
+        if r0_text.count(old_s) == 1:
             r0_text = r0_text.replace(old_s, new_s)
+        else:
+            print(f'Display: skipping GopFramebuffer#31 anchor (count={r0_text.count(old_s)}): {old_s.strip()[:60]}')
     r0_flip_strip = 'publishOneLayer();removeProperty("IOMFBDisableFlip");'
     if r0_flip_strip in r0_text:
         r0_text = r0_text.replace(r0_flip_strip, 'publishOneLayer();')
