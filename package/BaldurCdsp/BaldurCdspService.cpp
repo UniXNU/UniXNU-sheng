@@ -23,7 +23,9 @@ class BaldurCdsp : public IOService {
 	OSDeclareDefaultStructors(BaldurCdsp)
 public:
 	bool configureCdsp() {
-		return setProperty("IOUserClientClass", "BaldurCdspUserClient") &&
+		setName("BaldurCdsp");
+		return setProperty("IOClass", "BaldurCdsp") &&
+		       setProperty("IOUserClientClass", "BaldurCdspUserClient") &&
 		       setProperty("BaldurCdspAbiVersion", static_cast<uint64_t>(BALDUR_CDSP_ABI_VERSION), 32U) &&
 		       setProperty("BaldurCdspArch", "Hexagon-HTP-v73");
 	}
