@@ -1575,10 +1575,10 @@ public:
                     const uint32_t planes = native_legacy_surface_planes(surface);
                     const uint64_t stride = extSurfaceStride(surface, fmt, planes);
                     const uint32_t bpp = extIsHalf(fmt, planes) ? 8u : 4u;
-                    if (stride <= 0xffffu && !(stride & 3u) &&
-                        native_legacy_surface_width(surface) >= sw &&
+                    if (native_legacy_surface_width(surface) >= sw &&
                         native_legacy_surface_height(surface) >= sh &&
                         (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
+                        stride <= 0xffffu && !(stride & 3u) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
                         (!scaled || (extIsBgra(fmt, planes) &&
                                      memory->getLength() <= (64u << 20))) &&
