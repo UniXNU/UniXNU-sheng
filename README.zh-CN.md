@@ -13,7 +13,7 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | --- | --- | --- |
 | CPU | ✅ 可用 | SM8550 8 核，16K/4K 混合页，Edge，DVFS，DDR BCM，温控 |
 | GPU | ✅ 可用 | Adreno 740 (`NativeMetal`)，DCVS，LLCC |
-| 内屏显示 | ✅ 可用 | 120 Hz 双 DSI，DPU 9.0 分层直出（默认 3 层，最高 4 层），UBWC 4.0，硬件 VSync，背光 |
+| 内屏显示 | ✅ 可用 | 120 Hz 双 DSI，DPU 9.0 四层直出，UBWC 4.0，硬件 VSync，背光 |
 | 外接显示器 | ✅ 可用 | USB-C DP Alt-Mode，DPU 9.0 UBWC 4.0，硬件 VSync，热插拔 |
 | 视频硬解 | ✅ 可用 | `QcomIris` + VideoToolbox 硬解 (H.264 / HEVC / VP9 / AV1) |
 | 存储 | ✅ 可用 | 原生 UFS 根分区，持久化 APFS Data |
@@ -36,12 +36,12 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 
 在 macOS 27.3（`26C5035r`）内屏播放原生视频时，间隔几秒运行两次
 `sysctl -n kern.unixnu_disp_diag`，比较 `[dpu9 layers]` 中 **latched**
-从零层到四层的各项增量。默认启用 3 层，最高支持 4 层（`dpu-layers=4`），合成器可能把多个窗口合成一张表面。
+从零层到四层的各项增量。默认启用 4 层（槽位 3 为专用光标），合成器可能把多个窗口合成一张表面。
 
 `[dpu9 motion]` 统计成功提交。`flip` 更新地址，`cursor` 移动光标，
 `combined` 在同一次刷新中移动专用光标并切换桌面缓冲区，`video` 移动视频层，
 `full` 完整配置显示通路。`split_crop` 和 `fallback` 是其中的子集。
-提交后可能还在等待面板，请单独检查锁存计数。用 `dpu-layers=4` 测试槽位 3 的专用光标。
+提交后可能还在等待面板，请单独检查锁存计数。
 
 `[dpu9 video]` 统计视频提交和退出视频的过渡帧。提交后，只有 CTL 刷新位清零、
 左右两路 DSI 计数都推进，`done` 才会增加。`wait_left` 和 `wait_right`

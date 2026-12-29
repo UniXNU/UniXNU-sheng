@@ -13,7 +13,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | --- | --- | --- |
 | CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
 | GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
-| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 multi-layer scanout (3 default, up to 4), UBWC 4.0, HW VSync, backlight |
+| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 4-layer scanout, UBWC 4.0, HW VSync, backlight |
 | External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
 | Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
 | Storage | ✅ Working | Native UFS root, persistent APFS Data |
@@ -37,14 +37,13 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 On macOS 27.3 (`26C5035r`), take two snapshots with
 `sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
 panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
-Three layers are enabled by default (four is the limit via `dpu-layers=4`). The compositor can combine several windows into one surface.
+Four layers are enabled by default (dedicated cursor in slot 3). The compositor can combine several windows into one surface.
 
 The `[dpu9 motion]` row counts successful submissions. `flip` updates addresses,
 `cursor` moves a pointer, `combined` moves the dedicated cursor and switches
 desktop buffers in one flush, `video` moves a video plane, and `full` programs
 the entire route. `split_crop` and `fallback` are subsets. A submission can
 still be waiting for the panel. Check the latched counters separately.
-Use `dpu-layers=4` to exercise the dedicated cursor in slot 3.
 
 The `[dpu9 video]` row counts video submissions and transitions off video.
 After a flush, `done` requires the CTL bits to clear and both DSI links to
