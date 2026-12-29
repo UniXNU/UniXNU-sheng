@@ -87,4 +87,84 @@ static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source
     return armcpu_reason == SHENG_SLEEP_ARMCPU_STORM ? "storm" : "nothing";
 }
 
+// Generation-scoped pending lid-open wake intent recorded while sheng_system_sleeping stays 1 (PM-owned).
+static inline uint32_t sheng_sleep_gen_next(uint32_t current)
+{
+    const uint32_t next = current + 1u;
+    return next == 0u ? 1u : next;
+}
+
+static inline uint32_t sheng_sleep_lid_intent_next(
+    uint32_t active_sleep_gen,
+    uint32_t current_intent_gen,
+    int lid_closed,
+    int wake_on_clamshell)
+{
+    if (lid_closed) return 0u;
+    if (active_sleep_gen == 0u || !wake_on_clamshell) return current_intent_gen;
+    return active_sleep_gen;
+}
+
+// Packed 64-bit sleep-generation state so (active_sleep_gen, pending_intent_gen) update atomically:
+// upper 32 bits hold active_sleep_gen (0 while awake), lower 32 bits hold pending_intent_gen.
+static inline uint64_t sheng_sleep_state_pack(uint32_t active_sleep_gen, uint32_t pending_intent_gen)
+{
+    return ((uint64_t)active_sleep_gen << 32) | (uint64_t)pending_intent_gen;
+}
+
+static inline uint32_t sheng_sleep_state_active(uint64_t state)
+{
+    return (uint32_t)(state >> 32);
+}
+
+static inline uint32_t sheng_sleep_state_intent(uint64_t state)
+{
+    return (uint32_t)(state & 0xffffffffu);
+}
+
+static inline uint64_t sheng_sleep_state_after_lid(uint64_t state, int lid_closed, int wake_on_clamshell)
+{
+    const uint32_t active = sheng_sleep_state_active(state);
+    const uint32_t intent = sheng_sleep_lid_intent_next(
+        active, sheng_sleep_state_intent(state), lid_closed, wake_on_clamshell);
+    return sheng_sleep_state_pack(active, intent);
+}
+
+// Reconcile pending wake intent when WillNotSleep or HasPoweredOn arrives.
+// Returns 1 if this wake transition matches a live pending lid-open intent with the lid still open,
+// discarding stale intents from superseded sleep generations.
+static inline int sheng_sleep_reconcile_wake_intent(
+    uint32_t active_sleep_gen,
+    uint32_t pending_intent_gen,
+    int lid_closed)
+{
+    if (lid_closed) return 0;
+    return (active_sleep_gen != 0u && pending_intent_gen == active_sleep_gen) ? 1 : 0;
+}
+
+// Revalidate live lid state and WakeOnClamshell policy before requesting user activity on wake.
+static inline int sheng_sleep_should_request_user_active(
+    int wake_source,
+    int matched_intent,
+    int lid_closed,
+    int wake_on_clamshell)
+{
+    if (wake_source == ShengWakePower) return 1;
+    if (wake_source == ShengWakeLid || matched_intent) {
+        return (!lid_closed && wake_on_clamshell) ? 1 : 0;
+    }
+    return 0;
+}
+
+// Decide whether prepare() must keep the lid armed level-high and preserve pending lid status.
+static inline int sheng_sleep_pending_open_wake(
+    uint32_t active_sleep_gen,
+    uint32_t pending_intent_gen,
+    int lid_closed,
+    int wake_on_clamshell)
+{
+    return (wake_on_clamshell && active_sleep_gen != 0u &&
+            pending_intent_gen == active_sleep_gen && !lid_closed) ? 1 : 0;
+}
+
 #endif

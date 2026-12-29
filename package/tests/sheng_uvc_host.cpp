@@ -71,7 +71,7 @@ int main()
             assert(defInt == kFrameInterval100);
         } else if (bType == 0x24 && kConfigDesc[off + 2] == 0x0D) {
             sawColor = true;
-            assert(bLen == 6 && kConfigDesc[off + 3] == 1 && kConfigDesc[off + 4] == 1 && kConfigDesc[off + 5] == 4);
+            assert(bLen == 6 && kConfigDesc[off + 3] == 1 && kConfigDesc[off + 4] == 1 && kConfigDesc[off + 5] == 1);
         } else if (bType == 0x05 && kConfigDesc[off + 2] == 0x81) {
             sawBulkEp = true;
             assert((kConfigDesc[off + 3] & 0x03u) == 0x02u);

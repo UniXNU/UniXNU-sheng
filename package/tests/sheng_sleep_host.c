@@ -147,6 +147,60 @@ static void lid_status_cleared_open_or_closed(void)
     CHECK(sheng_sleep_clear_lid_status(0));
 }
 
+static void sleep_gen_and_lid_intent(void)
+{
+    // Monotonic non-zero sleep generation counter (skips 0 on wrap-around).
+    CHECK(sheng_sleep_gen_next(0u) == 1u);
+    CHECK(sheng_sleep_gen_next(1u) == 2u);
+    CHECK(sheng_sleep_gen_next(0xfffffffeu) == 0xffffffffu);
+    CHECK(sheng_sleep_gen_next(0xffffffffu) == 1u);
+
+    // Lid-open during WillSleep records pending wake intent for the active generation when WakeOnClamshell is enabled.
+    CHECK(sheng_sleep_lid_intent_next(7u, 0u, 0, 1) == 7u);
+    // WakeOnClamshell disabled ignores lid-open.
+    CHECK(sheng_sleep_lid_intent_next(7u, 0u, 0, 0) == 0u);
+    // Awake (active_sleep_gen == 0) ignores lid-open.
+    CHECK(sheng_sleep_lid_intent_next(0u, 0u, 0, 1) == 0u);
+    // Lid re-close clears pending intent immediately.
+    CHECK(sheng_sleep_lid_intent_next(7u, 7u, 1, 1) == 0u);
+
+    // Reconciliation matches only live generation with lid open; stale generations and closed lid are discarded.
+    CHECK(sheng_sleep_reconcile_wake_intent(7u, 7u, 0) == 1);
+    CHECK(sheng_sleep_reconcile_wake_intent(8u, 7u, 0) == 0);
+    CHECK(sheng_sleep_reconcile_wake_intent(7u, 7u, 1) == 0);
+    CHECK(sheng_sleep_reconcile_wake_intent(0u, 7u, 0) == 0);
+
+    // Pending open wake bridges into prepare() when lid opened during WillSleep/quiesce.
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 0, 1) == 1);
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 1, 1) == 0);
+    CHECK(sheng_sleep_pending_open_wake(7u, 7u, 0, 0) == 0);
+    CHECK(sheng_sleep_pending_open_wake(8u, 7u, 0, 1) == 0);
+
+    // requestUserActive revalidates live lid state + WakeOnClamshell (lid re-close suppresses ShengWakeLid/intent).
+    CHECK(sheng_sleep_should_request_user_active(ShengWakePower, 0, 1, 0) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 0, 1) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 1, 1) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeLid, 0, 0, 0) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 0, 1) == 1);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 1, 1) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 1, 0, 0) == 0);
+    CHECK(sheng_sleep_should_request_user_active(ShengWakeNone, 0, 0, 1) == 0);
+
+    // Packed 64-bit (active_sleep_gen, pending_intent_gen) transitions preserve upper active gen atomically.
+    const uint64_t s0 = sheng_sleep_state_pack(0u, 0u);
+    CHECK(sheng_sleep_state_active(s0) == 0u && sheng_sleep_state_intent(s0) == 0u);
+    CHECK(sheng_sleep_state_after_lid(s0, 0, 1) == s0);
+    const uint64_t s7 = sheng_sleep_state_pack(7u, 0u);
+    CHECK(sheng_sleep_state_active(s7) == 7u && sheng_sleep_state_intent(s7) == 0u);
+    const uint64_t s7_open = sheng_sleep_state_after_lid(s7, 0, 1);
+    CHECK(sheng_sleep_state_active(s7_open) == 7u && sheng_sleep_state_intent(s7_open) == 7u);
+    CHECK(sheng_sleep_state_after_lid(s7, 0, 0) == s7);
+    const uint64_t s7_reclose = sheng_sleep_state_after_lid(s7_open, 1, 1);
+    CHECK(sheng_sleep_state_active(s7_reclose) == 7u && sheng_sleep_state_intent(s7_reclose) == 0u);
+    const uint64_t smax = sheng_sleep_state_pack(0xffffffffu, 0xffffffffu);
+    CHECK(sheng_sleep_state_active(smax) == 0xffffffffu && sheng_sleep_state_intent(smax) == 0xffffffffu);
+}
+
 int main(void)
 {
     tlmm_keep_only_lid();
@@ -166,6 +220,7 @@ int main(void)
     released_before_first_look();
     woke_by_names();
     lid_status_cleared_open_or_closed();
+    sleep_gen_and_lid_intent();
     printf("%u checks\n", checks);
     return 0;
 }

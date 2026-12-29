@@ -254,6 +254,20 @@ static void test_panel_init_recovery_and_late_frame_interleavings(void)
     CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_AWAKE, 0) == SHENG_DISP_WAIT_PROCEED);
     CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_OFF, SHENG_DISP_STATE_AWAKE, 1) == SHENG_DISP_WAIT_PROCEED);
     CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_FAULTED, 1) == SHENG_DISP_WAIT_PROCEED);
+
+    // 6. Lock-free MMIO readiness predicate: true only for AWAKE/FAULTED with clocks ungated,
+    //    not in system sleep, and hardware audit ready.
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 0, 1u) == 1);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 1u) == 1);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 1, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 1, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_AWAKE, 0, 0, 0u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_SLEEPING, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_ASLEEP, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_WAKING, 0, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 1, 0, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 1, 1u) == 0);
+    CHECK(sheng_disp_mmio_ready_state(SHENG_DISP_STATE_FAULTED, 0, 0, 0u) == 0);
 }
 
 int main(void)

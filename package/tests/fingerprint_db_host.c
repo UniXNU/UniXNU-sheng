@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include "../../scripts/fp/FingerprintDb.h"
+#include "../../drivers/NativeTouchID/FingerprintDb.h"
 static uint8_t *source;
 static uint32_t cursor, total_bytes, calls;
 static int loading, active, corrupt;

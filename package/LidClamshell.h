@@ -26,6 +26,21 @@ static inline enum lid_clamshell_message lid_clamshell_step(struct lid_clamshell
     return closed ? LidClamshellClosed : LidClamshellOpened;
 }
 
+// While the system is sleeping or entering DarkWake with WakeOnClamshell disabled, defer sending
+// even bare kIOPMClamshellOpened: IOPMrootDomain::receivePowerNotification() still increments
+// userActivityCount for clamshell/idle/maintenance sleeps on bare kIOPMClamshellOpened, causing
+// DarkWake entry's activitySinceSleep() to promote the transition to a full wake.
+static inline bool lid_clamshell_should_defer_open(bool closed, bool wake_on_clamshell, bool system_sleeping)
+{
+    return !closed && !wake_on_clamshell && system_sleeping;
+}
+
+// Gate kIOPMSetValue on WakeOnClamshell so state-only open notices never request a HID tickle.
+static inline uint32_t lid_clamshell_open_notification(uint32_t open_msg, uint32_t set_value_bit, bool wake_on_clamshell)
+{
+    return wake_on_clamshell ? (open_msg | set_value_bit) : open_msg;
+}
+
 // The backlight level written to the panel (AppleARMBacklight.cpp sheng_backlight_lid): none while the lid is closed. Told the clamshell
 // closed, macOS's WindowServer passes it to the framebuffer (logged "clamshell state:2 sent to IOMFB") and leaves the panel to the
 // system sleep that follows on a Mac; the panel has no power switch of its own, so the backlight driver darkens it itself, with or
@@ -67,6 +82,72 @@ static inline bool lid_backlight_wake_ready(bool counted, uint32_t frames_at_wak
 {
     if (!counted) return ms_since_wake >= LID_BACKLIGHT_WAKE_BLIND_MS;
     return (uint32_t)(frames_now - frames_at_wake) >= LID_BACKLIGHT_WAKE_FRAMES || ms_since_wake >= LID_BACKLIGHT_WAKE_TIMEOUT_MS;
+}
+
+// Display-on swap intents arm the wake timer whenever dark/waiting while neither PM-asleep nor sleeping.
+static inline bool lid_backlight_should_arm_on_display(bool display_off_or_waiting, bool lid_closed,
+                                                       bool system_asleep, bool system_sleeping)
+{
+    return display_off_or_waiting && !lid_closed && !system_asleep && !system_sleeping;
+}
+
+// When the pre-wake-capable cycle API (native_legacy_display_has_confirmed_cycle_frame) is linked,
+// use it unconditionally — including live_wake_gen == 0u (pre-first-system-wake). When neither
+// cycle-aware confirmation symbol applies to this wake, select the conservative timed blind fallback
+// rather than trusting unscoped/timeout-incremented swapstat[10] counters.
+static inline bool lid_backlight_select_cycle_mode(bool has_prewake_cycle_api, bool has_wake_only_api,
+                                                   uint32_t live_wake_gen)
+{
+    return has_prewake_cycle_api || (has_wake_only_api && live_wake_gen != 0u);
+}
+
+// Revalidate snapshot immediately before clearing gWaitingForFrame/gDisplayOff and lighting the panel,
+// so a newer sleep, display-off, lid-close, or re-armed wake timer cancels any stale wakeFired().
+static inline bool lid_backlight_can_commit_wake(
+    uint64_t snap_arm_seq,
+    uint64_t live_arm_seq,
+    uint32_t armed_wake_gen,
+    uint32_t live_wake_gen,
+    bool lid_closed,
+    bool display_on,
+    bool system_asleep,
+    bool system_sleeping,
+    bool mmio_ready)
+{
+    return snap_arm_seq == live_arm_seq &&
+           armed_wake_gen == live_wake_gen &&
+           !lid_closed && display_on &&
+           !system_asleep && !system_sleeping &&
+           mmio_ready;
+}
+
+enum lid_backlight_wake_action {
+    LidBacklightWakeWait = 0,
+    LidBacklightWakeLight = 1,
+    LidBacklightWakeCancel = 2,
+};
+
+// Generation-bound wake evaluation: requires matching wake generation, open lid, display on,
+// !system_sleeping, and MMIO readiness before either a cycle-confirmed frame (with 1500 ms idle
+// timeout when confirmation_api_available is true) or the conservative 600 ms blind fallback
+// (when no reliable cycle-scoped confirmation API is linked) may illuminate the panel.
+static inline enum lid_backlight_wake_action lid_backlight_wake_step(
+    bool wake_gen_matches,
+    bool lid_closed,
+    bool display_on,
+    bool system_sleeping,
+    bool mmio_ready,
+    bool has_confirmed_wake_frame,
+    bool confirmation_api_available,
+    uint64_t ms_since_wake)
+{
+    if (!wake_gen_matches) return LidBacklightWakeCancel;
+    if (lid_closed || !display_on || system_sleeping || !mmio_ready) return LidBacklightWakeWait;
+    if (confirmation_api_available) {
+        if (has_confirmed_wake_frame) return LidBacklightWakeLight;
+        return ms_since_wake >= LID_BACKLIGHT_WAKE_TIMEOUT_MS ? LidBacklightWakeLight : LidBacklightWakeWait;
+    }
+    return ms_since_wake >= LID_BACKLIGHT_WAKE_BLIND_MS ? LidBacklightWakeLight : LidBacklightWakeWait;
 }
 
 #endif
