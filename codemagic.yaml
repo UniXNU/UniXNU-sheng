@@ -169,7 +169,7 @@ workflows:
           cd "$CM_BUILD_DIR/UniXNU"
           ./unixnu defconfig sheng_macos_defconfig -D .. --os macos-27
           ./unixnu fetch --os macos-27
-          python3 ../scripts/prepare-macos-install.py
+          python3 ../scripts/prepare-macos-install.py --reuse-policies
 
       - name: Build images
         script: |
@@ -204,33 +204,6 @@ workflows:
             --gpu-backend native \
             --unixnu "$CM_BUILD_DIR/UniXNU" \
             --uefi "$CM_BUILD_DIR/uefi-sheng"
-
-      - name: Build root storage (userdata-root.img)
-        script: |
-          set -euo pipefail
-          export PATH="/opt/homebrew/opt/python@3.14/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"
-          export DEVELOPER_DIR="/Applications/Xcode-26.6.app/Contents/Developer"
-          export UNIXNU_ROOT="$CM_BUILD_DIR/UniXNU"
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export UNIXNU_IPSW_JOBS=16
-          export UNIXNU_UNIQUE_CHIP_ID="d7f6cbd0"
-          export UNIXNU_LAB_PASSWORD="Sheng2026!"
-          export NATIVE_METAL_DIR="$CM_BUILD_DIR/NativeMetal"
-          export UNIXNU_NATIVEMETAL_DIR="$CM_BUILD_DIR/NativeMetal"
-          export CLANG_BIN="$CM_BUILD_DIR/uefi-toolchain/"
-          cd "$CM_BUILD_DIR/UniXNU"
-          python3 - <<'PY'
-          import subprocess, sys
-          sys.path.insert(0, 'scripts')
-          from unixnu.cli import parser
-          from unixnu.config import Context
-          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '..', '--os', 'macos-27']))
-          objects = []
-          for window in ctx.board['userdata']['windows']:
-              name = window['name']
-              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
-          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
-          PY
 
       - name: Stage artifacts
         script: |
