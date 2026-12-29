@@ -137,8 +137,9 @@ struct ExtCmd {
 };
 ExtCmd gExtCmd;
 bool gCdspRailsLoaded;
-QcomRpmhResource gCdspCx, gCdspMxc, gCdspNsp;
-uint32_t gCdspCxLvl, gCdspMxcLvl, gCdspNspLvl;
+QcomRpmhResource gCdspCx, gCdspMxc, gCdspNsp, gCdspXo;
+uint32_t gCdspCxLvl, gCdspMxcLvl, gCdspNspLvl, gCdspXoLvl;
+uint32_t gCdspCo0Addr, gCdspSh1Addr, gCdspSh0Addr, gCdspMc0Addr;
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
@@ -438,6 +439,28 @@ void serviceGlink() {
     if (gGlink.version_agreed && native_adsp_stats[0] >= StReady && native_adsp_stats[0] < StGlink) stage(StGlink);
     if (up && native_adsp_stats[0] >= StGlink) stage(StChannel);
 }
+int sendRpmhBatch(const uint32_t *addresses, const uint32_t *values, unsigned count) {
+    if (!count || count > 4u) return -EINVAL;
+    if (gTcs < 0) {
+        gTcs = 1;
+        gRscIrqBits = 1u << gTcs;
+        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);
+    }
+    QcomRpmhWrite writes[24];
+    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, count, writes, 24);
+    if (!n) return -EINVAL;
+    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    uint64_t deadline;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
+    const bool done = ((__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) |
+                        rd(gRsc, kRscTcs + gLayout.irq_status)) & gRscIrqBits) != 0;
+    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 24);
+    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    return done ? 0 : -ETIMEDOUT;
+}
+
 int voteCdspProxyOnThread(bool enable) {
     if (!gCdspRailsLoaded) {
         uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
@@ -449,30 +472,62 @@ int voteCdspProxyOnThread(bool enable) {
             !qcom_rpmh_level_index(&gCdspCx, 0xffffffffu, &gCdspCxLvl) &&
             !qcom_rpmh_level_index(&gCdspMxc, 0xffffffffu, &gCdspMxcLvl) &&
             !qcom_rpmh_level_index(&gCdspNsp, 0xffffffffu, &gCdspNspLvl);
+        if (ok) {
+            if (!qcom_cmd_db_find(db, kCmdDbSize, "xo.lvl", &gCdspXo)) {
+                (void)qcom_rpmh_level_index(&gCdspXo, 0xffffffffu, &gCdspXoLvl);
+            }
+            QcomRpmhResource bcm = {};
+            if (!qcom_cmd_db_find(db, kCmdDbSize, "CO0", &bcm)) gCdspCo0Addr = bcm.address;
+            if (!qcom_cmd_db_find(db, kCmdDbSize, "SH1", &bcm)) gCdspSh1Addr = bcm.address;
+            if (!qcom_cmd_db_find(db, kCmdDbSize, "SH0", &bcm)) gCdspSh0Addr = bcm.address;
+            if (!qcom_cmd_db_find(db, kCmdDbSize, "MC0", &bcm)) gCdspMc0Addr = bcm.address;
+        }
         IOFreeData(db, kCmdDbSize);
         if (!ok) return -ENOENT;
         gCdspRailsLoaded = true;
     }
-    if (gTcs < 0) {
-        gTcs = 1;
-        gRscIrqBits = 1u << gTcs;
-        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);
+    int rcRails = 0, rcBcm = 0;
+    if (enable) {
+        uint32_t addrs[4] = {gCdspCx.address, gCdspMxc.address, gCdspNsp.address, 0u};
+        uint32_t vals[4] = {gCdspCxLvl, gCdspMxcLvl, gCdspNspLvl, 0u};
+        unsigned n = 3u;
+        if (gCdspXo.address && gCdspXoLvl) {
+            addrs[n] = gCdspXo.address;
+            vals[n] = gCdspXoLvl;
+            ++n;
+        }
+        rcRails = sendRpmhBatch(addrs, vals, n);
+
+        uint32_t bAddrs[4] = {};
+        uint32_t bVals[4] = {};
+        unsigned bn = 0u;
+        constexpr uint32_t kBcmEn = 0x60000001u;
+        constexpr uint32_t kBcmBw = 0x60000000u | (0x400u << 14) | 0x400u;
+        if (gCdspCo0Addr) {bAddrs[bn] = gCdspCo0Addr; bVals[bn++] = kBcmEn;}
+        if (gCdspSh1Addr) {bAddrs[bn] = gCdspSh1Addr; bVals[bn++] = kBcmEn;}
+        if (gCdspSh0Addr) {bAddrs[bn] = gCdspSh0Addr; bVals[bn++] = kBcmBw;}
+        if (gCdspMc0Addr) {bAddrs[bn] = gCdspMc0Addr; bVals[bn++] = kBcmBw;}
+        if (bn > 0u) rcBcm = sendRpmhBatch(bAddrs, bVals, bn);
+    } else {
+        /* Drop only CDSP-exclusive proxy resources; leave shared cx/mxc/xo/SH0/MC0 untouched. */
+        uint32_t addrs[2] = {gCdspNsp.address, 0u};
+        uint32_t vals[2] = {0u, 0u};
+        unsigned n = 1u;
+        if (gCdspCo0Addr) {
+            addrs[n] = gCdspCo0Addr;
+            vals[n] = 0x40000000u;
+            ++n;
+        }
+        rcRails = sendRpmhBatch(addrs, vals, n);
     }
-    const uint32_t addresses[3] = {gCdspCx.address, gCdspMxc.address, gCdspNsp.address};
-    const uint32_t values[3] = {enable ? gCdspCxLvl : 0u, enable ? gCdspMxcLvl : 0u, enable ? gCdspNspLvl : 0u};
-    QcomRpmhWrite writes[20];
-    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 3, writes, 20);
-    if (!n) return -EINVAL;
-    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    uint64_t deadline;
-    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline) service(waitEvents(20));
-    const bool done = ((__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) |
-                        rd(gRsc, kRscTcs + gLayout.irq_status)) & gRscIrqBits) != 0;
-    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 20);
-    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    return done ? 0 : -ETIMEDOUT;
+    IOLog("SHENG-CDSP-PWR: en=%d cx=0x%x(%u) mxc=0x%x(%u) nsp=0x%x(%u) xo=0x%x(%u) "
+          "CO0=0x%x SH1=0x%x SH0=0x%x MC0=0x%x rc=%d/%d\n",
+          enable ? 1 : 0,
+          gCdspCx.address, gCdspCxLvl, gCdspMxc.address, gCdspMxcLvl,
+          gCdspNsp.address, gCdspNspLvl, gCdspXo.address, gCdspXoLvl,
+          gCdspCo0Addr, gCdspSh1Addr, gCdspSh0Addr, gCdspMc0Addr,
+          rcRails, rcBcm);
+    return rcRails ? rcRails : rcBcm;
 }
 
 void serviceExtCmd();

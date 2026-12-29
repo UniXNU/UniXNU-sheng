@@ -1777,7 +1777,7 @@ static int
 setAneEnabled(int value)
 {
     if (value != 0 && value != 1) return EINVAL;
-    if (!__atomic_load_n(&gBootstrapReady, __ATOMIC_ACQUIRE)) return EAGAIN;
+    if (!__atomic_load_n(&gBootstrapReady, __ATOMIC_ACQUIRE)) return ENXIO;
     if (__atomic_exchange_n(&gPublishing, 1U, __ATOMIC_ACQ_REL)) return EBUSY;
 
     int rc = 0;
@@ -1836,17 +1836,19 @@ aneStatusRead SYSCTL_HANDLER_ARGS
         IOLockUnlock(gLock);
     }
 
-    uint64_t calls, ns, relay, fast, late;
-    if (!gLock) return EAGAIN;
-    IOLockLock(gLock);
-    calls=gShortCalls;
-    ns=gShortTime;
-    relay=gShortRelay;
-    fast=gFastReplies;
-    late=gLateReplies;
-    uint32_t seen=gPrepSeen, hit=gPrepHit, armed=gPrepArmed, named=gPrepNamed;
-    uint32_t drops=gUnmapped;
-    IOLockUnlock(gLock);
+    uint64_t calls = 0ULL, ns = 0ULL, relay = 0ULL, fast = 0ULL, late = 0ULL;
+    uint32_t seen = 0U, hit = 0U, armed = 0U, named = 0U, drops = 0U;
+    if (gLock) {
+        IOLockLock(gLock);
+        calls=gShortCalls;
+        ns=gShortTime;
+        relay=gShortRelay;
+        fast=gFastReplies;
+        late=gLateReplies;
+        seen=gPrepSeen; hit=gPrepHit; armed=gPrepArmed; named=gPrepNamed;
+        drops=gUnmapped;
+        IOLockUnlock(gLock);
+    }
     char buf[512];
     const int n = snprintf(buf, sizeof(buf),
         "enabled=%u daemon=%u ready=%u gen=%llu to_ms=%u calls00=%u calls0f=%u calls12=%u "

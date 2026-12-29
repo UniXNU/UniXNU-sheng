@@ -288,7 +288,7 @@ void unmapPhysWin(MmWin &w)
 
 void setNote(CdspRuntime *rt, const char *s)
 {
-	if (!rt || !s) return;
+	if (!rt || !s || s == rt->note) return;
 	strlcpy(rt->note, s, sizeof(rt->note));
 }
 
@@ -336,15 +336,20 @@ volatile uint8_t *findSmemItem(CdspRuntime *rt, uint16_t itemId, uint32_t *sizeO
 	return rt->smemW.va + at;
 }
 
-void readCrashReason(CdspRuntime *rt)
+bool readCrashReason(CdspRuntime *rt)
 {
 	QcomSmemPartition global = {};
 	uint32_t at = 0U, sz = 0U;
-	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) != QcomSmemOk ||
-	    qcom_smem_find(&rt->smem, &global, BALDUR_CDSP_CRASH_SMEM_ITEM, &at, &sz) != QcomSmemOk ||
-	    sz == 0U) {
-		return;
+	bool found = false;
+	if (qcom_smem_partition(&rt->smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) == QcomSmemOk &&
+	    qcom_smem_find(&rt->smem, &global, BALDUR_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
+	    sz > 0U) {
+		found = true;
+	} else if (qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_CRASH_SMEM_ITEM, &at, &sz) == QcomSmemOk &&
+	           sz > 0U) {
+		found = true;
 	}
+	if (!found) return false;
 	char txt[240] = {};
 	size_t n = 0U;
 	for (; n + 1U < sizeof(txt) && n < sz; ++n) {
@@ -353,10 +358,10 @@ void readCrashReason(CdspRuntime *rt)
 		txt[n] = (c >= 32 && c < 127) ? c : '.';
 	}
 	txt[n] = '\0';
-	if (n > 0U) {
-		snprintf(rt->note, sizeof(rt->note), "crash: %s", txt);
-		baldur_boot_log("BALDUR-CDSP: SMEM-601 %s\n", txt);
-	}
+	if (n == 0U) return false;
+	snprintf(rt->note, sizeof(rt->note), "crash: %s", txt);
+	baldur_boot_log("BALDUR-CDSP: SMEM-601 %s\n", txt);
+	return true;
 }
 
 /* --- Shared IPCC callbacks & event pump --- */
@@ -1344,7 +1349,7 @@ void cdspWorkerThread(void *arg, wait_result_t)
 	qcom_smp2p_init_out(&rt->p2p, reinterpret_cast<volatile uint32_t *>(smpOut),
 	                    QCOM_SMEM_HOST_APPS, BALDUR_CDSP_SMEM_PID);
 	(void)qcom_smp2p_add_entry(&rt->p2p, "master-kernel");
-	(void)qcom_smp2p_add_entry(&rt->p2p, "sleepstate");
+	(void)qcom_smp2p_add_entry(&rt->p2p, "rdbg");
 
 	/* Register CDSP doorbells on shared IPCC SPI 246 (coexists with ADSP!). */
 	rc = baldur_ipcc_register(QCOM_IPCC_CLIENT_CDSP, QCOM_IPCC_SIGNAL_SMP2P, &cdspIpccDispatch, rt);
@@ -1408,23 +1413,27 @@ void cdspWorkerThread(void *arg, wait_result_t)
 		(void)waitEvents(rt, 50U);
 	}
 	if (!ready) {
-		uint32_t inSz = 0U;
-		volatile uint8_t *inRaw = findSmemItem(rt, BALDUR_CDSP_SMP2P_IN_ITEM, &inSz);
+		uint32_t inAt = 0U, inSz = 0U, outAt = 0U, outSz = 0U;
+		const int rcIn = qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_SMP2P_IN_ITEM, &inAt, &inSz);
+		const int rcOut = qcom_smem_find(&rt->smem, &rt->part, BALDUR_CDSP_SMP2P_OUT_ITEM, &outAt, &outSz);
 		uint32_t h0 = 0U, h1 = 0U, h2 = 0U, h3 = 0U, h4 = 0U;
-		if (inRaw && inSz >= 20U) {
-			volatile const uint32_t *inW = reinterpret_cast<volatile const uint32_t *>(inRaw);
+		if (rcIn == QcomSmemOk && inSz >= 20U) {
+			volatile const uint32_t *inW = reinterpret_cast<volatile const uint32_t *>(rt->smemW.va + inAt);
 			h0 = inW[0]; h1 = inW[1]; h2 = inW[2]; h3 = inW[3]; h4 = inW[4];
 		}
 		uint32_t hubIrqs = 0U, hubUnh = 0U, hubStorm = 0U;
 		baldur_ipcc_get_stats(&hubIrqs, &hubUnh, &hubStorm);
 		baldur_boot_log("BALDUR-CDSP: Stage 5 timeout slave=0x%x ipcc=%u hub=%u/%u/%u "
-		                "smem94=%u(%08x,%08x,%08x,%08x,%08x)\n",
+		                "part=0x%x/0x%x smem432=(%d,%u) smem94=(%d,%u:%08x,%08x,%08x,%08x,%08x)\n",
 		                __atomic_load_n(&rt->slaveBits, __ATOMIC_ACQUIRE),
 		                __atomic_load_n(&rt->ipccIrqs, __ATOMIC_RELAXED),
-		                hubIrqs, hubUnh, hubStorm, inSz, h0, h1, h2, h3, h4);
-		readCrashReason(rt);
+		                hubIrqs, hubUnh, hubStorm,
+		                rt->part.offset, rt->part.size, rcOut, outSz,
+		                rcIn, inSz, h0, h1, h2, h3, h4);
+		const bool hasCrash = readCrashReason(rt);
 		(void)baldur_rpmh_vote_cdsp_proxy(false);
-		setFail(rt, kStageWaitReady, -ETIMEDOUT, rt->note[0] ? rt->note : "SMP2P READY timeout");
+		setFail(rt, kStageWaitReady, -ETIMEDOUT,
+		        hasCrash ? nullptr : "SMP2P READY timeout");
 		return;
 	}
 	baldur_boot_log("BALDUR-CDSP: Hexagon HTP v73 SMP2P READY! slave=0x%x\n",
