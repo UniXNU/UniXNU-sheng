@@ -697,6 +697,40 @@ if HAS_ALS_HID:
          ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])
     input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
     print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
+ACM_ABI_PATH = Path(__file__).resolve().with_name(f'fingerprint-acm-{BUILD}.json')
+HAS_ACM_SYMBOLS = MACOS and ACM_ABI_PATH.is_file()
+if HAS_ACM_SYMBOLS:
+    acm_abi = json.loads(ACM_ABI_PATH.read_text())
+    require(acm_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'fingerprint ACM fixture of the same collection')
+    require(int(acm_abi['collection_slide'], 16) == slide, 'fingerprint ACM fixture same collection slide')
+    require(acm_abi.get('kext') == 'com.apple.driver.AppleCredentialManager', 'fingerprint ACM fixture kext')
+    ACM_WRAPPERS = (
+        ('sheng_acm_context_create_with_external_form', '_ACMKernContextCreateWithExternalForm'),
+        ('sheng_acm_context_delete', '_ACMKernContextDelete'),
+        ('sheng_acm_credential_create', '_ACMKernCredentialCreate'),
+        ('sheng_acm_credential_delete', '_ACMKernCredentialDelete'),
+        ('sheng_acm_credential_set_property', '_LibCall_ACMCredentialSetProperty'),
+        ('sheng_acm_add_credential_with_scope', '_LibCall_ACMContexAddCredentialWithScope'),
+        ('sheng_acm_process_raw_command', '_ProcessRawCommand'),
+        ('sheng_acm_env_set_variable', '_Env_SetVariable'),
+    )
+    acm_fixture = acm_abi.get('bindings', {})
+    ACM_DIR = OUT / 'fingerprint-acm'
+    ACM_DIR.mkdir(exist_ok=True)
+    acm_text, acm_addrs = '.text\n.p2align 2\n', ''
+    for wrapper, symbol in ACM_WRAPPERS:
+        require(symbol in acm_fixture, f'fingerprint ACM symbol missing from fixture: {symbol}')
+        va = int(acm_fixture[symbol], 16) + slide
+        macho_name = '_' + wrapper
+        target = f'{macho_name}.original'
+        acm_addrs += f'.globl {target}\n.set {target}, {va:#x}\n'
+        acm_text += f'.globl {macho_name}\n{macho_name}:\n bti c\n b {target}\n'
+    (ACM_DIR / 'acm-bindings.S').write_text(acm_text)
+    (ACM_DIR / 'acm-addresses.S').write_text(acm_addrs)
+    for stem in ('acm-bindings', 'acm-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ACM_DIR / (stem + '.S'), '-o', ACM_DIR / (stem + '.o')])
+    input_objects += [ACM_DIR / 'acm-bindings.o', ACM_DIR / 'acm-addresses.o']
+    print(f'Fingerprint ACM: {len(ACM_WRAPPERS)} kernel symbols bound')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
 # kernel flags give them the kernel's ABI. Classes registered late leave __mod_init_func; their probes run the initializers.
@@ -736,6 +770,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
+    if stem == 'FingerprintProbe' and HAS_ACM_SYMBOLS:
+        extra = (*extra, '-DSHENG_ACM_SYMBOL_BINDINGS=1')
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
@@ -1280,6 +1316,8 @@ if MACOS:
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:
         sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
+    if HAS_ACM_SYMBOLS:
+        sources += [ROOT / 'scripts/gen-fingerprint-acm-abi.py', ACM_ABI_PATH]
 if keyboard_firmware is not None:
     sources += [keyboard_firmware]
 sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py', 'sheng_stock_audio.py', 'sheng_cs35_firmware.py')]
