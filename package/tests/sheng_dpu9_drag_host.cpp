@@ -330,8 +330,8 @@ int main() {
     }
     // A three-slot submission has no dedicated cursor. The fourth entry
     // must be ignored even if its backing changes between frames.
-    layers = nativeDpuBackendDefaultLayers(ops);
-    assert(layers == 3);
+    assert(nativeDpuBackendDefaultLayers(ops) == 4);
+    layers = 3;
     layer[1] = desktopFrame(0, false);
     layer[2] = movie(false, 0, 1100, 120);
     videoFull(false);
