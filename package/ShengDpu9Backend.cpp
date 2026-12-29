@@ -59,6 +59,7 @@ void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+extern "C" IOLock *sheng_panel_rate_flip_lock(void);   // ShengPanelRate.cpp; null without panel-hz
 #endif
 
 namespace {
@@ -350,6 +351,19 @@ uint32_t kFdtHbb(void *) {
     return 0u;
 }
 #endif
+
+// ShengPanelRate.cpp changes the interface timing with its own CTL 0 flush, which no other CTL 0 flush must cross. Taken before hwLock.
+class FlipHold {
+#ifndef SHENG_DPU9_HOST_TEST
+    IOLock *const lock = sheng_panel_rate_flip_lock();
+public:
+    FlipHold() {if (lock) IOLockLock(lock);}
+    ~FlipHold() {if (lock) IOLockUnlock(lock);}
+#else
+public:
+    FlipHold() {}
+#endif
+};
 
 constexpr uint32_t kDeferredStopLatchRetryMs = 16u;
 constexpr uint32_t kDeferredStopGatedRetryMs = 50u;
@@ -2054,6 +2068,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
                                       bool fastFlip, uint64_t *outLatchHint) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || layerCount > native_dpu::kMaxLayers || (layerCount && !layers)) return false;
+    FlipHold hold;
     bool wake = false;
     hwLock();
     if (!st->started) { hwUnlock(); return false; }
@@ -2209,6 +2224,7 @@ static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers,
 static bool dpu9Blank(void *ctx, bool blankOn) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st) return false;
+    FlipHold hold;
     bool wake = false;
     hwLock();
     if (!st->started) { hwUnlock(); return false; }

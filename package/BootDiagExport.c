@@ -20,6 +20,63 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern void sheng_pen_update(unsigned, unsigned);
+extern unsigned native_hid_pen_options(unsigned, bool);
+extern bool native_hid_pen_options_valid(unsigned);
+extern void native_hid_pen_keymap_ready(unsigned);
+extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
+extern void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) __attribute__((weak_import));
+extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
+// A bounded local preference only. This does not grant access to pen input.
+static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled=0;
+  if(!PE_parse_boot_argn("touch-pen",&enabled,sizeof enabled) || enabled!=1)return ENOTSUP;
+  int value=(int)native_hid_pen_options(0,false);
+  const int result=sysctl_handle_int(oidp,&value,0,req);
+  if(result || !req->newptr)return result;
+  if(value<0 || !native_hid_pen_options_valid((unsigned)value))return EINVAL;
+  native_hid_pen_options((unsigned)value,true);
+  return 0;
+}
+static const char d_pen_motion[] BDE_DC = "Focus Pen scroll percent and stabilization level";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_motion, "I", d_pen_motion);
+
+static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  uint64_t state[6] = {1, 0, 0, 0, 0, 0};
+  if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
+  return SYSCTL_OUT(req, state, sizeof state);
+}
+static const char d_pen_ble[] BDE_DC = "Read-only Focus Pen kernel BLE pressure and barrel telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_ble_state, "S", d_pen_ble);
+
+static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  unsigned enabled = 0;
+  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
+  if (!req->newptr || req->newlen != 2 * sizeof(uint32_t)) return EINVAL;
+  uint32_t sample[2];
+  const int result = SYSCTL_IN(req, sample, sizeof sample);
+  if (result) return result;
+  if(sample[0]>2)return EINVAL;
+  if(sample[0]==2) {
+    if(sample[1] && !native_hid_pen_options_valid(sample[1]))return EINVAL;
+    native_hid_pen_keymap_ready(sample[1]);return 0;
+  }
+  if(sample[1]>(sample[0]==0?8191u:7u))return EINVAL;
+  sheng_pen_update(sample[0], sample[1]);
+  return 0;
+}
+static const char d_pen_input[] BDE_DC = "Local Focus Pen pressure and barrel state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_input, "S", d_pen_input);
+#endif
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -653,6 +710,8 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern int armcpu_psci_idle_control(int set, int value) __attribute__((weak_import));
 extern int sheng_cpufreq_panel_off_park_control(int set, int value) __attribute__((weak_import));
 extern int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
+extern int sheng_panel_rate_control(int set, int value) __attribute__((weak_import));
+extern unsigned sheng_panel_rate_diag_row(char *row, unsigned size) __attribute__((weak_import));
 extern int sheng_panel_power_control(int set, int value) __attribute__((weak_import));
 extern int sheng_panel_power_stats(uint32_t out[8]) __attribute__((weak_import));
 extern int sheng_cpufreq_bright_save_control(int set, int value) __attribute__((weak_import));
@@ -746,6 +805,21 @@ static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 static const char d_disp_standby[] BDE_DC = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_disp_standby, "I", d_disp_standby);
+
+static int unixnu_panel_hz SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_panel_rate_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_panel_rate_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  return sheng_panel_rate_control(1, value) < 0 ? EINVAL : 0;
+}
+static const char d_panel_hz[] BDE_DC = "Confirmed panel refresh rate; set 60 or 120 (needs boot argument panel-hz)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_panel_hz, "I", d_panel_hz);
 
 static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -922,6 +996,23 @@ static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
             d_charge_limit);
 
+static int unixnu_charge_speed SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_speed) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_speed, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_speed_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_charge_speed, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_speed[] BDE_DC = "HyperOS charge speed profile (0=120W boost, 1=cool standard ~45W, 2=gentle overnight ~20W)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_speed, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_speed, "I",
+            d_charge_speed);
+
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&sheng_kb_backlight_level) return ENOTSUP;
@@ -961,6 +1052,7 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const uint32_t mode = sheng_power_read_mode();
   const uint32_t mask = sheng_power_read_settings();
   const uint32_t charge_limit = sheng_power_read_charge_limit();
+  const uint32_t charge_speed = sheng_power_read_charge_speed();
   const uint32_t kb_bl = sheng_power_read_kb_backlight();
   const uint32_t led = sheng_power_read_led_mode();
   const uint32_t ac = (mask & SHENG_PM_BIT_AC_CONNECTED) ? 1u : 0u;
@@ -972,14 +1064,82 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
   static const char f_pm[] BDE_DC =
-      "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
+      "mode=%u mask=0x%x charge_limit=%u charge_speed=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
   const int n = snprintf(text, sizeof text, f_pm,
-                         mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+                         mode, mask, charge_limit, charge_speed, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
 #pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+extern size_t sheng_uvc_report(char *dst, size_t cap) __attribute__((weak_import));
+
+static int unixnu_cam_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_uvc_report && !&native_camera_stats) return ENOTSUP;
+  char text[512];
+  size_t at = 0;
+  if (&native_camera_stats) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+    static const char f_cam[] BDE_DC =
+        "cam: st=%d rpmh=0x%x r=%d(0x%x/e%d/f%d/i%d) f=%d(0x%x/e%d/f%d/i%d) smmu=%d cci=0x%x\n";
+    const volatile int32_t *c = native_camera_stats;
+    int n = snprintf(text + at, sizeof text - at, f_cam,
+                     c[0], (unsigned)c[1], c[2], (unsigned)c[3], c[4], c[10], c[12],
+                     c[5], (unsigned)c[6], c[7], c[11], c[13], c[14], (unsigned)c[15]);
+#pragma clang diagnostic pop
+    if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&sheng_uvc_report && at + 1 < sizeof text) {
+    const size_t u = sheng_uvc_report(text + at, sizeof text - at);
+    if (u > 0) at += u < sizeof text - at ? u : sizeof text - at - 1;
+  }
+  if (!at) return ENOTSUP;
+  text[at] = '\0';
+  return SYSCTL_OUT(req, text, at + 1);
+}
+static const char d_cam_diag[] BDE_DC = "QcomCamera and Virtual UVC controller diagnostics";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cam_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_cam_diag, "A", d_cam_diag);
+
+extern volatile int32_t native_orient_stats[9] __attribute__((weak_import));
+extern int sheng_orient_control(int set, int enable) __attribute__((weak_import));
+
+static int unixnu_orient SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_orient_stats) return ENOTSUP;
+  char text[160];
+  const volatile int32_t *o = native_orient_stats;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_ori[] BDE_DC = "m=%d st=%d en=%d do=%d ax=%d ay=%d az=%d smp=%d err=%d\n";
+  const int n = snprintf(text, sizeof text, f_ori,
+                         o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_orient[] BDE_DC = "Read-only QSH hardware orientation and accelerometer state (milli-m/s^2)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_orient, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_orient, "A", d_orient);
+
+static int unixnu_orient_enable SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_orient_control) return ENOTSUP;
+  int value = sheng_orient_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  return sheng_orient_control(1, value) < 0 ? ENOTSUP : 0;
+}
+static const char d_orient_en[] BDE_DC = "Enable/disable QSH hardware orientation stream (0=locked/off, 1=auto-rotate)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_orient_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_orient_enable, "I", d_orient_en);
+
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 
@@ -1629,6 +1789,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       DD_PUT(f_drow, drow);
     }
   }
+  if (&sheng_panel_rate_diag_row) {
+    char prow[256];
+    static const char f_prow[] BL_DC_STR = "%s\n";
+    if (sheng_panel_rate_diag_row(prow, sizeof prow)) DD_PUT(f_prow, prow);
+  }
   if (&sheng_panel_power_stats && &sheng_panel_power_control) {
     uint32_t pp[8];
     if (sheng_panel_power_stats(pp)) {
@@ -1684,6 +1849,17 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,
            native_touch_pin_level ? native_touch_pin_level() : 2u);
   }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (&native_pen_thp_diag) {
+    uint32_t bvid = 0, bpid = 0;
+    if (&native_hid_pen_ble_last_id) native_hid_pen_ble_last_id(&bvid, &bpid);
+    static const char f_pen[] BL_DC_STR =
+      "[pen] 0x1d=%u dec=%u other=%u last_other=0x%x mode=0x%x xy=%u,%u p=%u ble=%x:%x\n";
+    DD_PUT(f_pen, native_pen_thp_diag[0], native_pen_thp_diag[1], native_pen_thp_diag[2],
+           native_pen_thp_diag[3], native_pen_thp_diag[4], native_pen_thp_diag[5],
+           native_pen_thp_diag[6], native_pen_thp_diag[7], bvid, bpid);
+  }
+#endif
 #pragma clang diagnostic pop
   text[len] = 0;
   const int error = SYSCTL_OUT(req, text, len);

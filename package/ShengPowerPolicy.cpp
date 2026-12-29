@@ -8,6 +8,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -22,6 +23,7 @@ extern "C" {
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 volatile uint32_t sheng_pm_settings_mask = SHENG_PM_SETTINGS_DEFAULT;
 volatile uint32_t sheng_charge_limit_pct = SHENG_CHARGE_LIMIT_OFF;
+volatile uint32_t sheng_charge_speed = SHENG_CHARGE_SPEED_BOOST;
 volatile uint32_t sheng_kb_backlight_level = 0u;
 volatile uint32_t sheng_led_mode = SHENG_LED_MODE_AUTO;
 volatile int32_t sheng_power_policy_stats[4];
@@ -175,6 +177,23 @@ extern "C" void sheng_power_policy_probe(void) {
         return;
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    uint32_t bootMode = 0;
+    if (PE_parse_boot_argn("power-mode", &bootMode, sizeof bootMode) && sheng_power_mode_valid(bootMode)) {
+        __atomic_store_n(&gUserModeValue, bootMode, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUserModeOverride, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_power_mode, bootMode, __ATOMIC_RELEASE);
+        IOLog("sheng pm policy: boot default power-mode=%u\n", bootMode);
+    }
+    uint32_t bootChargeSpeed = 0;
+    if (PE_parse_boot_argn("charge-speed", &bootChargeSpeed, sizeof bootChargeSpeed) &&
+        sheng_power_charge_speed_valid(bootChargeSpeed)) {
+        __atomic_store_n(&sheng_charge_speed, bootChargeSpeed, __ATOMIC_RELEASE);
+    }
+    uint32_t bootChargeLimit = 0;
+    if (PE_parse_boot_argn("charge-limit", &bootChargeLimit, sizeof bootChargeLimit) &&
+        sheng_power_charge_limit_valid(bootChargeLimit)) {
+        __atomic_store_n(&sheng_charge_limit_pct, bootChargeLimit, __ATOMIC_RELEASE);
+    }
     thread_t thread = nullptr;
     if (kernel_thread_start(policyThread, nullptr, &thread) == KERN_SUCCESS) {
         thread_deallocate(thread);
