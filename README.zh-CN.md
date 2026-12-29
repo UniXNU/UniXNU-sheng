@@ -38,6 +38,11 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 `sysctl -n kern.unixnu_disp_diag`，比较 `[dpu9 layers]` 中 **latched**
 从零层到四层的各项增量。默认启用 3 层，最高支持 4 层（`dpu-layers=4`），合成器可能把多个窗口合成一张表面。
 
+`[dpu9 motion]` 统计成功提交。`flip` 更新地址，`cursor` 移动光标，
+`combined` 在同一次刷新中移动专用光标并切换桌面缓冲区，`video` 移动视频层，
+`full` 完整配置显示通路。`split_crop` 和 `fallback` 是其中的子集。
+提交后可能还在等待面板，请单独检查锁存计数。用 `dpu-layers=4` 测试槽位 3 的专用光标。
+
 `[dpu9 video]` 统计视频提交和退出视频的过渡帧。提交后，只有 CTL 刷新位清零、
 左右两路 DSI 计数都推进，`done` 才会增加。`wait_left` 和 `wait_right`
 分别统计单独等待左路和右路的提交次数。`catchup` 记录较慢一路追赶、另一路未动的情况。

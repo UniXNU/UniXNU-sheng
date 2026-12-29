@@ -1383,6 +1383,7 @@ extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
 extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+extern uint32_t native_dpu9_motion_stats[7] __attribute__((weak_import));
 extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
@@ -1506,6 +1507,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
         "[dpu9 hw] split=%u boot_lm=%x/%x boot_b3=%x/%x boot_v1x=%u boot_ctl=%x/%x ctl=%x/%x am=%x pm=%x b3=%x b4=%x v0fmt=%x v0op=%x\n";
       const volatile uint32_t *v = native_dpu9_live_diag;
       DD_PUT(f_live, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
+    if (&native_dpu9_motion_stats) {
+      static const char f_motion[] BL_DC_STR =
+        "[dpu9 motion] flip=%u cursor=%u combined=%u full=%u split_crop=%u fallback=%u video=%u\n";
+      uint32_t m[7];
+      for (unsigned i = 0; i < 7; ++i)
+        m[i] = __atomic_load_n(&native_dpu9_motion_stats[i], __ATOMIC_RELAXED);
+      DD_PUT(f_motion, m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
     }
     if (&native_dpu9_video_stats) {
       static const char f_video[] BL_DC_STR =

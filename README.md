@@ -39,6 +39,13 @@ On macOS 27.3 (`26C5035r`), take two snapshots with
 panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
 Three layers are enabled by default (four is the limit via `dpu-layers=4`). The compositor can combine several windows into one surface.
 
+The `[dpu9 motion]` row counts successful submissions. `flip` updates addresses,
+`cursor` moves a pointer, `combined` moves the dedicated cursor and switches
+desktop buffers in one flush, `video` moves a video plane, and `full` programs
+the entire route. `split_crop` and `fallback` are subsets. A submission can
+still be waiting for the panel. Check the latched counters separately.
+Use `dpu-layers=4` to exercise the dedicated cursor in slot 3.
+
 The `[dpu9 video]` row counts video submissions and transitions off video.
 After a flush, `done` requires the CTL bits to clear and both DSI links to
 advance. `wait_left` and `wait_right` count submissions that waited on one
