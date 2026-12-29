@@ -1880,6 +1880,27 @@ limits = ["Charge current stays at 2 A without fuel gauge and adapter authentica
 next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
 
 [[area.evidence]]
+kind = "device"
+reference = "reports/macos-sleep-wake.md"
+command = "sysctl -n kern.unixnu_disp_diag"
+revision = "54fd6f33af2ab45a8682883f3adf63e4c2ef744d"
+result = "On an instrumented 12 GiB sheng running macOS 27.3 (26C5035r), three power-key wakes and one lid wake returned through the boot CPU reset vector in one boot. The sampled power-key and lid waits recorded no AOSD, CXSD or DDR residency in 757172.490 ms and 351274.503 ms respectively. Display, input and Wi-Fi recovered on both sampled wakes."
+
+[[area.evidence]]
+kind = "device"
+reference = "reports/macos-sleep-wake.md"
+command = "sysctl -n kern.unixnu_disp_diag"
+revision = "d254e80d2bb9d54b96b8111694a5c28454b65977"
+result = "Three power-key waits on the same tablet each recorded one boot CPU power-down with an inactive inherited watchdog. The probe lacked the counter reads needed to validate the RPMh interval. Only the independent ArmCpu timing is usable."
+
+[[area.evidence]]
+kind = "device"
+reference = "reports/macos-sleep-wake.md"
+command = "sysctl -n kern.unixnu_disp_diag"
+revision = "98715f6b05e5ff1961d375d88d13fa9761f08a60"
+result = "The baseline kernel on the same tablet recorded 211337 ms and 207021 ms power-key waits in WFI. Each wait recorded one watchdog tick suspension refusal and zero PSCI suspend attempts."
+
+[[area.evidence]]
 kind = "source"
 reference = "https://github.com/rponeawa/UniXNU-sheng/blob/4aac3f6d8eda279a9a24a135f4aa47ffcc13c10a/package/linux-log/charge.cpp"
 result = "Before loading ADSP, the charge reader resolves the active device tree's SDAM reboot-reason cell, writes bootloader value 2 to bits 7:1 at offset 0x48 with bit 0 preserved, and verifies readback. A failed check runs rebootbl. The image selects panic=5 and qcom_scm.download_mode=off."

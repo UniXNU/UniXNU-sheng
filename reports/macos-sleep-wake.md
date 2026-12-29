@@ -49,3 +49,78 @@ activity as the reason in the power log; the cause is open.
 Integration: [ArmCpu #7](https://github.com/UniXNU/ArmCpu/pull/7),
 [UniXNU #299](https://github.com/UniXNU/UniXNU/pull/299) and
 [UniXNU-sheng #127](https://github.com/UniXNU/UniXNU-sheng/pull/127).
+
+## Boot CPU suspend and RPMh residency on a 12 GiB tablet
+
+On a dual-boot sheng running macOS 27.3 (26C5035r), the boot CPU resumed
+through the reset vector after three power-key waits and one lid wait in
+a single boot. Both valid RPMh samples showed **zero CXSD and DDR
+residency**. These results apply to the experimental kernels listed below.
+They leave system-wide suspend and the 8 GiB model unverified.
+
+### Test conditions and controls
+
+The test used `platform-sleep=1` and requested PSCI core suspend
+(`0x40000004`). Cluster suspend and system sleep sets stayed disabled.
+The [power evidence](../porting.toml) records the full local device commit
+IDs. The watchdog guard and read-only probe were local changes. The
+additional diagnostic fields below require that instrumentation.
+
+| Device revision | Platform waits (ms) | Result |
+| --- | --- | --- |
+| `98715f6` | 211337, 207021 | Both power-key waits used WFI. Each recorded one tick refusal and no PSCI attempt. |
+| `d254e80` | 86473, 810699, 268577 | Three power-key waits each recorded one power-down. Discard the last wait's RPMh sample because the compiled probe lacked the counter reads. |
+| `54fd6f3` | 477397, 1840353 | Two power-key waits with the probe off each recorded one power-down. |
+| `54fd6f3` | 757175, 351277 | Power-key and lid wakes with the corrected probe. Both recorded one power-down. |
+
+The two later revisions checked the inherited watchdog at boot and again
+before core suspend. Both STATUS calls returned zero in x0 and x1, so the
+board skipped a redundant disable. These trials did not exercise suspension
+and restoration of a running watchdog.
+
+### Measuring the two wake routes
+
+On the instrumented kernel, set `kern.unixnu_sleep_rpmh_stats=1` before
+the first snapshot. Run `sysctl -n kern.unixnu_disp_diag` before and after
+one wait on battery, disconnecting SSH in between. Keep the boot session
+and probe setting unchanged within each pair. Repeat with the other wake
+source, then restore `kern.unixnu_sleep_rpmh_stats=0`. The probe reads the
+three tagged RPMh records twice at each boundary and rejects inconsistent
+reads.
+
+For each pair, `[sleep arm] entries`, `[sleep psci] att` and `pd` each
+advanced once, with no inline return, error, tick refusal or watchdog
+tick. Check the board's wake counters as well as the pending interrupt
+number. Only `pwr` advanced for INTID 513 and only `lid` advanced for
+INTID 240. Each interval yielded one sample and no invalid reads.
+
+| Wake | ArmCpu (ms) | Probe ticks at 19.2 MHz | Probe (ms) | AOSD | CXSD | DDR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Power key | 757175 | 14537711803 | 757172.490 | 0% | 0% | 0% |
+| Lid open | 351277 | 6744470454 | 351274.503 | 0% | 0% | 0% |
+
+The probe interval lies inside the ArmCpu wait. Divide the probe ticks by
+19200 to get milliseconds. The two windows were 2.510 ms and 2.497 ms
+shorter than their corresponding ArmCpu waits. Residency is the change
+in accumulated ticks divided by the probe ticks. Each record had zero new
+entries and zero additional ticks in both windows. The aggregate DDR record
+cannot distinguish self-refresh modes. The samples do not measure standby
+power.
+
+SH0, MC0 and ACV requests were zero in both snapshots at suspend entry.
+The video driver still reported its vote. Display quiescence allowed
+multimedia vote changes, but the system mask was zero. These software
+requests alone cannot identify which resource prevented deeper sleep.
+
+### Resume checks
+
+The operator confirmed display and input on both sampled wakes.
+WindowServer kept its PID and Wi-Fi completed M3 on both cycles. The
+backlight received a confirmed frame without fallback on each wake.
+After lid open, the two backlight engines acknowledged the driver event
+in 667 ms. Time to a visible image was not measured separately.
+
+Across the lid snapshot pair, 10 of 851 UFS interrupt waits reached their
+1 ms limit. Neither endpoint showed old requests, poisoned slots or
+verification errors. The snapshots include awake time. They cannot
+locate those waits within suspend or establish a failed I/O command.
