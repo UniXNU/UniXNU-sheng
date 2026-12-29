@@ -464,8 +464,8 @@ final class CameraAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         sessionQueue.async { [weak self] in
             guard let self = self else { return }
             self.session.beginConfiguration()
-            if self.session.canSetSessionPreset(.high) {
-                self.session.sessionPreset = .high
+            if self.session.canSetSessionPreset(.inputPriority) {
+                self.session.sessionPreset = .inputPriority
             }
             if let old = self.currentVideoInput {
                 self.session.removeInput(old)
