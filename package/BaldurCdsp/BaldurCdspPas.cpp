@@ -105,6 +105,7 @@ struct CdspSession {
 	bool         attached;
 	uint32_t initHandle;
 	uint32_t shellHandle;
+	uint32_t poolHandle;
 	CdspDmaEntry dmas[kMaxSessDma];
 };
 
@@ -652,7 +653,7 @@ void reversePumpLocked(CdspRuntime *rt)
 			result = qcom_flis_dispatch(&r->fs, r->heap, h, sc, len, &replyLen);
 		}
 		const uint32_t revN = __atomic_fetch_add(&rt->revCalls, 1U, __ATOMIC_RELAXED) + 1U;
-		if (revN <= 24U) {
+		if (r->fs.calls <= 48U) {
 			baldur_boot_log("BALDUR-CDSP: rev#%u ctx=0x%x h=0x%x sc=0x%08x in=%u -> res=0x%x out=%u\n",
 			                revN, ctx, h, sc, len, static_cast<unsigned>(result), replyLen);
 		}
@@ -1721,6 +1722,13 @@ baldur_cdsp_session_close(void *sess)
 	const bool userPd = s->initHandle || s->shellHandle;
 	bool released = true;
 	if (rt && s->attached) {
+		// RELEASE wakes a blocked v73 next2 with 0x8000040d. Disarm first.
+		IOLockLock(rt->lock);
+		if (rt->reverse && rt->reverse->owner == s) {
+			rt->reverse->draining = true;
+			rt->reverse->pending = false;
+		}
+		IOLockUnlock(rt->lock);
 		baldur_cdsp_karg id = { &s->clientId, sizeof(s->clientId), false, 0U, 0U };
 		int32_t rv = 0;
 		int rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
@@ -2068,7 +2076,7 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
 	if (!s || !rt || handle == 0U) return -EINVAL;
-	if (handle == s->initHandle || handle == s->shellHandle) return -EBUSY;
+	if (handle == s->initHandle || handle == s->shellHandle || handle == s->poolHandle) return -EBUSY;
 
 	IOMemoryDescriptor *d = nullptr;
 	IODirection dir = kIODirectionInOut;
@@ -2102,7 +2110,7 @@ baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	if (!s || !rt || handle == 0U) return nullptr;
+	if (!s || !rt || handle == 0U || handle == s->poolHandle) return nullptr;
 	IOBufferMemoryDescriptor *d = nullptr;
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
@@ -2136,6 +2144,7 @@ baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
 	for (uint32_t i = 0U; i < req->nbufs; ++i) {
 		const struct baldur_cdsp_arg_desc &ad = req->args[i];
 		if (ad.flags == BALDUR_CDSP_ARG_DMA_HANDLE) {
+			if (ad.dma_handle == s->poolHandle) { rc = -EINVAL; break; }
 			uint32_t iova = 0U, span = 0U;
 			IOLockLock(rt->lock);
 			for (uint32_t j = 0U; j < kMaxSessDma; ++j) {
@@ -2225,6 +2234,7 @@ baldur_cdsp_session_mem_map(void *sess, const struct baldur_cdsp_mem_map_req *re
 	if (!s || !rt || !req || !out) return -EINVAL;
 	memset(out, 0, sizeof(*out));
 
+	if (req->dma_handle == s->poolHandle) return -EINVAL;
 	uint32_t iova = 0U, span = 0U;
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
@@ -2288,7 +2298,7 @@ baldur_cdsp_session_listener_start(void *sess,
 {
 	auto *s = static_cast<CdspSession *>(sess);
 	CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
-	if (!s || !rt || !req || !out || !s->attached || s->pd != BALDUR_CDSP_PD_USER) {
+	if (!s || !rt || !req || !out || !s->attached || s->poolHandle || s->pd != BALDUR_CDSP_PD_USER) {
 		return -EINVAL;
 	}
 	memset(out, 0, sizeof(*out));
@@ -2327,14 +2337,45 @@ baldur_cdsp_session_listener_start(void *sess,
 	IOLockUnlock(rt->lock);
 
 	int32_t rv = -1;
-	r->handle = 7U; /* adsp_listener1_init2 / next2 */
-	r->method = 6U;
-	rc = cdspInvokeRaw(rt, s->pd, s->clientId, 7U, 0x05000000U, nullptr, 0U, 3000U, &rv);
-	if (rc == 0 && rv != 0) {
-		r->handle = 3U; /* fallback legacy adsp_listener_init2 / next2 */
-		r->method = 4U;
-		rc = cdspInvokeRaw(rt, s->pd, s->clientId, 3U, 0x03000000U, nullptr, 0U, 3000U, &rv);
+	// The stock kailua shell exports listener 3 and remotectl 0.
+	r->handle = 3U;
+	r->method = 4U;
+	rc = cdspInvokeRaw(rt, s->pd, s->clientId, 3U, 0x03000000U, nullptr, 0U, 3000U, &rv);
+	if (!rc && !rv) {
+		char name[] = "adsp_default_listener";
+		uint32_t in[] = {sizeof(name), 64U}, result[2] = {};
+		char error[64] = {};
+		baldur_cdsp_karg args[] = {
+			{in, sizeof(in), false, 0, 0}, {name, sizeof(name), false, 0, 0},
+			{result, sizeof(result), false, 0, 0}, {error, sizeof(error), false, 0, 0}
+		};
+		rc = cdspInvokeRaw(rt, s->pd, s->clientId, 0, 0x00020200U, args, 4, 3000, &rv);
+		if (!rc && !rv && (result[1] || !result[0])) rc = -EIO;
+		if (!rc && !rv)
+			rc = cdspInvokeRaw(rt, s->pd, s->clientId, result[0], 0, nullptr, 0, 3000, &rv);
 	}
+	if (!rc && !rv) {
+		// Pre-register a bounded private pool before the first blocking next2.
+		baldur_cdsp_alloc_dma_out pool = {};
+		rc = baldur_cdsp_session_alloc_dma(s, 8U << 20, &pool);
+		if (!rc) {
+			s->poolHandle = pool.handle;
+			uint32_t reqWords[] = {static_cast<uint32_t>(s->clientId), 0x1000U, 0, 0, 16, 0};
+			uint64_t page[] = {pool.dsp_addr, pool.size}, addr = 0;
+			baldur_cdsp_karg args[] = {
+				{reqWords, sizeof(reqWords), false, 0, 0}, {page, sizeof(page), false, 0, 0},
+				{&addr, sizeof(addr), false, 0, 0}
+			};
+			rc = cdspInvokeRaw(rt, s->pd, s->clientId, BALDUR_FRPC_HDL_INIT,
+			                   0x04020100U, args, 3, 3000, &rv);
+			if (!rc && !rv && addr != pool.dsp_addr) rc = -EIO;
+			if (!rc && !rv) {
+				r->fs.page_base = addr;
+				r->fs.page_bytes = static_cast<uint32_t>(pool.size);
+			}
+		}
+	}
+	baldur_boot_log("BALDUR-CDSP: v73 listener pool=%u rc=%d rv=0x%x\n", r->fs.page_bytes, rc, (unsigned)rv);
 	out->dsp_retval = rv;
 	out->handle     = r->handle;
 
@@ -2377,7 +2418,7 @@ baldur_cdsp_session_listener_start(void *sess,
 
 	IOLockLock(rt->lock);
 	if (rc == 0 && rv == 0) {
-		rc = reversePrepare(rt, r, 0U, 0, 0U);
+		rc = reversePrepare(rt, r, 0U, -1, 0U);
 	}
 	if (rc != 0 || rv != 0) {
 		rt->reverse = nullptr;

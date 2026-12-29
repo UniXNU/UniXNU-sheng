@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Freestanding C11 FastRPC adsp_listener_next2 read-only reverse-RPC dispatcher
- * (apps_remotectl, apps_std, adspmsgd_apps) for Baldur SM8850P CDSP User PD. */
+ * (apps_remotectl, apps_std, apps_mem, adspmsgd_apps) for sheng SM8550 CDSP User PD. */
 #ifndef QCOM_FASTRPC_LISTENER_H
 #define QCOM_FASTRPC_LISTENER_H
 
@@ -21,6 +21,7 @@
 #define FLIS_MAX_ARGS        16u
 
 #define FLIS_H_REMOTECTL     0u
+#define FLIS_H_APPS_MEM      0x11u
 #define FLIS_H_APPS_STD      0x10u
 #define FLIS_H_ADSPMSGD      0x20u
 
@@ -64,6 +65,10 @@ typedef struct {
 } FlisArg;
 
 typedef struct {
+    /* User PD owns these pages until INIT_RELEASE. Never publish host pointers. */
+    uint64_t page_base;
+    uint32_t page_bytes, page_used;
+    struct { uint64_t addr, size; } loans[64];
     FlisReadFileCb  read_cb;
     FlisWriteFileCb write_cb;
     FlisFreeFileCb  free_cb;
@@ -230,6 +235,8 @@ static inline int32_t qcom_flis_dispatch(
             uint32_t oh = 0, dlerr = 0;
             if (qcom_flis_streq(mod, "apps_std")) {
                 oh = FLIS_H_APPS_STD;
+            } else if (qcom_flis_streq(mod, "apps_mem") && l->page_base) {
+                oh = FLIS_H_APPS_MEM;
             } else if (qcom_flis_streq(mod, "adspmsgd_apps")) {
                 oh = FLIS_H_ADSPMSGD;
             } else {
@@ -243,6 +250,45 @@ static inline int32_t qcom_flis_dispatch(
         if (mid == 1u && outbufs >= 1u && args[inbufs].pv && args[inbufs].len >= 4u) {
             qcom_flis_w32(args[inbufs].pv, 0u);
             return FLIS_AEE_SUCCESS;
+        }
+        return FLIS_AEE_EUNSUP;
+    }
+
+    if (handle == FLIS_H_APPS_MEM) {
+        /* kailua v73 apps_mem_request_map64 and request_unmap64.
+         * The pump holds the GLINK lock. A nested invoke here would deadlock.
+         * Suballocate exclusively from the pre-registered ADD_PAGES range. */
+        if (!l->page_base || inbufs != 1u || !args[0].pv) return FLIS_AEE_EBADPARM;
+        const uint8_t *in = args[0].pv;
+        if (mid == 2u && args[0].len == 32u && outbufs == 1u && args[1].len == 16u) {
+            const uint32_t flags = qcom_flis_r32(in + 8);
+            const uint64_t size = qcom_flis_r64(in + 24);
+            if (l->log_cb) l->log_cb(l->cb_ctx, "MAP64", "size/flags", (uint32_t)size, flags);
+            if (flags != 0x1000u || qcom_flis_r64(in + 16)) return FLIS_AEE_EUNSUP;
+            if (!size || size > l->page_bytes || l->page_used > l->page_bytes) return FLIS_AEE_EBADPARM;
+            const uint64_t span = (size + 4095u) & ~4095ull;
+            if (span > l->page_bytes - l->page_used) return FLIS_AEE_EFILE;
+            for (unsigned i = 0; i < 64; ++i) {
+                if (l->loans[i].addr) continue;
+                const uint64_t addr = l->page_base + l->page_used;
+                l->loans[i].addr = addr;
+                l->loans[i].size = size;
+                l->page_used += (uint32_t)span;
+                qcom_flis_w64(args[1].pv, 0);
+                qcom_flis_w64(args[1].pv + 8, addr);
+                return FLIS_AEE_SUCCESS;
+            }
+            return FLIS_AEE_EFILE;
+        }
+        if (mid == 3u && args[0].len == 16u && !outbufs) {
+            const uint64_t addr = qcom_flis_r64(in), size = qcom_flis_r64(in + 8);
+            for (unsigned i = 0; i < 64; ++i) {
+                if (!addr || addr != l->loans[i].addr || size != l->loans[i].size) continue;
+                /* No reuse before PD teardown, including stale DSP translations. */
+                l->loans[i].addr = 0;
+                return FLIS_AEE_SUCCESS;
+            }
+            return FLIS_AEE_EBADPARM;
         }
         return FLIS_AEE_EUNSUP;
     }
@@ -343,7 +389,7 @@ static inline int32_t qcom_flis_dispatch(
             return FLIS_AEE_EBADPARM;
 
         case 8u: /* ftell(fd, &pos) */
-            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[1].pv && args[1].len >= 4u) {
+            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[0].len >= 4u && args[1].pv && args[1].len >= 4u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
                 const uint32_t pos = (fd >= 1u && fd <= FLIS_MAX_FILES && l->files[fd - 1u].used) ? l->files[fd - 1u].pos : 0u;
                 qcom_flis_w32(args[1].pv, pos);
@@ -367,7 +413,7 @@ static inline int32_t qcom_flis_dispatch(
             return FLIS_AEE_EBADPARM;
 
         case 10u: /* flen(fd, &len64) */
-            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[1].pv && args[1].len >= 8u) {
+            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[0].len >= 4u && args[1].pv && args[1].len >= 8u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
                 if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
                 qcom_flis_w64(args[1].pv, (uint64_t)l->files[fd - 1u].len);
