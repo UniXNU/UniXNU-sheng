@@ -261,7 +261,7 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
 # Compile the display's declarations against the actual UFS window when available.
 # Standalone device checks still validate the external allocation without submodules.
 slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
-for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+for name in ('kExtSourcePages', 'kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
     declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
     if not declaration:
         raise SystemExit(f'FAIL: missing external display constant {name}')
@@ -269,7 +269,7 @@ for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxP
 slot_check += '''
 static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
 static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
-static_assert(kExtMaxPages == 8192);
+static_assert(kExtMaxPages == 8192 && kExtSourcePages == 16384);
 '''
 ufs = ROOT / 'drivers/ShengUfs'
 includes = ['-I', str(ufs)]
@@ -278,7 +278,7 @@ if (ufs / 'NativeUfs.cpp').is_file():
 #include "SmmuTakeover.h"
 static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
 static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
-static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages && kExtSourcePages <= kDpuSmmuSlotPages);
 '''
     for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
                 ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
@@ -319,7 +319,11 @@ def extract_brace_block(src, signature):
 # Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
+    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
+        raise SystemExit("external validation and submission must agree on the pitch")
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
+            '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -339,13 +343,17 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr unsigned kIOMemoryMapperNone = 0;
 constexpr unsigned kExtDirectSlots = 3;
 constexpr unsigned kExtSmmuSlotBase = 4;
-constexpr unsigned kExtMaxPages = 8192;
+constexpr unsigned kExtSourcePages = 16384;
 
 struct OSObject {
     int refs = 1;
     void retain() { ++refs; }
     void release() { assert(refs > 0); --refs; }
 };
+static uint64_t planePitch = 15360u;
+static uint64_t native_legacy_surface_stride(OSObject *) { return 3840u; }
+static uint64_t (*native_legacy_surface_plane_stride)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planePitch; };
 struct IOMemoryDescriptor : OSObject {
     uint64_t pa = 0;
     uint64_t len = 4096;
@@ -425,7 +433,7 @@ struct ExtHarness {
         ShengDpUbwc ubwc;
     };
     DirectSlot directSlots[kExtDirectSlots]{};
-    uint64_t pageListBuf[kExtMaxPages]{};
+    uint64_t pageListBuf[kExtSourcePages]{};
     uint64_t *pageList = pageListBuf;
     uint64_t directClock = 0;
     int shownSlot = -1;
@@ -441,6 +449,15 @@ struct ExtHarness {
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    // One-plane &BGA on 26C5035r reports width as its top-level stride.
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x52476841u, 0u) == 3840u);
+    planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    native_legacy_surface_plane_stride = nullptr;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;
@@ -448,7 +465,7 @@ int main() {
 
     // 1. Map surface with UBWC companion A into a direct slot, mark it as shownSlot.
     gRegReady = true; gRegComp = &compA; gRegTotal = tot1; gRegOff = off1; gRegPitch = pitch1; gRegFlag = flag1;
-    const int s0 = h.mapDirectSlot(&surf, &linMem);
+    const int s0 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s0 >= 0 && s0 < int(kExtDirectSlots));
     assert(h.directSlots[s0].compMemory == &compA && gSlotMapped[kExtSmmuSlotBase + s0] != 0u);
     h.shownSlot = s0;
@@ -456,7 +473,7 @@ int main() {
     // 2. Replace companion A with companion B while s0 is live (shownSlot).
     //    mapDirectSlot() MUST NOT return stale s0; it must keep s0 pinned and map B into another slot!
     gRegComp = &compB;
-    const int s1 = h.mapDirectSlot(&surf, &linMem);
+    const int s1 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s1 >= 0 && s1 != s0 && h.directSlots[s0].compMemory == &compA && h.directSlots[s1].compMemory == &compB);
     assert(gSlotMapped[kExtSmmuSlotBase + s0] != 0u && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
     assert(compA.refs == 2 && compB.refs == 2);
@@ -465,7 +482,7 @@ int main() {
     h.shownSlot = s1; // s1 live with old layout; s0 is now retired!
     gRegOff = off1 + 0x4000u; gRegTotal = gRegOff + pitch1 * 1088u; compB.len = gRegTotal;
     assert(!h.directSlotMatchesUbwc(h.directSlots[s1]));
-    const int s2 = h.mapDirectSlot(&surf, &linMem);
+    const int s2 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
     assert(h.directSlots[s1].compMemory == &compB); // live stale slot s1 kept pinned
 

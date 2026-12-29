@@ -41,7 +41,7 @@ static void vsync() {
     if (timing && reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u) latch();
 }
 // Merging two halves with only one of them fetched never completes a line: the interface underruns on every frame.
-static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
+static bool starved() {return live.merge == 3 && live.fetch != 0x30 && live.fetch != SHENG_HIDPI_FETCH;}
 
 static bool ctlResetStuck, fetchStuck, pixelClkRestoreWorks = true;
 static unsigned ctlResetDelay, flushDelay, activeDelay;
@@ -104,11 +104,16 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     }
     if (off == SHENG_DPU_INTF0) timing = v & 1u;
     if (off == SHENG_DPU_CTL1 + 0x018) {
-        if (timing && (v & SHENG_DPU_FLUSH_DMA4)) {
+        if (timing && (v & (SHENG_DPU_FLUSH_DMA4 | SHENG_HIDPI_FLUSH))) {
             CHECK(reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u);
             if (reg[SHENG_DPU_CTL1 + 0x0fc] == 0u) {
                 lastDetachFlushMask = v;
-                // Dual-LM detach MUST flush both DMA4/LM4 and DMA5/LM5 before clearing fetch.
+                // Check the active source pair and both mixers at detach.
+                if (live.fetch == SHENG_HIDPI_FETCH) {
+                    const uint32_t need = SHENG_HIDPI_FLUSH | SHENG_DPU_FLUSH_LM4 |
+                                          SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_CTL;
+                    CHECK((v & need) == need);
+                }
                 if (live.fetch == 0x30u) {
                     const uint32_t needDual = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 |
                                               SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_CTL;
@@ -195,6 +200,14 @@ static void IOSleep(unsigned ms) {
     CHECK(gDp->lock->depth == 0);
     if (asleep) asleep();
 }
+static bool scalerBusy, scalerOwned;
+static bool sheng_dpu9_dp_scaler(bool acquire) {
+    CHECK(acquire != scalerOwned);
+    if (acquire && scalerBusy) return false;
+    scalerOwned = acquire;
+    return true;
+}
+
 #include "sheng-dp-pipe.inc"
 
 static ShengDpTiming timingOf(uint16_t w, uint16_t h, uint32_t khz) {
@@ -411,6 +424,48 @@ static void modeChanges() {
     }
 }
 
+static void scaledFlips(ShengDpState &st) {
+    constexpr uint32_t va = 0x20000000, ctl = SHENG_DPU_CTL1;
+    constexpr uint32_t left = SHENG_HIDPI_VIG2, right = SHENG_HIDPI_VIG3;
+    constexpr uint32_t panelFetch = ctl - 0x1000 + 0xfc;
+    const ShengDpUbwc ubwc = {1, 233472, 20480, 320, 59215872};
+    const auto scale = [&](bool compressed, uint32_t bytes) {
+        return dpDpuFlipLocked(&st, va, 20480, 3840, 2160, false,
+                               compressed ? &ubwc : nullptr, 5120, 2880, bytes);
+    };
+    // The internal panel owns VIG0/1. Reject a conflict before queuing a flush.
+    reg[panelFetch] = 1u << 18;
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled);
+    reg[panelFetch] = 3u << 16;
+    CHECK(!scale(false, 58982399) && !pending && !st.scaled);
+    CHECK(!scalerOwned);
+    scalerBusy = true; // CTL0 has an incoming route even with a clear live fetch mask.
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled && !scalerOwned);
+    scalerBusy = false;
+    CHECK(scale(false, 58982400) && st.scaled && scalerOwned);
+    CHECK(live.fetch == 0x30 && (pending & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
+    vsync();
+    CHECK(!starved() && live.fetch == SHENG_HIDPI_FETCH && !live.lm4 && !live.lm5);
+    CHECK(reg[ctl + 0x10] == SHENG_HIDPI_LAYER && reg[ctl + 0x24] == SHENG_HIDPI_LAYER);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC_XY] == 0 && reg[right + SHENG_DPU_SSPP_SRC_XY] == 2560);
+    CHECK(reg[left + SHENG_DPU_SSPP_OUT_XY] == 0 && reg[right + SHENG_DPU_SSPP_OUT_XY] == 1920);
+    for (const auto base : {left, right}) {
+        CHECK(reg[base + 0xa10] == 2796202 && reg[base + 0xa14] == 2796202);
+        CHECK(reg[base + 0xa40] == ((2880u << 16) | 2560u));
+        CHECK(reg[base + 0xa48] == ((2160u << 16) | 1920u));
+    }
+    CHECK(scale(true, ubwc.total_bytes) && st.dpuUbwcActive);
+    vsync();
+    CHECK(reg[right + SHENG_DPU_SSPP_SRC0_ADDR] == va + ubwc.pixel_offset);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC2_ADDR] == va);
+    CHECK(dpDpuFlipLocked(&st, va, 15360, 3840, 2160, false, nullptr));
+    vsync();
+    CHECK(!starved() && !st.scaled && live.fetch == 0x30 && live.lm4 == 0x22 && live.lm5 == 0x22);
+    CHECK(scale(false, 58982400));
+    vsync();
+    CHECK(reg[panelFetch] == (3u << 16));
+}
+
 int main() {
     const ShengDpTiming single = timingOf(2560, 1440, 241500), dual = timingOf(3840, 2160, 594000);
     IOLock lock = {};
@@ -503,6 +558,18 @@ int main() {
         fetchStuck = false;
         CHECK(sheng_dp_dpu_stop() && !st.dpuActiveFlag && !st.dpuStopping);
 
+        st.snap.trained = 1;
+        start(dual);
+        scaledFlips(st);
+        resetCleanupTrace();
+        fetchStuck = true;
+        CHECK(!sheng_dp_dpu_stop() && scalerOwned);
+        fetchStuck = false;
+        CHECK(sheng_dp_dpu_stop() && !scalerOwned);
+        CHECK(!reg[SHENG_HIDPI_VIG2 + 0xa04] && !reg[SHENG_HIDPI_VIG3 + 0xa04]);
+        CHECK((lastDetachFlushMask & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
+        CHECK(!st.scaled && !st.snap.scaler_width && !st.snap.scaler_height);
+        CHECK(cleanupFlushMask == kCleanupFlush);
         // The same without a stop in between, as with a resolution change or merged plug events.
         st.snap.trained = 1;
         start(dual); start(single); start(dual); start(dual); start(single);

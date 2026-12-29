@@ -22,7 +22,7 @@ def function(signature):
 
 types = [function(s) + ';' for s in ('struct MmioWin {', 'struct ShengDpState {')]
 code = [function(s) for s in ('bool waitMask(', 'void dpDpuWriteSsppFrame(', 'void dpDpuResetUbwcPipe(', 'void dpDpuObserveUbwcErrors(',
-                              'void dpDpuProgramSspp(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
+                              'void dpDpuProgramSspp(', 'void dpScalePipe(', 'void dpScaleRoute(', 'bool dpDpuStopLocked(', 'bool dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {', 'bool dpDpuStartLocked(',
                               'bool dpDpuFlipLocked(', 'void notifyHotplugUnlocked(', 'bool teardownDpLocked(', 'int dpSettleIrqLocked(',
                               'bool dpKeepRunningLocked(', 'uint32_t dpMsSince(', 'bool dpRunPendingTeardown(', 'size_t sheng_dp_format_report(',
                               'bool sheng_dp_set_mode(', 'bool sheng_dp_hotplug_owner(',
