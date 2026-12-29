@@ -520,6 +520,11 @@ void worker(void *,wait_result_t) {
         else printf("[bluetooth hci] allocation failed\n");
     }
     bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
+#ifdef QBT_LE_CONN_PARAM_API
+    /* Clamp incoming LE remote conn param requests to 15.00 ms (12 * 1.25 ms) to match
+     * the host floor and avoid bluetoothd rejection; persists across qbt_boot(). */
+    qbt_set_le_conn_param_min_interval(bt.core, 12);
+#endif
     struct qbt_transport_ops transport={nullptr,wake,requestPower};
     int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;return;}
     while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
