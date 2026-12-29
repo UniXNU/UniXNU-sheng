@@ -28,10 +28,10 @@
 #include <time.h>
 #include <unistd.h>
 #include "ShengFingerprint.h"
-#include "fp/FingerprintDb.h"
-#include "fp/FingerprintPolicy.h"
-#include "fp/FingerprintBio.h"
-#include "fp/FingerprintEnroll.h"
+#include "FingerprintDb.h"
+#include "FingerprintPolicy.h"
+#include "FingerprintBio.h"
+#include "FingerprintEnroll.h"
 
 #define DEFAULT_DB_DIR       "/var/db/sheng-fp"
 #define DEFAULT_DB_PATH      "/var/db/sheng-fp/db.bin"

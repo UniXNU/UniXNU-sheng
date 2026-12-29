@@ -172,6 +172,8 @@ static void power_init_state_machine(void)
     // Retry succeeds -> Ready (rails on, init complete).
     st = sheng_panel_state_after_on(0);
     CHECK(st == ShengPanelStateReady && sheng_panel_state_rails_on(st) && !sheng_panel_state_needs_init(st));
+    // Abort return code must be disjoint from setup errors (-1..-3) and packet-index failures (-1..-94).
+    CHECK(SHENG_PANEL_ERR_ABORTED < -((int)SHENG_NT36532E_PRE_PPS + 3 + (int)SHENG_NT36532E_POST_PPS));
 }
 
 int main(void)

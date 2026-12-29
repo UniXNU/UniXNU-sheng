@@ -15,15 +15,33 @@ import urllib.request
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-directory = ROOT / '.cache/firmware/sheng'
-BOARD = Path(os.environ.get('UNIXNU_DEVICE') or ROOT) / 'board.toml'
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or ROOT)
+directory = DEVICE / '.cache/firmware/sheng'
+BOARD = DEVICE / 'board.toml'
 image = tomllib.load(open(BOARD, 'rb'))['firmware']['image']
 URL, MD5 = image['url'], image['md5']
+fingerprint_manifest = json.loads((DEVICE / 'firmware/fingerprint/manifest.json').read_text())
+fingerprint_dir = DEVICE / '.cache/firmware/qcom/sm8550/sheng'
+
+
+def fingerprint_tas_ready():
+    for name, expected in fingerprint_manifest['files'].items():
+        path = fingerprint_dir / name
+        if not path.is_file():
+            return False
+        data = path.read_bytes()
+        allowed = [expected['sha256']] + list(expected.get('alt_sha256', []))
+        if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() not in allowed:
+            return False
+    return True
+
+
 retained = directory / 'porting-inputs.json'
 if retained.is_file():
     import json
     record = json.loads(retained.read_text())
-    if record.get('archive_deleted') and record.get('source_url') == URL and record.get('archive_sha256') == image['sha256']:
+    if (record.get('archive_deleted') and record.get('source_url') == URL
+            and record.get('archive_sha256') == image['sha256'] and fingerprint_tas_ready()):
         print(f'firmware inputs already extracted from {URL.rsplit("/", 1)[1]}')
         raise SystemExit(0)
 parser = argparse.ArgumentParser(description=__doc__)
@@ -49,7 +67,11 @@ if state_path.exists():
     previous = json.loads(state_path.read_text())
     if any(previous.get(key) != state[key] for key in ('url', 'bytes', 'etag', 'chunk_bytes')):
         raise SystemExit('Resume metadata differs; preserve it for inspection before restarting')
-    state = previous
+    # A deleted archive with no partial file means a previous extraction finished
+    # without the fingerprint TAs (or they are now missing): start a fresh download
+    # instead of failing on the retained resume metadata.
+    if target.exists() or partial.exists():
+        state = previous
 if target.exists():
     partial = target
 elif state['completed'] and not partial.exists():

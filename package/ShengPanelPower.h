@@ -158,6 +158,13 @@ static inline int sheng_nt36532e_dsc_regs(uint8_t reg91[17], uint8_t reg92[3])
     return sheng_dsc_nt36532e_regs(&in, reg91, reg92);
 }
 
+// Abortable variants for ShengDisplayStandby cancellation boundaries (return SHENG_PANEL_ERR_ABORTED,
+// disjoint from negative packet-index failures -1..-94 and setup errors -1..-3, when aborted() triggers).
+#define SHENG_PANEL_ERR_ABORTED (-1000)
+int sheng_panel_power_off_abortable(int (*aborted)(void *ctx), void *ctx);
+int sheng_panel_power_on_abortable(int (*send)(void *ctx, const uint8_t *packet, uint32_t bytes),
+                                   int (*aborted)(void *ctx), void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

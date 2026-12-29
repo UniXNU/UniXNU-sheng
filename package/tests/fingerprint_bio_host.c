@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include "../ShengFingerprint.h"
-#include "../../scripts/fp/FingerprintDb.h"
+#include "../../drivers/NativeTouchID/FingerprintDb.h"
 static char receipt[1024];
 static const char *boot="boot-a";
 static int calls, failure;
@@ -20,7 +20,7 @@ static int fake_sysctl(const char *n,void *v,size_t *s,void *nv,size_t ns) {
 #define sysctlbyname fake_sysctl
 #define SHENG_FP_BIO_STATE_PATH receipt
 #define SHENG_FP_BIO_OWNER_UID getuid()
-#include "../../scripts/fp/FingerprintBio.h"
+#include "../../drivers/NativeTouchID/FingerprintBio.h"
 static int send_ta(int fd,uint8_t *b,uint32_t n,int32_t *st) {
  (void)fd;assert(n==SHENG_FP_TA_BIO_MIN_SIZE);assert(sheng_fp_get_le32(b+4)==SHENG_FP_TA_BIO_INIT);++calls;*st=failure;return 0;
 }

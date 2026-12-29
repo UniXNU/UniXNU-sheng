@@ -191,11 +191,11 @@ inline constexpr uint8_t kConfigDesc[182] = {
     1,                      // bFrameIntervalType = 1 discrete interval
     0x15, 0x16, 0x05, 0x00, // dwFrameInterval(1) = 333,333
 
-    // CS_INTERFACE: VS_COLORFORMAT (6) - matches BT.601 coefficients in QcomCamIsp
+    // CS_INTERFACE: VS_COLORFORMAT (6) - matches BT.709 coefficients in QcomCamIsp
     6, 0x24, 0x0D,
     1,          // bColorPrimaries = BT.709 / sRGB
     1,          // bTransferCharacteristics = BT.709
-    4,          // bMatrixCoefficients = SMPTE 170M / BT.601
+    1,          // bMatrixCoefficients = BT.709
 
     // Standard Bulk-IN Endpoint Descriptor EP 0x81 (7)
     7, 0x05, 0x81, 0x02, 0x00, 0x02, 0x00, // wMaxPacketSize = 512, Bulk
