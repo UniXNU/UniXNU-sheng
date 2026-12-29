@@ -34,6 +34,13 @@ int main() {
     right = 41;
     gDpu9.io = {&m, mRdMdss, mWrMdss, mRdMdp, edgeWrite, mRdDsi, mWrDsi, mNow, mHbb, mBar,
                 mNsToAbs, mSleepMs, mSchedDeferred, mCancelDeferred};
+#if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR)
+    assert(ops->capabilities & native_dpu::kCapDedicatedCursor);
+    assert(ops->capabilities & native_dpu::kCapCursorPosition);
+    assert(ops->capabilities & native_dpu::kCapWakeCounters);
+    assert(ops->capabilities & native_dpu::kCapOpaqueRgbBase);
+    assert(nativeDpuBackendDefaultLayers(ops) == 3);
+#endif
 #if defined(NATIVE_DPU_HAS_VIDEO_CPU_STORE)
     assert(ops->capabilities & native_dpu::kCapVideoCpuStore);
 #endif
