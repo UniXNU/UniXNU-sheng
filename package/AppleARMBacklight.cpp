@@ -45,6 +45,16 @@ extern "C" {extern volatile int32_t native_backlight_stats[16];}
 // The last brightness asked for: [0] level, [1] fade in milliseconds; [2] request timer runs, [3] fades begun from a request; [4] interrupts
 // with no status bit set, [5] the last status an interrupt saw.
 extern "C" {volatile int32_t native_backlight_request[6];}
+// Brightness path diagnostics for mode-switch jumps: totals by request key, and the last large goal jumps with caller pid/name.
+extern "C" {
+volatile uint32_t native_backlight_req_total[4];
+volatile uint32_t native_backlight_suppressed[2];
+volatile uint32_t native_backlight_jump_log[8][6];
+char native_backlight_jump_name[8][20];
+volatile uint32_t native_backlight_jump_seq;
+}
+extern "C" int proc_selfname(char *, int) __attribute__((weak_import));
+extern "C" int proc_selfpid(void) __attribute__((weak_import));
 // Stage 1A KTZ8866A/B BL_EN (0x08 bit 6) gating telemetry: [0] gate enabled, [1] eng A readback,
 // [2] eng B readback, [3] disable writes ok, [4] enable writes ok, [5] live enabled mask (bit 0/1).
 extern "C" {volatile uint32_t native_backlight_bl_en[6];}
@@ -69,6 +79,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool native_legacy_displa
     __atomic_store_n(&gWakeFrameApiStubHit, 1u, __ATOMIC_RELAXED);
     return false;
 }
+extern "C" __attribute__((weak, visibility("hidden"))) uint64_t native_legacy_display_mode_switch_time(void) { return 0; }
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -84,8 +95,8 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
 // Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
 // BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-constexpr uint32_t kMinNits = 1, kMinMilliNits = 1355, kMinLevel = 100;
-constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
+constexpr uint32_t kMinNits = 2, kMinMilliNits = 2439, kMinLevel = 100;
+constexpr uint32_t kMidNits = 205, kMaxNits = 900, kMaxLevel = 2047;
 #else
 constexpr uint32_t kMinNits = 2;
 constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
@@ -96,15 +107,15 @@ constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
 #else
 #define SHENG_BL_RO_CONST
 #endif
-// 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047, signed 16.16 nits):
-// 0 bars (0.0%) = DBV 100 (1.355 nits, dim-readable, never off), 8 bars (50.0%) = DBV 1074 (26.07 nits),
-// 12 bars (75.0%) = DBV 1560 (113.99 nits), 16 bars (100.0%) = DBV 2047 (500.00 nits).
+// 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047, signed 16.16 nits), scaled to the panel's
+// 900-nit peak: 0 bars (0.0%) = DBV 100 (2.44 nits, dim-readable, never off), 8 bars (50.0%) = DBV 1074 (46.92 nits),
+// 12 bars (75.0%) = DBV 1560 (205.18 nits), 16 bars (100.0%) = DBV 2047 (900.00 nits).
 static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
-    0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,  // DBV 100, 222, 343, 465
-    0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,  // DBV 587, 708, 830, 952
-    0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,  // DBV 1074, 1195, 1317, 1439
-    0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
-    (int32_t)(kMaxNits << 16),                       // DBV 2047 (500 nits)
+    0x00027062, 0x00038818, 0x00051971, 0x000762a9,  // DBV 100, 222, 343, 465
+    0x000ab213, 0x000f71aa, 0x00165e5d, 0x00206504,  // DBV 587, 708, 830, 952
+    0x002eeb36, 0x0043beab, 0x00621dc0, 0x008e1965,  // DBV 1074, 1195, 1317, 1439
+    0x00cd2dac, 0x01292903, 0x01ae5fe6, 0x026d6b5e,  // DBV 1560, 1682, 1804, 1925
+    (int32_t)(kMaxNits << 16),                       // DBV 2047 (900 nits)
 };
 #endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
@@ -665,7 +676,13 @@ class ShengBacklight : public IOService {
 #endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
-            if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // WindowServer reads these as 16.16 fixed-point nits; passing bare nits made them 65536x too small.
+            const uint64_t encoded = (uint64_t)product.nits << 16;
+#else
+            const uint64_t encoded = product.nits;
+#endif
+            if (OSNumber *value = OSNumber::withNumber(encoded, 32)) {
                 setProperty(product.key, value);
                 value->release();
             }
@@ -808,9 +825,9 @@ public:
         loop->runAction(&ShengBacklight::begin, this);
         return true;
     }
-    // KTZ8866 exponential mode (CFG1 bit3 = 0, confirmed on KTZ8866A/B):
-    // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
-    // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
+    // KTZ8866 exponential mode (CFG1 bit3 = 0, confirmed on KTZ8866A/B): the base curve reaches 500 nits at DBV 2047 and is scaled here
+    // to the panel's 900-nit peak so slider-to-DBV mapping is unchanged. Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid
+    // floating point in the kernel.
     static uint32_t milliNitsForLevel(uint32_t value) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (value == 0) return 0;
@@ -824,8 +841,10 @@ public:
         for (unsigned bit = 0; bit < 11; ++bit) {
             if ((value >> bit) & 1u) acc = (acc * kExpBitQ24[bit] + (1ULL << 23)) >> 24;
         }
-        const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
-        return milli < kMinMilliNits ? kMinMilliNits : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
+        const uint64_t baseMilli = (acc * 1000 + (1ULL << 23)) >> 24;
+        const uint64_t milli900 = (baseMilli * kMaxNits + 250) / 500;
+        const uint32_t milli = (uint32_t)(milli900 > kMaxNits * 1000u ? kMaxNits * 1000u : milli900);
+        return milli < kMinMilliNits ? kMinMilliNits : milli;
 #else
         return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
 #endif
@@ -834,7 +853,7 @@ public:
     static uint32_t levelForNits(int32_t fixed) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Display-off / sleep / lid-closed still send 0 (via lid_backlight_dark). Any positive request maps onto
-        // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 1.355 nits) stays dim-readable.
+        // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 2.44 nits) stays dim-readable.
         if (fixed <= 0) return 0;
         if (fixed <= kMacMarketingTable[0]) return kMinLevel;
         if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxLevel;
@@ -858,15 +877,38 @@ public:
         if (!dictionary) return kIOReturnBadArgument;
         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
         // fade period in 16.16 seconds.
+        OSNumber *nitsValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"));
+        OSNumber *brightnessValue = OSDynamicCast(OSNumber, dictionary->getObject("brightness"));
+        const uint32_t rawReq = nitsValue ? nitsValue->unsigned32BitValue()
+                                          : brightnessValue ? brightnessValue->unsigned32BitValue() : 0u;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // WindowServer sends a spurious fixed 400-nit request right after setDigitalOutMode on a refresh-rate change while
+        // its own CoreBrightness state stays at the user's brightness. Ignore only that exact value within 2 s of a mode switch.
+        if (nitsValue && rawReq == (400u << 16)) {
+            const uint64_t switchedAt = native_legacy_display_mode_switch_time();
+            if (switchedAt != 0) {
+                const uint64_t nowAbs = mach_absolute_time();
+                uint64_t ns = 0;
+                if (nowAbs >= switchedAt) absolutetime_to_nanoseconds(nowAbs - switchedAt, &ns);
+                if (ns < 2000000000ull) {
+                    __atomic_fetch_add(&native_backlight_suppressed[0], 1u, __ATOMIC_RELAXED);
+                    __atomic_store_n(&native_backlight_suppressed[1], rawReq, __ATOMIC_RELAXED);
+                    return kIOReturnSuccess;
+                }
+            }
+        }
+#endif
+        const uint32_t reqMask = (nitsValue ? 1u : 0u) | (brightnessValue ? 2u : 0u) |
+                                 (dictionary->getObject("FadePeriod") ? 4u : 0u);
         uint32_t goal;
         uint64_t milliseconds = 0;
-        if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
-            const int32_t requestedNits = (int32_t)nits->unsigned32BitValue();
+        if (nitsValue) {
+            const int32_t requestedNits = (int32_t)nitsValue->unsigned32BitValue();
             goal = levelForNits(requestedNits);
             if (&sheng_als_notify_manual && requestedNits > 0) sheng_als_notify_manual(requestedNits);
-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
+        } else if (brightnessValue) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
+            const int32_t requested = (int32_t)brightnessValue->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
@@ -875,6 +917,25 @@ public:
             }
         } else {
             return kIOReturnSuccess;
+        }
+        __atomic_fetch_add(&native_backlight_req_total[0], 1u, __ATOMIC_RELAXED);
+        if ((reqMask & 3u) == 1u) __atomic_fetch_add(&native_backlight_req_total[1], 1u, __ATOMIC_RELAXED);
+        else if ((reqMask & 3u) == 2u) __atomic_fetch_add(&native_backlight_req_total[2], 1u, __ATOMIC_RELAXED);
+        else if ((reqMask & 3u) == 3u) __atomic_fetch_add(&native_backlight_req_total[3], 1u, __ATOMIC_RELAXED);
+        if (goal > level + 128u || level > goal + 128u) {
+            const uint32_t seq = __atomic_fetch_add(&native_backlight_jump_seq, 1u, __ATOMIC_RELAXED);
+            const uint32_t slot = seq & 7u;
+            char name[20] = {};
+            int pid = 0;
+            if (&proc_selfname) proc_selfname(name, sizeof(name) - 1);
+            if (&proc_selfpid) pid = proc_selfpid();
+            native_backlight_jump_log[slot][0] = reqMask;
+            native_backlight_jump_log[slot][1] = rawReq;
+            native_backlight_jump_log[slot][2] = goal;
+            native_backlight_jump_log[slot][3] = level;
+            native_backlight_jump_log[slot][4] = (uint32_t)pid;
+            native_backlight_jump_log[slot][5] = seq;
+            memcpy((char *)native_backlight_jump_name[slot], name, sizeof(name));
         }
         bump(1);
         native_backlight_request[0] = (int32_t)goal;

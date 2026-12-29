@@ -105,6 +105,7 @@ struct MockRegs {
     uint32_t deferredCancelCount = 0u;
     uint64_t deferredSchedEpoch = 0u;
     uint32_t deferredSchedDelayMs = 0u;
+    bool autoRefresh = false;
 
     void hwLatchClear(uint32_t mask) {
         mdp[kCtlFlushOff] &= ~mask;
@@ -139,6 +140,13 @@ uint32_t mRdMdp(void *c, uint32_t o) {
     assert(gHostMmioActive == 1u);
     ++gHostMmioAccesses;
     auto *m = static_cast<MockRegs *>(c);
+    if (m->autoRefresh) {
+        if (o == sm8550_dpu9::kIntf1Base + kIntfFrameCount ||
+            o == sm8550_dpu9::kIntf2Base + kIntfFrameCount) {
+            m->mdp[o] = (m->mdp[o] + 1u) & 0x7fffffffu;
+        }
+        if (o == kCtlFlushOff) m->mdp[o] = 0u;
+    }
     // Keep the W1C write visible for assertions without reporting it as a new fault.
     if (m->mdp[o] == kUbwcErrClearBit) {
         for (unsigned p = 0; p < sm8550_dpu9::kPipeCount; ++p) {
@@ -191,7 +199,11 @@ constexpr uint64_t kMockTicksPerNsDen = 1000ull;
 uint64_t mNsToAbs(void *, uint64_t ns) {
     return (ns * kMockTicksPerNsNum + (kMockTicksPerNsDen - 1ull)) / kMockTicksPerNsDen;
 }
-uint64_t mNow(void *c) { return mNsToAbs(c, static_cast<MockRegs *>(c)->nowNs); }
+uint64_t mNow(void *c) {
+    auto *m = static_cast<MockRegs *>(c);
+    if (m->autoRefresh) m->nowNs += 1000000ull;
+    return mNsToAbs(c, m->nowNs);
+}
 uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
 void     mSleepMs(void *c, uint32_t ms) {
@@ -904,7 +916,18 @@ int main() {
 
     // 6. Refresh rate, VFP-scheduled DCS, and querySurfaceFences delegation.
     assert(ops->querySurfaceFences == nullptr);
+    const uint32_t currentHtotal = 752u, currentVtotal = 2198u;
+    for (uint32_t base : {sm8550_dpu9::kIntf1Base, sm8550_dpu9::kIntf2Base}) {
+        mock.mdp[base + kIntfHsyncCtl] = currentHtotal << 16;
+        mock.mdp[base + kIntfVsyncPeriod] = currentHtotal * currentVtotal;
+    }
+    for (unsigned i = 0u; i < 2u; ++i) {
+        mock.dsi[i][kDsiTotal] = ((currentVtotal - 1u) << 16) | (currentHtotal - 1u);
+    }
+    mock.mdp[sm8550_dpu9::kIntf1Base + kIntfLineCount] = kRefreshFirstLine;
+    mock.autoRefresh = true;
     assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
+    mock.autoRefresh = false;
     assert(!ops->setRefreshRate(ops->context, 75u));
     const uint8_t dcs[2] = {0x51u, 0xffu};
     assert(ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));

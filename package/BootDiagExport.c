@@ -667,11 +667,21 @@ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((
 extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_sleep[3] __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
+extern volatile uint32_t native_backlight_req_total[4] __attribute__((weak_import));
+extern volatile uint32_t native_backlight_jump_log[8][6] __attribute__((weak_import));
+extern char native_backlight_jump_name[8][20] __attribute__((weak_import));
+extern volatile uint32_t native_backlight_jump_seq __attribute__((weak_import));
+extern volatile uint32_t native_backlight_suppressed[2] __attribute__((weak_import));
 extern int sheng_display_standby_diag_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
 extern size_t native_ufs_stats_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_wifi_aspm[6] __attribute__((weak_import));
 extern volatile uint32_t native_touch_stage_done __attribute__((weak_import));
 extern volatile uint32_t native_touch_frames __attribute__((weak_import));
+extern volatile uint32_t native_touch_valid __attribute__((weak_import));
+extern volatile uint32_t native_touch_loop_step __attribute__((weak_import));
+extern volatile uint32_t native_touch_cost[9] __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
@@ -1380,6 +1390,7 @@ extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_im
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_refresh_diag[11] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
 extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
@@ -1495,6 +1506,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       "[dpu9] reg=%d pres=%d fast=%d full=%d lat=%d hbb=%d err=%d dcs=%d\n";
     const volatile int32_t *s = native_dpu9_stats;
     DD_PUT(f_dpu9, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    if (&native_dpu9_refresh_diag) {
+      static const char f_ref[] BL_DC_STR =
+        "[dpu9 refresh] attempts=%u ok=%u fail=%u err=%u req=%u intf_vp=%u dsi_total=0x%x cur=%u frc=%u/%u/%u\n";
+      const volatile uint32_t *r = native_dpu9_refresh_diag;
+      DD_PUT(f_ref, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10]);
+    }
     if (&native_dpu9_ubwc_diag) {
       static const char f_ubwc[] BL_DC_STR =
         "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u\n";
@@ -1652,6 +1669,31 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile uint32_t *be = native_backlight_bl_en;
     DD_PUT(f_blen, be[0], be[1], be[2], be[3], be[4], be[5]);
   }
+  if (&native_backlight_req_total) {
+    static const char f_blreq[] BL_DC_STR =
+      "[backlight req] total=%u nits=%u brightness=%u both=%u jumps=%u last_goal=%d fade=%d\n";
+    const volatile uint32_t *rt = native_backlight_req_total;
+    const volatile int32_t *rq = NULL;
+    if (&native_backlight_request) rq = native_backlight_request;
+    DD_PUT(f_blreq, rt[0], rt[1], rt[2], rt[3],
+           &native_backlight_jump_seq ? (unsigned)native_backlight_jump_seq : 0u,
+           rq ? rq[0] : -1, rq ? rq[1] : -1);
+    if (&native_backlight_suppressed) {
+      static const char f_blsup[] BL_DC_STR = "[backlight suppressed] count=%u raw=0x%x\n";
+      DD_PUT(f_blsup, native_backlight_suppressed[0], native_backlight_suppressed[1]);
+    }
+    if (&native_backlight_jump_log && &native_backlight_jump_name && &native_backlight_jump_seq) {
+      static const char f_bljump[] BL_DC_STR =
+        "[backlight jump] seq=%u mask=0x%x raw=0x%x goal=%u old=%u pid=%u name=%.19s\n";
+      const uint32_t total = native_backlight_jump_seq;
+      const uint32_t n = total < 8u ? total : 8u;
+      for (unsigned j = 0; j < n; ++j) {
+        const uint32_t slot = (total - n + j) & 7u;
+        const volatile uint32_t *r = native_backlight_jump_log[slot];
+        DD_PUT(f_bljump, r[5], r[0], r[1], r[2], r[3], r[4], (const char *)native_backlight_jump_name[slot]);
+      }
+    }
+  }
   if (&sheng_display_standby_diag_row) {
     char drow[256];
     static const char f_drow[] BL_DC_STR = "%s\n";
@@ -1693,7 +1735,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_touch_stage_done) {
     static const char f_touch[] BL_DC_STR =
-      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x\n";
+      "[touch] st=%u fr=%u err=%d irq=%u/%u/%u wake=%u/%u/%u/%u rc=%d fw=0x%x lp=%u val=%u aux=%u inv=%u\n";
     const uint32_t i0 = &native_touch_irq_stats ? native_touch_irq_stats[0] : 0u;
     const uint32_t i1 = &native_touch_irq_stats ? native_touch_irq_stats[1] : 0u;
     const uint32_t i2 = &native_touch_irq_stats ? native_touch_irq_stats[2] : 0u;
@@ -1704,7 +1746,11 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const int32_t w4 = &native_touch_wake_diag ? (int32_t)native_touch_wake_diag[4] : 0;
     const uint32_t w5 = &native_touch_wake_diag ? native_touch_wake_diag[5] : 0u;
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
-           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
+           &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5,
+           &native_touch_loop_step ? native_touch_loop_step : 0u,
+           &native_touch_valid ? native_touch_valid : 0u,
+           &native_touch_filter ? native_touch_filter[0] : 0u,
+           &native_touch_cost ? native_touch_cost[3] : 0u);
     // Panel off and lid closed now; frames with fingers, collecting the reference, suppressed as a palm; frames skipped at rest;
     // reference rebuilds after rest and after abnormal frames; the interrupt line.
     static const char f_touch2[] BL_DC_STR = "[touch state] off=%u lid=%u hit=%u ref=%u palm=%u skip=%u reb=%u/%u pin=%u\n";
