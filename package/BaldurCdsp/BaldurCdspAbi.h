@@ -31,6 +31,7 @@ enum baldur_cdsp_selector {
 	BALDUR_CDSP_SEL_MEM_UNMAP     = 8U,
 	BALDUR_CDSP_SEL_IMPORT_INPUT  = 9U,
 	BALDUR_CDSP_SEL_LISTENER_START = 12U,
+	BALDUR_CDSP_SEL_DIRECT_PLAN = 13U,
 };
 
 /* Protection Domain types matching Qualcomm FastRPC */

@@ -160,6 +160,7 @@ private:
 			const int rc = baldur_cdsp_session_free_dma(sess_, req->handle);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnNotFound;
 		}
+		case BALDUR_CDSP_SEL_DIRECT_PLAN:
 		case BALDUR_CDSP_SEL_INVOKE: {
 			if (!args->structureInput || args->structureInputSize != sizeof(struct baldur_cdsp_invoke_req) ||
 			    !args->structureOutput || args->structureOutputSize < sizeof(struct baldur_cdsp_invoke_out)) {
@@ -167,7 +168,9 @@ private:
 			}
 			const auto *req = static_cast<const struct baldur_cdsp_invoke_req *>(args->structureInput);
 			auto *out = static_cast<struct baldur_cdsp_invoke_out *>(args->structureOutput);
-			const int rc = baldur_cdsp_session_invoke(sess_, req, out);
+			const int rc = selector == BALDUR_CDSP_SEL_DIRECT_PLAN ?
+                baldur_cdsp_session_direct(sess_, req, out) :
+                baldur_cdsp_session_invoke(sess_, req, out);
 			args->structureOutputSize = sizeof(*out);
 			return rc == 0 ? kIOReturnSuccess : kIOReturnIOError;
 		}

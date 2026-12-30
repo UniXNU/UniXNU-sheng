@@ -29,6 +29,7 @@
 #include <vm/memory_types.h>
 
 #include "ShengCdspPlatform.h"
+#include "QcomDirectPlan.h"
 extern "C" {
 #include "BaldurCdsp.h"
 #include "BaldurCdspMmu.h"
@@ -2130,6 +2131,11 @@ baldur_cdsp_session_free_dma(void *sess, uint32_t handle)
 	IOLockLock(rt->lock);
 	for (uint32_t i = 0U; i < kMaxSessDma; ++i) {
 		if (s->dmas[i].used && s->dmas[i].handle == handle) {
+			// A timed-out DSP may still own the pages. Leave them to close's quarantine.
+			if (rt->mmu.sync_failed) {
+				IOLockUnlock(rt->lock);
+				return -EIO;
+			}
 			if (rt->mmuInited && s->dmas[i].iova != 0U) {
 				if (!baldur_cdsp_mmu_unmap(&rt->mmu, s->dmas[i].iova)) {
 					rt->mmu.sync_failed = true;
@@ -2169,6 +2175,76 @@ baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle)
 	}
 	IOLockUnlock(rt->lock);
 	return d;
+}
+
+// Called only from dispatchLocked. Its per-client gate pins the session and
+// serializes free, close and submit until cdspInvokeRaw returns. No user IOVA.
+extern "C" int
+baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
+                           struct baldur_cdsp_invoke_out *out)
+{
+    auto *s = static_cast<CdspSession *>(sess);
+    CdspRuntime *rt = __atomic_load_n(&gCdsp, __ATOMIC_ACQUIRE);
+    if (!out) return -EINVAL;
+    out->dsp_retval = -1;
+    out->transport_rc = -EINVAL;
+    if (!s || !rt || !req || !s->attached || s->pd != BALDUR_CDSP_PD_USER ||
+        req->handle <= 2U || req->handle == BALDUR_FRPC_HDL_REMOTECTL1 ||
+        req->nbufs != 4 || req->sc != NH_DIRECT_SC ||
+        req->timeout_ms > 60000U) return -EINVAL;
+    const auto &src = req->args[0];
+    if (src.flags != BALDUR_CDSP_ARG_INLINE || src.reserved || src.dma_handle ||
+        !src.ptr || src.len < 84U || src.len > NH_DIRECT_BYTES) return -EINVAL;
+    struct Workspace {
+        nh_direct_plan plan;
+        uint8_t wire[NH_DIRECT_BYTES];
+    };
+    static_assert(sizeof(nh_direct_op) == 56, "HTP op ABI");
+    auto *work = static_cast<Workspace *>(IOMallocData(sizeof(Workspace)));
+    if (!work) {
+        out->transport_rc = -ENOMEM;
+        return -ENOMEM;
+    }
+    int rc = -EINVAL;
+    if (copyin(static_cast<user_addr_t>(src.ptr), work->wire, src.len)) {
+        rc = -EFAULT;
+    } else if (nh_direct_lower(work->wire, src.len, &work->plan)) {
+        baldur_cdsp_karg args[4] = {};
+        args[0].ptr = work->plan.ops;
+        args[0].len = work->plan.count * sizeof(nh_direct_op);
+        IOLockLock(rt->lock);
+        const auto *rev = rt->reverse;
+        bool valid = !rt->mmu.sync_failed && rt->mmuInited && rt->attrsValid &&
+            (rt->dspAttrs[6] & 0xffU) == 0x73U && rev && rev->owner == s &&
+            !rev->draining && !rev->stopping && rev->images[0].data;
+        for (unsigned i = 1; valid && i <= 3; ++i) {
+            const auto &a = req->args[i];
+            valid = false;
+            if (a.flags != BALDUR_CDSP_ARG_DMA_HANDLE || a.reserved || !a.dma_handle ||
+                a.dma_handle == s->poolHandle || a.dma_handle == s->shellHandle ||
+                a.dma_handle == s->initHandle || a.dma_handle == rev->images[0].dmaHandle ||
+                a.dma_handle == rev->images[1].dmaHandle ||
+                (i == 3 && (a.dma_handle == req->args[1].dma_handle ||
+                            a.dma_handle == req->args[2].dma_handle))) break;
+            for (const auto &m : s->dmas) {
+                if (!m.used || m.handle != a.dma_handle || !m.desc) continue;
+                if (!nh_direct_range(m.iova, m.size, a.ptr, a.len, work->plan.bytes[i-1],
+                                     m.inputOnly, i == 3)) break;
+                args[i].is_dma = true;
+                args[i].len = work->plan.bytes[i-1];
+                args[i].dma_iova = m.iova + static_cast<uint32_t>(a.ptr);
+                args[i].dma_span = (args[i].len + 4095U) & ~4095U;
+                valid = true;
+                break;
+            }
+        }
+        IOLockUnlock(rt->lock);
+        if (valid) rc = cdspInvokeRaw(rt, s->pd, s->clientId, req->handle, NH_DIRECT_SC,
+                                      args, 4U, req->timeout_ms, &out->dsp_retval);
+    }
+    IOFreeData(work, sizeof(Workspace));
+    out->transport_rc = rc;
+    return rc;
 }
 
 extern "C" int

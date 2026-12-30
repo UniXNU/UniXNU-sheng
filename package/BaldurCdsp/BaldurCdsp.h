@@ -34,6 +34,8 @@ int   baldur_cdsp_session_import_input(void *sess, uint64_t address, uint64_t si
                                        struct baldur_cdsp_alloc_dma_out *out);
 int   baldur_cdsp_session_free_dma(void *sess, uint32_t handle);
 void *baldur_cdsp_session_lookup_dma_desc(void *sess, uint32_t handle); /* returns retained IOBufferMemoryDescriptor* */
+int   baldur_cdsp_session_direct(void *sess, const struct baldur_cdsp_invoke_req *req,
+                                 struct baldur_cdsp_invoke_out *out);
 int   baldur_cdsp_session_invoke(void *sess, const struct baldur_cdsp_invoke_req *req,
                                  struct baldur_cdsp_invoke_out *out);
 int   baldur_cdsp_session_get_dsp_info(void *sess, struct baldur_cdsp_dsp_info_out *out);

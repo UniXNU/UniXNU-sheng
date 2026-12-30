@@ -1297,7 +1297,7 @@ if MACOS:
                 KITS / 'BaldurCdsp/ShengCdspPlatform.h', KITS / 'BaldurCdsp/BaldurCdsp.h', KITS / 'BaldurCdsp/BaldurCdspAbi.h',
                 KITS / 'BaldurCdsp/BaldurCdspMmu.h', KITS / 'BaldurCdsp/BaldurCdspMmu.c',
                 KITS / 'BaldurCdsp/BaldurCdspProto.h', KITS / 'BaldurCdsp/BaldurCdspProto.c',
-                KITS / 'BaldurCdsp/QcomFastrpcListener.h', KITS / 'BaldurCdsp/BaldurCdspPas.cpp',
+                KITS / 'BaldurCdsp/QcomDirectPlan.h', KITS / 'BaldurCdsp/QcomFastrpcListener.h', KITS / 'BaldurCdsp/BaldurCdspPas.cpp',
                 KITS / 'BaldurCdsp/BaldurCdspService.cpp',
                 KITS / 'BaldurANE/BaldurVirtAne.h', KITS / 'BaldurANE/BaldurVirtAne.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
