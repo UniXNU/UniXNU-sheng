@@ -447,7 +447,7 @@ int main() {
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
     assert(nativeDpuBackendHasV2(ops));
-    assert(nativeDpuBackendDefaultLayers(ops) == 3u);
+    assert(nativeDpuBackendDefaultLayers(ops) == 4u);
     assert(nativeDpuBackendSlotMask(ops, true) == native_dpu::kDefaultSlotMaskMultiDpSafe);
     assert(ops->internalSlotMask == 0x0f0fu);
     assert((ops->capabilities & native_dpu::kCapDefaultMultiLayer) != 0u);

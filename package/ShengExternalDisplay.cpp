@@ -274,6 +274,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool fenceCaptured;
 
     const OriginalLegacySwapRequest *latchRequest;
+    bool detachedLatch; // the family cleared the request but CTL_1 still owns the flip
     uint64_t latchStart;
     uint32_t latchFrameCount;
 
@@ -445,6 +446,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
         shownSlot = -1;
         pendingSlot = -1;
+        detachedLatch = false;
     }
 
     bool tryStopDpuAndReleaseSlots() {
@@ -911,7 +913,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void checkLatchComplete() {
-        if (!latchRequest) return;
+        if ((!latchRequest && !detachedLatch) || pendingDpuStop || !connected) return;
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - latchStart, &ns);
         const bool pending = sheng_dp_dpu_flush_pending();
@@ -924,6 +926,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (pendingSlot >= 0) {
             shownSlot = pendingSlot;
             pendingSlot = -1;
+        }
+        if (detachedLatch) {
+            detachedLatch = false;
+            transferred = false;
+            kickSwapQueue();
+            return;
         }
         const OriginalLegacySwapRequest *req = latchRequest;
         latchRequest = nullptr;
@@ -951,7 +959,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void kickOnce() {
-        if (!logicalPM || !connected || pendingDpuStop || transferred) return;
+        if (!logicalPM || !connected || pendingDpuStop || detachedLatch || transferred) return;
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
         if (!dispClockReady()) {
@@ -1279,6 +1287,7 @@ public:
         nanoseconds_to_absolutetime(1000000000ull / 60u, &vsyncInterval);
         shownSlot = -1;
         pendingSlot = -1;
+        detachedLatch = false;
 
         installBootDimensions(activeWidth, activeHeight);
         if (!installDefaultSurface(activeWidth, activeHeight)) {
@@ -1390,6 +1399,19 @@ public:
         }
         return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
     }
+
+#if defined(NATIVE_LEGACY_DIGITAL_MODE_BLOCK) && NATIVE_LEGACY_DIGITAL_MODE_BLOCK
+    IOReturn getDigitalModeBlock(task_t, uint32_t block, uint32_t offset,
+                                 const uint64_t *, uint32_t parameterCount,
+                                 uint8_t *output, size_t length) const override {
+        if (block != 65) return kIOReturnUnsupported;
+        if (offset != 0 || parameterCount != 0 || !output || length != 44) return kIOReturnBadArgument;
+        if (!connected) return kIOReturnNotReady;
+        const uint32_t mode[11] = {0, static_cast<uint32_t>(kExtColorID), activeTimingID};
+        memcpy(output, mode, sizeof(mode));
+        return kIOReturnSuccess;
+    }
+#endif
 
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
         if (colorID != kExtColorID) return kIOReturnBadArgument;
@@ -1557,22 +1579,36 @@ public:
         kicking = false;
     }
 
-    bool cancelSwapsAfterTimeout() override {
+    void resetSwapQueue(bool keepLatch) {
         if (fenceTimer) fenceTimer->cancelTimeout();
-        if (latchTimer) latchTimer->cancelTimeout();
+        // A second clear can arrive before the previous flush has finished.
+        detachedLatch = keepLatch && (detachedLatch || latchRequest);
+        if (!detachedLatch) {
+            if (latchTimer) latchTimer->cancelTimeout();
+            pendingSlot = -1;
+        }
         fenceFor = nullptr;
         fenceTarget = 0;
         fenceSince = 0;
         fenceCaptured = false;
         latchRequest = nullptr;
-        pendingSlot = -1;
         clearValidated();
         transferred = false;
-        // On macOS 27.3 slot 470 is are_timings_enabled: returning false matches
-        // NativeLegacyDisplay/PadExternalDisplay so disp_has_no_clients_gated does not
-        // reprogram an unplugged external display with a dummy swap.
+    }
+#if defined(NATIVE_LEGACY_CLEAR_SWAP_QUEUE) && NATIVE_LEGACY_CLEAR_SWAP_QUEUE
+    // Slot 470 is also called on a running display. Only slot 471 may drain swaps.
+    bool are_timings_enabled() const override { return false; }
+
+    void clear_up_swap_queue_gated() override {
+        resetSwapQueue(true);
+        IOMobileFramebufferLegacy::clear_up_swap_queue_gated();
+    }
+#else
+    bool cancelSwapsAfterTimeout() override {
+        resetSwapQueue(false);
         return false;
     }
+#endif
 
     IOReturn collectCompletionReports(uint32_t swapID, void *, uint32_t *, uint32_t) override {
         auto self = reinterpret_cast<unsigned char *>(this);
