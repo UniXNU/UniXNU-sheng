@@ -9,7 +9,10 @@
 // the power manager for user activity, so that the system wakes fully (display on) rather than dark; it logs the wake and ArmCpu's
 // counters ("sheng sleep:").
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <stdarg.h>
+#include <string.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMessage.h>
@@ -22,6 +25,8 @@
 extern "C" {
 #include "ShengSleep.h"
 #include "TouchBoard.h"
+#include "QcomSleepStats.h"
+#include "ShengPmgr.h"
 }
 #include "ShengPowerPolicy.h"
 
@@ -64,6 +69,18 @@ extern "C" int boot_reset_watchdog_sleep_suspend(void) __attribute__((weak_impor
 extern "C" void boot_reset_watchdog_sleep_resume(void) __attribute__((weak_import));   // BootReset.c
 extern "C" int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) __attribute__((weak_import));   // ArmCpu
 extern "C" int armcpu_sleep_psci_control(int set, uint32_t value) __attribute__((weak_import));          // ArmCpu
+extern "C" int armcpu_sleep_wake_after_control(int set, uint32_t seconds) __attribute__((weak_import));  // ArmCpu
+extern "C" volatile int32_t armcpu_psci[4] __attribute__((weak_import));                                 // ArmCpu
+extern "C" volatile int32_t armcpu_psci_osi[3] __attribute__((weak_import));                             // ArmCpu
+extern "C" volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));                           // ArmCpu
+extern "C" volatile uint32_t armcpu_sleep_deep_gicd[2] __attribute__((weak_import));                     // ArmCpu
+extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import));                          // ArmCpu
+extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));                            // ArmCpu
+extern "C" void qcom_pmgr_boot_init(void) __attribute__((weak_import));                                 // QcomPmgr.cpp
+extern "C" void qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                   // QcomPmgr.cpp
+extern "C" void qcom_pmgr_sleep_restore(void) __attribute__((weak_import));                             // QcomPmgr.cpp
+extern "C" void qcom_pmgr_platform_sleep_enter(void) __attribute__((weak_import));                      // QcomPmgr.cpp
+extern "C" void qcom_pmgr_platform_sleep_exit(void) __attribute__((weak_import));                       // QcomPmgr.cpp
 extern "C" {extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));}
 extern "C" {extern volatile int32_t native_keyboard_stats[17] __attribute__((weak_import));}
 // [0] stage (1 probing, 2 registered, negatives: the step that failed), [1] sleeps, [2] lid wakes, [3] power wakes, [4] lid reads closed
@@ -159,6 +176,7 @@ void prepare() {
     // otherwise clear latched edge status so only motion while asleep raises the summary.
     if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
     barrier();
+    if (qcom_pmgr_platform_sleep_enter) qcom_pmgr_platform_sleep_enter();
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
 }
 
@@ -175,6 +193,7 @@ int shouldWake(uint32_t intid) {
 }
 
 void restore() {
+    if (qcom_pmgr_platform_sleep_exit) qcom_pmgr_platform_sleep_exit();
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
     }
@@ -236,6 +255,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        if (qcom_pmgr_sleep_prepare) qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
         IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
@@ -246,6 +266,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+        if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
@@ -271,6 +292,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+        if (qcom_pmgr_sleep_restore) qcom_pmgr_sleep_restore();
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
@@ -331,6 +353,7 @@ void sleepThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" void sheng_sleep_probe(void) {
+    if (qcom_pmgr_boot_init) qcom_pmgr_boot_init();
     if (sheng_power_policy_probe) sheng_power_policy_probe();
     if (sheng_led_probe) sheng_led_probe();
     unsigned enabled = 0;
@@ -354,4 +377,194 @@ extern "C" __attribute__((weak, visibility("hidden"))) void sheng_display_standb
 
 extern "C" __attribute__((weak, visibility("hidden"))) uint32_t sheng_display_standby_wake_gen(void) {
     return 0u;
+}
+
+namespace {
+IOLock *gSocStatsLock;
+IOMemoryMap *gRpmhStatsMap, *gSmemStatsMap, *gRscStatsMap, *gPdcStatsMap;
+volatile uint8_t *gRpmhStatsVa, *gSmemStatsVa, *gRscStatsVa, *gPdcStatsVa;
+uint8_t *gCmdDbCopy;
+bool gSocStatsMapped;
+
+volatile uint8_t *mapReadWindow(uint64_t phys, uint64_t size, IOMemoryMap **keep) {
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, size);
+    IOMemoryMap *m = mem ? mem->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (mem) mem->release();
+    *keep = m;
+    return m ? reinterpret_cast<volatile uint8_t *>(m->getVirtualAddress()) : nullptr;
+}
+
+void ensureSocStatsMapped() {
+    if (__atomic_load_n(&gSocStatsMapped, __ATOMIC_ACQUIRE)) return;
+    if (!gSocStatsLock) {
+        IOLock *lk = IOLockAlloc();
+        IOLock *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&gSocStatsLock, &expected, lk, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (lk) IOLockFree(lk);
+        }
+    }
+    if (!gSocStatsLock) return;
+    IOLockLock(gSocStatsLock);
+    if (!gSocStatsMapped) {
+        gRpmhStatsVa = mapReadWindow(QCOM_RPMH_STATS_PHYS, QCOM_RPMH_STATS_MAP_SIZE, &gRpmhStatsMap);
+        gSmemStatsVa = mapReadWindow(QCOM_SMEM_PHYS_ADDR, QCOM_SMEM_MAP_SIZE, &gSmemStatsMap);
+        gRscStatsVa  = mapReadWindow(QCOM_APPS_RSC_DRV2_PHYS, QCOM_APPS_RSC_MAP_SIZE, &gRscStatsMap);
+        gPdcStatsVa  = mapReadWindow(QCOM_PDC_PHYS_ADDR, QCOM_PDC_MAP_SIZE, &gPdcStatsMap);
+        IOMemoryMap *cmdDbMap = nullptr;
+        volatile uint8_t *cmdDbVa = mapReadWindow(QCOM_CMD_DB_PHYS_ADDR, QCOM_CMD_DB_MAP_SIZE, &cmdDbMap);
+        if (cmdDbVa) {
+            uint8_t *buf = static_cast<uint8_t *>(IOMallocData(QCOM_CMD_DB_MAP_SIZE));
+            if (buf) {
+                for (size_t i = 0; i < QCOM_CMD_DB_MAP_SIZE; i += 4u) {
+                    const uint32_t w = *reinterpret_cast<const volatile uint32_t *>(cmdDbVa + i);
+                    memcpy(buf + i, &w, 4u);
+                }
+                gCmdDbCopy = buf;
+            }
+            cmdDbMap->release();
+        }
+        __atomic_store_n(&gSocStatsMapped, true, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gSocStatsLock);
+}
+
+__attribute__((format(printf, 4, 5)))
+void socFmt(char *out, size_t capacity, size_t &pos, const char *fmt, ...) {
+    if (pos + 1u >= capacity) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + pos, capacity - pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) pos += (static_cast<size_t>(n) < capacity - pos) ? static_cast<size_t>(n) : (capacity - pos - 1u);
+}
+}  // namespace
+
+extern "C" size_t sheng_soc_sleep_stats_format(char *out, size_t capacity) {
+    if (!out || capacity < 2u) return 0u;
+    ensureSocStatsMapped();
+    uint64_t nowTicks = 0, freqHz = 0;
+    __asm__ volatile("mrs %0, cntpct_el0\n\tmrs %1, cntfrq_el0" : "=r"(nowTicks), "=r"(freqHz));
+    size_t pos = 0u;
+
+    socFmt(out, capacity, pos, "cntpct=%llu cntfrq=%llu\n", (unsigned long long)nowTicks, (unsigned long long)freqHz);
+    if (gRpmhStatsVa) {
+        socFmt(out, capacity, pos, "[rpmh soc]");
+        for (unsigned i = 0; i < QCOM_RPMH_STATS_RECORDS; ++i) {
+            QcomSleepStatRecord rec{};
+            qcom_sleep_stat_read_mmio(gRpmhStatsVa, QCOM_RPMH_STATS_OFFSET + i * (uint32_t)sizeof(QcomSleepStatRecord), &rec);
+            char tag[5];
+            qcom_sleep_stat_tag(rec.stat_type, tag);
+            const uint64_t ms = qcom_sleep_stat_ticks_to_ms(qcom_sleep_stat_effective_ticks(&rec, nowTicks), freqHz);
+            const int inSleep = (rec.last_entered_at > rec.last_exited_at) ? 1 : 0;
+            socFmt(out, capacity, pos, " %s=%u/%llums%s", tag, rec.count, (unsigned long long)ms, inSleep ? "*" : "");
+        }
+        socFmt(out, capacity, pos, "\n");
+    } else {
+        socFmt(out, capacity, pos, "[rpmh soc] unmapped\n");
+    }
+
+    if (gSmemStatsVa) {
+        const QcomSmem smem = {gSmemStatsVa, QCOM_SMEM_MAP_SIZE};
+        const QcomSubsysStatDesc *tbl = qcom_subsys_stat_table();
+        socFmt(out, capacity, pos, "[subsys sleep]");
+        for (unsigned i = 0; i < QCOM_SUBSYS_STAT_COUNT; ++i) {
+            QcomSleepStatRecord rec{};
+            if (qcom_sleep_stat_read_subsys(&smem, &tbl[i], &rec)) {
+                const uint64_t ms = qcom_sleep_stat_ticks_to_ms(qcom_sleep_stat_effective_ticks(&rec, nowTicks), freqHz);
+                const int inSleep = (rec.last_entered_at > rec.last_exited_at) ? 1 : 0;
+                socFmt(out, capacity, pos, " %s=%u/%llums%s", tbl[i].name, rec.count, (unsigned long long)ms, inSleep ? "*" : "");
+            } else {
+                socFmt(out, capacity, pos, " %s=-", tbl[i].name);
+            }
+        }
+        socFmt(out, capacity, pos, "\n");
+    } else {
+        socFmt(out, capacity, pos, "[subsys sleep] unmapped\n");
+    }
+
+    if (&armcpu_psci) {
+        const int wakeAfter = (&armcpu_sleep_wake_after_control) ? armcpu_sleep_wake_after_control(0, 0) : -1;
+        socFmt(out, capacity, pos,
+               "[psci]         asked=%d ver=0x%x feat_susp=0x%x feat_osi=%d osi=%d osi_rc=%d osi_calls=%d gicd_after=0x%x gicd_lost=%u wake_after=%d deep=%u/%u/%u/%u/%d/%u\n",
+               armcpu_psci[0], (unsigned)armcpu_psci[1], (unsigned)armcpu_psci[2], armcpu_psci[3],
+               (&armcpu_psci_osi) ? armcpu_psci_osi[0] : -1,
+               (&armcpu_psci_osi) ? armcpu_psci_osi[1] : 0,
+               (&armcpu_psci_osi) ? armcpu_psci_osi[2] : 0,
+               (&armcpu_sleep_deep_gicd) ? armcpu_sleep_deep_gicd[0] : 0u,
+               (&armcpu_sleep_deep_gicd) ? armcpu_sleep_deep_gicd[1] : 0u,
+               wakeAfter,
+               (&armcpu_sleep_deep) ? armcpu_sleep_deep[1] : 0u,
+               (&armcpu_sleep_deep) ? armcpu_sleep_deep[2] : 0u,
+               (&armcpu_sleep_deep) ? armcpu_sleep_deep[3] : 0u,
+               (&armcpu_sleep_deep) ? armcpu_sleep_deep[4] : 0u,
+               (&armcpu_sleep_deep) ? (int32_t)armcpu_sleep_deep[5] : 0,
+               (&armcpu_sleep_deep) ? armcpu_sleep_deep[6] : 0u);
+    }
+
+    if (&armcpu_core_midr) {
+        socFmt(out, capacity, pos, "[midr]         c0=0x%x c1=0x%x c2=0x%x c3=0x%x c4=0x%x c5=0x%x c6=0x%x c7=0x%x\n",
+               armcpu_core_midr[0], armcpu_core_midr[1], armcpu_core_midr[2], armcpu_core_midr[3],
+               armcpu_core_midr[4], armcpu_core_midr[5], armcpu_core_midr[6], armcpu_core_midr[7]);
+    }
+    if (&armcpu_gic_boot) {
+        socFmt(out, capacity, pos, "[gic boot]     ig0=0x%x en0=0x%x ctlr=0x%x typer=0x%x mod0=0x%x pmr=0x%x g1=0x%x sre=0x%x\n",
+               armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[3],
+               armcpu_gic_boot[4], armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7]);
+    }
+
+    if (gPdcStatsVa) {
+        const uint32_t ver = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + QCOM_PDC_VERSION_OFF);
+        const uint32_t en0 = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + 0x10u);
+        const uint32_t en1 = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + 0x14u);
+        const uint32_t en2 = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + 0x18u);
+        const uint32_t en3 = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + 0x1cu);
+        const uint32_t pwrCfg = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + QCOM_PDC_IRQ_CFG_OFF + 4u * QCOM_PDC_PIN_POWER);
+        const uint32_t lidCfg = *reinterpret_cast<const volatile uint32_t *>(gPdcStatsVa + QCOM_PDC_IRQ_CFG_OFF + 4u * QCOM_PDC_PIN_LID);
+        socFmt(out, capacity, pos, "[pdc]          ver=0x%x en=0x%x/%x/%x/%x pin1(pwr)=0x%x pin120(lid)=0x%x\n",
+               ver, en0, en1, en2, en3, pwrCfg, lidCfg);
+    }
+
+    if (gRscStatsVa) {
+        QcomAppsRscSnapshot rsc{};
+        qcom_apps_rsc_read_snapshot(gRscStatsVa, &rsc);
+        socFmt(out, capacity, pos, "[apps rsc]     drv=0x%x solver=0x%x prnt_chld=0x%x ncpt=%u\n",
+               rsc.drv_id, rsc.solver_cfg, rsc.prnt_chld_cfg, qcom_apps_rsc_ncpt(rsc.prnt_chld_cfg));
+        static const char *const kTcsKind[QCOM_APPS_RSC_TCS_COUNT] = {"A0", "A1", "A2", "S0", "S1", "W0", "W1"};
+        for (unsigned t = 0; t < QCOM_APPS_RSC_TCS_COUNT; ++t) {
+            const QcomRscTcsSnapshot &ts = rsc.tcs[t];
+            socFmt(out, capacity, pos, "  tcs%u(%s) ctrl=0x%x st=0x%x en=0x%x", t, kTcsKind[t], ts.control, ts.status, ts.cmd_enable);
+            const unsigned maxShow = (t >= 3u) ? QCOM_RPMH_MAX_TCS_CMDS : 4u;
+            for (unsigned c = 0; c < maxShow; ++c) {
+                if ((ts.cmd_enable & (1u << c)) != 0u || (c < 4u && ts.cmd_addr[c] != 0u)) {
+                    char rname[12];
+                    if (gCmdDbCopy && qcom_cmd_db_name_for_addr(gCmdDbCopy, QCOM_CMD_DB_MAP_SIZE, ts.cmd_addr[c], rname)) {
+                        if (t >= 3u) {
+                            socFmt(out, capacity, pos, " [%u:0x%x(%s)=0x%x/m%x]", c, ts.cmd_addr[c], rname, ts.cmd_data[c], ts.cmd_msgid[c]);
+                        } else {
+                            socFmt(out, capacity, pos, " [%u:0x%x(%s)=0x%x]", c, ts.cmd_addr[c], rname, ts.cmd_data[c]);
+                        }
+                    } else {
+                        socFmt(out, capacity, pos, " [%u:0x%x=0x%x]", c, ts.cmd_addr[c], ts.cmd_data[c]);
+                    }
+                }
+            }
+            socFmt(out, capacity, pos, "\n");
+        }
+    } else {
+        socFmt(out, capacity, pos, "[apps rsc] unmapped\n");
+    }
+
+    if (gCmdDbCopy) {
+        static const char *const kKeys[] = {"cx.lvl", "mx.lvl", "mxc.lvl", "ebi.lvl", "xo.lvl", "lcx.lvl", "lmx.lvl",
+                                            "MC0", "SH0", "ACV", "MM0", "CN0", "SN0"};
+        socFmt(out, capacity, pos, "[cmd-db]");
+        for (unsigned i = 0; i < sizeof kKeys / sizeof kKeys[0]; ++i) {
+            QcomRpmhResource res{};
+            if (qcom_cmd_db_find(gCmdDbCopy, QCOM_CMD_DB_MAP_SIZE, kKeys[i], &res) == QcomRpmhOk) {
+                socFmt(out, capacity, pos, " %s=0x%x(%u)", kKeys[i], res.address, res.level_count);
+            }
+        }
+        socFmt(out, capacity, pos, "\n");
+    }
+    return pos;
 }

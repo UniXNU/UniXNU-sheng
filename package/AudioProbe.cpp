@@ -1572,32 +1572,12 @@ void micStage(int s) {native_mic_stats[0] = s;}
 void micFail(int s) {native_mic_stats[0] = -s;}
 
 // The codec's 1.8 V rail (vreg_l15b_1p8) through active TCS 2 of the apps RSC (0: the WiFi bring-up, 1: the DSP's proxy votes).
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
+
 bool micRail() {
-    // A copy of the command database, held only while the rail is voted (a static copy would sit in the kernel's __DATA).
-    constexpr size_t kDbSize = 0x20000;
-    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kDbSize);}} copy;
-    uint8_t *const db = copy.bytes;
-    if (!db) return false;
-    Region dbw, rsc;
-    if (!mapRegion(0x81c60000ULL, kDbSize, dbw)) return false;
-    for (size_t i = 0; i < kDbSize; i += 4) {const uint32_t w = rd32(dbw.va, (uint32_t)i); memcpy(db + i, &w, 4);}
-    QcomRpmhResource res;
-    if (qcom_cmd_db_find(db, kDbSize, "ldob15", &res)) return false;
+    if (!qcom_pmgr_vrm_vote) return false;
     native_mic_stats[2] = 1;
-    if (!mapRegion(0x17a20000ULL, 0x10000, rsc)) return false;
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
-    AppsSmmuLock tcsOwner;   // TCS 2 is shared with the USB rails
-    auto send = [&](uint32_t address, uint32_t value) {
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, 2, &address, &value, 1, writes, 16);
-        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&layout, 2, writes, 16);
-        for (unsigned i = 0; i < m; ++i) wr32(rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-    };
-    send(res.address + 8, 7);       // high power mode
-    send(res.address, 1800);
-    send(res.address + 4, 1);
+    if (qcom_pmgr_vrm_vote("ldob15", 4u /* SHENG_PMGR_CLIENT_AUDIO */, 1800u, 7u, 1, 0) != 0) return false;
     native_mic_stats[2] = 3;
     return true;
 }
