@@ -126,9 +126,14 @@ while [ $# -gt 0 ]; do
 done
 
 case "${OS_RAW:-macos}" in
-  macos|macos-27|macos-27.3-26C5035r)
-    OS_ARG="macos-27"
+  macos|macos-27|macos-27.3|macos-27.3-26C5035r|26C5035r)
+    OS_ARG="macos-27.3-26C5035r"
     OS_PROFILE="macos-27.3-26C5035r"
+    DEFAULT_PAGE_SIZE="16k"
+    ;;
+  macos-27.3.1|macos-27.3.1-26C91|26C91)
+    OS_ARG="macos-27.3.1-26C91"
+    OS_PROFILE="macos-27.3.1-26C91"
     DEFAULT_PAGE_SIZE="16k"
     ;;
   27|ipados-27|ipados-27.0.1-24A446)
@@ -211,7 +216,7 @@ fi
 DEFCONFIG_OVERRIDE=""
 if [ "$PAGE_SIZE_LABEL" = "4k" ]; then
   case "$OS_ARG" in
-    macos-27) DEFCONFIG_OVERRIDE="sheng_macos_4k_defconfig" ;;
+    macos-27.3-26C5035r|macos-27.3.1-26C91) DEFCONFIG_OVERRIDE="sheng_macos_4k_defconfig" ;;
     27) DEFCONFIG_OVERRIDE="sheng_ipados27_4k_defconfig" ;;
   esac
 fi
@@ -323,7 +328,7 @@ run_unixnu "${RELEASE_ARGS[@]}"
 CONFIG_DIR_NAME="${DEFCONFIG_OVERRIDE%_defconfig}"
 if [ -z "$CONFIG_DIR_NAME" ]; then
   case "$OS_ARG" in
-    macos-27) CONFIG_DIR_NAME="sheng_macos" ;;
+    macos-27.3-26C5035r|macos-27.3.1-26C91) CONFIG_DIR_NAME="sheng_macos" ;;
     27) CONFIG_DIR_NAME="sheng_ipados27" ;;
     26) CONFIG_DIR_NAME="sheng_ipados26" ;;
     17) CONFIG_DIR_NAME="sheng" ;;

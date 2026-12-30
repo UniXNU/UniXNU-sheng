@@ -26,8 +26,8 @@ if PAGE_SIZE not in (4096, 16384):
 # gen-board-abi.py writes from the symbols of the macOS collection.
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('26C5035r', True)):
-    raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446) and macOS 27.3 (26C5035r).')
+if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('26C5035r', True), ('26C91', True)):
+    raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446) and macOS 27.3/27.3.1 (26C5035r, 26C91).')
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/native-legacy-display'
 OUT.mkdir(parents=True, exist_ok=True)
@@ -258,7 +258,7 @@ def compile_cpp(src, dst, extra=(), *, record=False):
 
 
 frontend = OUT / 'sheng-gop'
-paired = MACOS and BUILD == '26C5035r' and HAS_PLANAR_IOSURFACE
+paired = MACOS and BUILD in ('26C5035r', '26C91') and HAS_PLANAR_IOSURFACE
 if paired:
     from sheng_dpu9_frontend import INCLUDES, OUTPUTS, stage_frontend
 
@@ -997,14 +997,15 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
     compile_cpp(CAM / 'kernel/QcomCameraDarwin.cpp', CAM_OUT / 'QcomCameraDarwin.o', cam_flags)
     compile_cpp(KITS / 'CameraProbe.cpp', CAM_OUT / 'CameraProbe.o', cam_flags)
     input_objects += [CAM_OUT / 'QcomCameraDarwin.o', CAM_OUT / 'CameraProbe.o']
-    if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/ShengVirtualUvc.cpp').exists():
+    if MACOS and BUILD in ('26C5035r', '26C91') and (DEVICE / 'package/ShengVirtualUvc.cpp').exists():
         import importlib.util
         uvc_spec = importlib.util.spec_from_file_location('build_sheng_uvc', DEVICE / 'scripts/build-sheng-uvc.py')
         uvc_mod = importlib.util.module_from_spec(uvc_spec)
         uvc_spec.loader.exec_module(uvc_mod)
         input_objects += uvc_mod.build_virtual_uvc(
             DEVICE, ROOT, CAM, abi['kernelcache_sha256'], compile_cpp,
-            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
+            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require,
+            build=BUILD
         )
         HAS_UVC = True
         print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
@@ -1244,7 +1245,7 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
     sources += [KITS / 'CameraProbe.cpp', DEVICE / 'scripts/build-qcom-camera.py']
     if HAS_UVC:
         sources += [DEVICE / 'package/ShengVirtualUvc.cpp', DEVICE / 'package/ShengUvcProto.h',
-                    DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
+                    DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / f'scripts/usb-uvc-{BUILD}.json']
     sources += [Path(name) for name in json.loads((board_dir / 'qcom-camera/c/report.json').read_text())['source']]
     for directory in ('include', 'kernel', 'src'):
         sources += sorted((CAM / directory).rglob('*.h')) + sorted((CAM / directory).glob('*.cpp'))
