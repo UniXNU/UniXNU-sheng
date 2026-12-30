@@ -970,21 +970,32 @@ IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or
 require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParavirt.cpp').exists(), 'QcomIris module directory')
 IRIS_OUT = board_dir / 'qcom-iris'
 IRIS_OUT.mkdir(parents=True, exist_ok=True)
+_raw_iris_enc = os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '').strip()
+require(_raw_iris_enc in ('', '0', '1'),
+        f'Invalid UNIXNU_QCOM_IRIS_ENABLE_ENCODER={_raw_iris_enc!r} (expected 0 or 1)')
+QCOM_IRIS_ENABLE_ENCODER = _raw_iris_enc == '1'
 input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qcom-iris.py', IRIS, IRIS_OUT / 'c',
     '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+iris_c_report = json.loads((IRIS_OUT / 'c/report.json').read_text())
+require(iris_c_report.get('encoder_enabled') is QCOM_IRIS_ENABLE_ENCODER,
+        'QcomIris C/C++ QCOM_IRIS_ENABLE_ENCODER build-flag mismatch')
 for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
     compile_c(ROOT / 'kits/Sm8550Platform' / (stem + '.c'), IRIS_OUT / (stem + '.o'))
     input_objects.append(IRIS_OUT / (stem + '.o'))
+iris_enc_flags = ('-DQCOM_IRIS_ENABLE_ENCODER=1',) if QCOM_IRIS_ENABLE_ENCODER else ()
 iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
 for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
             IRIS / 'kernel/VtParavirt.cpp'):
-    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
+    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + iris_enc_flags + ('-Os',))   # native text is short of room
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
 input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
                   IRIS_OUT / 'VtParavirt.late.o']
-print('Video: the iris decoder device and the VideoToolbox host')
+if QCOM_IRIS_ENABLE_ENCODER:
+    print('Video: the iris decoder+encoder device (opt-in UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1) and the VideoToolbox host')
+else:
+    print('Video: the iris decoder device and the VideoToolbox host')
 CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
            (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
 HAS_UVC = False
@@ -1302,7 +1313,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired,
+    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired, qcom_iris_encoder_enabled=QCOM_IRIS_ENABLE_ENCODER,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,

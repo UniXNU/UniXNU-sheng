@@ -1386,6 +1386,12 @@ extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
 extern uint32_t native_dpu9_motion_stats[7] __attribute__((weak_import));
 extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_sessions __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_frames_in __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_frames_out __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_lowlat_frames __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_errors __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_dropped __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
@@ -1471,6 +1477,17 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     for (unsigned i = 0; i < 8; ++i)
       store[i] = __atomic_load_n(&native_legacy_video_store[i], __ATOMIC_RELAXED);
     DD_PUT(f_store, store[0], store[1], store[2], store[3], store[4], store[5], store[6], store[7]);
+  }
+  if (&vt_host_enc_sessions) {
+    static const char f_vtenc[] BL_DC_STR =
+      "[video vt enc] sessions=%u in=%u out=%u lowlat=%u err=%u drop=%u\n";
+    DD_PUT(f_vtenc,
+           __atomic_load_n(&vt_host_enc_sessions, __ATOMIC_RELAXED),
+           &vt_host_enc_frames_in ? __atomic_load_n(&vt_host_enc_frames_in, __ATOMIC_RELAXED) : 0u,
+           &vt_host_enc_frames_out ? __atomic_load_n(&vt_host_enc_frames_out, __ATOMIC_RELAXED) : 0u,
+           &vt_host_enc_lowlat_frames ? __atomic_load_n(&vt_host_enc_lowlat_frames, __ATOMIC_RELAXED) : 0u,
+           &vt_host_enc_errors ? __atomic_load_n(&vt_host_enc_errors, __ATOMIC_RELAXED) : 0u,
+           &vt_host_enc_dropped ? __atomic_load_n(&vt_host_enc_dropped, __ATOMIC_RELAXED) : 0u);
   }
   if (&native_legacy_plane_stats) {
     static const char f_proposals[] BL_DC_STR =

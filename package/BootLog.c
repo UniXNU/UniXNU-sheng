@@ -419,6 +419,9 @@ extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import)), vt_para
 extern volatile uint32_t vt_host_sessions __attribute__((weak_import)), vt_host_frames_in __attribute__((weak_import)),
     vt_host_frames_out __attribute__((weak_import)), vt_host_frames_dropped __attribute__((weak_import)),
     vt_host_errors __attribute__((weak_import)), vt_host_error_stage __attribute__((weak_import));
+extern volatile uint32_t vt_host_enc_sessions __attribute__((weak_import)), vt_host_enc_frames_in __attribute__((weak_import)),
+    vt_host_enc_frames_out __attribute__((weak_import)), vt_host_enc_lowlat_frames __attribute__((weak_import)),
+    vt_host_enc_errors __attribute__((weak_import)), vt_host_enc_dropped __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
 extern char vt_host_trace[64][112] __attribute__((weak_import));
 extern volatile uint32_t vt_host_trace_count __attribute__((weak_import));
@@ -1491,6 +1494,7 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // firmware's version. [video vt]: VideoToolbox's paravirtualized codecs over it: the transport's stage (1 classes
   // registered, 2 service published), opens, messages and refused messages (VtParavirt.cpp); the host's sessions, frames given,
   // frames handed over with a picture, frames handed over as dropped, errors and the last error's stage and value (VtHost.cpp).
+  // [video vt enc]: optional encoder telemetry when UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1 (sessions, in, out, lowlat, errors, dropped).
   if (&native_video_stats && native_video_stats[0]) {
     const volatile int32_t *v = native_video_stats;
     char row[320];
@@ -1523,6 +1527,16 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, "[video vt] %u %u %u %u | %u %u %u %u %u %u/%d",
                vt_paravirt_stage, vt_paravirt_opens, vt_paravirt_messages, vt_paravirt_refused, vt_host_sessions, vt_host_frames_in,
                vt_host_frames_out, vt_host_frames_dropped, vt_host_errors, vt_host_error_stage, vt_host_error_value);
+      at = put(out, at, cap, row, sizeof row);
+    }
+    if (&vt_host_enc_sessions) {
+      snprintf(row, sizeof row, "[video vt enc] %u %u %u %u %u %u",
+               __atomic_load_n(&vt_host_enc_sessions, __ATOMIC_RELAXED),
+               &vt_host_enc_frames_in ? __atomic_load_n(&vt_host_enc_frames_in, __ATOMIC_RELAXED) : 0u,
+               &vt_host_enc_frames_out ? __atomic_load_n(&vt_host_enc_frames_out, __ATOMIC_RELAXED) : 0u,
+               &vt_host_enc_lowlat_frames ? __atomic_load_n(&vt_host_enc_lowlat_frames, __ATOMIC_RELAXED) : 0u,
+               &vt_host_enc_errors ? __atomic_load_n(&vt_host_enc_errors, __ATOMIC_RELAXED) : 0u,
+               &vt_host_enc_dropped ? __atomic_load_n(&vt_host_enc_dropped, __ATOMIC_RELAXED) : 0u);
       at = put(out, at, cap, row, sizeof row);
     }
     // [video vt log]: the host's last 64 lines (VtHost.cpp, trace), oldest first.
