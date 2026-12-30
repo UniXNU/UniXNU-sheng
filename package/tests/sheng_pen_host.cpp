@@ -95,6 +95,86 @@ static void test_touch_pen_decode_and_tilt() {
     assert(shengPen::tilt(-650) == -30);
     assert(shengPen::tilt(-1500) == -70);
 
+    // Tunable decodeMin floor & raw rejected-frame peak energy telemetry.
+    assert(shengPen::defaultDecodeMin == 260);
+    assert(shengPen::decodeTrackThreshold(260) == 200);
+    assert(shengPen::decodeTrackThreshold(130) == 100);
+    assert(shengPen::decodeTrackThreshold(60) == 46);
+    assert(shengPen::decodeTrackThreshold(10) == 46);
+    assert(shengPen::decodeTrackThreshold(2000) == 769);
+
+    // Exact default (260/200/200) boundary check.
+    memset(payload, 0, sizeof(payload));
+    payload[shengPen::kindOffset] = shengPen::kind;
+    // Asymmetric short (259 = 59 + 141 + 59) vs long (340 = 80 + 180 + 80):
+    // short fails acquire (< 260) while long passes; BOTH raw energies must still be reported!
+    put_plane_short(p0, 19, 4, 59);
+    put_plane_short(p0, 20, 4, 141);
+    put_plane_short(p0, 21, 4, 59);
+    put_plane_long(p1, 29, 3, 80);
+    put_plane_long(p1, 30, 3, 180);
+    put_plane_long(p1, 31, 3, 80);
+    int rawShort = -1, rawLong = -1;
+    assert(!shengPen::decode(payload, sizeof(payload), false, pt, 260, &rawShort, &rawLong));
+    assert(rawShort == 259 && rawLong == 340);
+    // Same 259/340 frame decodes while tracking (259 >= 200) with default decodeMin=260.
+    assert(shengPen::decode(payload, sizeof(payload), true, pt, 260, &rawShort, &rawLong));
+    assert(rawShort == 259 && rawLong == 340 && pt.tipStrength == 259 && pt.tiltX == 0 && pt.tiltY == 0);
+    // Raise short by +1 (260) -> exact default acquire threshold passes.
+    put_plane_short(p0, 20, 4, 142);
+    assert(shengPen::decode(payload, sizeof(payload), false, pt, 260, &rawShort, &rawLong));
+    assert(rawShort == 260 && pt.tipStrength == 260);
+    // Ring at 199 fails default ring threshold (200), ring at 200 produces non-zero tilt.
+    put_plane_short(p2, 17, 4, 49);
+    put_plane_short(p2, 18, 4, 101);
+    put_plane_short(p2, 19, 4, 49); // 199
+    put_plane_long(p3, 30, 3, 50);
+    put_plane_long(p3, 31, 3, 100);
+    put_plane_long(p3, 32, 3, 50);  // 200
+    assert(shengPen::decode(payload, sizeof(payload), true, pt, 260, &rawShort, &rawLong));
+    assert(pt.tiltX == 0 && pt.tiltY == 0);
+    put_plane_short(p2, 18, 4, 102); // 200
+    assert(shengPen::decode(payload, sizeof(payload), true, pt, 260, &rawShort, &rawLong));
+    assert(pt.tiltX >= 12 && pt.tiltX <= 18 && pt.tiltY >= 55 && pt.tiltY <= 62);
+
+    // Weak signal unit (~180..350 tip & ~140 ring): rejected at default 260, decoded cleanly at decodeMin=130.
+    memset(payload, 0, sizeof(payload));
+    payload[shengPen::kindOffset] = shengPen::kind;
+    put_plane_short(p0, 19, 4, 40);
+    put_plane_short(p0, 20, 4, 110);
+    put_plane_short(p0, 21, 4, 40); // 190
+    put_plane_long(p1, 29, 3, 45);
+    put_plane_long(p1, 30, 3, 120);
+    put_plane_long(p1, 31, 3, 45);  // 210
+    put_plane_short(p2, 17, 4, 30);
+    put_plane_short(p2, 18, 4, 80);
+    put_plane_short(p2, 19, 4, 30); // 140
+    put_plane_long(p3, 30, 3, 30);
+    put_plane_long(p3, 31, 3, 80);
+    put_plane_long(p3, 32, 3, 30);  // 140
+    assert(!shengPen::decode(payload, sizeof(payload), false, pt, 260, &rawShort, &rawLong));
+    assert(rawShort == 190 && rawLong == 210);
+    assert(!shengPen::decode(payload, sizeof(payload), true, pt, 260, &rawShort, &rawLong));
+    assert(rawShort == 190 && rawLong == 210);
+    assert(shengPen::decode(payload, sizeof(payload), false, pt, 130, &rawShort, &rawLong));
+    assert(rawShort == 190 && rawLong == 210 && pt.tipStrength == 190);
+    assert(pt.x >= 15400 && pt.x <= 15580 && pt.y >= 9680 && pt.y <= 9840);
+    assert(pt.tiltX >= 12 && pt.tiltX <= 18 && pt.tiltY >= 55 && pt.tiltY <= 62);
+
+    // Sub-floor noise (< 130 acquire, < 100 track) is still rejected at decodeMin=130 while reporting raw energies.
+    memset(payload, 0, sizeof(payload));
+    payload[shengPen::kindOffset] = shengPen::kind;
+    put_plane_short(p0, 19, 4, 20);
+    put_plane_short(p0, 20, 4, 55);
+    put_plane_short(p0, 21, 4, 20); // 95
+    put_plane_long(p1, 29, 3, 25);
+    put_plane_long(p1, 30, 3, 65);
+    put_plane_long(p1, 31, 3, 25);  // 115
+    assert(!shengPen::decode(payload, sizeof(payload), false, pt, 130, &rawShort, &rawLong));
+    assert(rawShort == 95 && rawLong == 115);
+    assert(!shengPen::decode(payload, sizeof(payload), true, pt, 130, &rawShort, &rawLong));
+    assert(rawShort == 95 && rawLong == 115);
+
     printf("[PASS] test_touch_pen_decode_and_tilt\n");
 }
 

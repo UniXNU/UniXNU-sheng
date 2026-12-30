@@ -690,6 +690,7 @@ extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_pre_anchor_str __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_filt_min_mhz __attribute__((weak_import));
 extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_decode_min __attribute__((weak_import));
 extern volatile uint32_t native_touch_detect[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_filter[5] __attribute__((weak_import));
 extern uint32_t native_touch_pin_level(void) __attribute__((weak_import));
@@ -1019,6 +1020,8 @@ UNIXNU_PEN_SYSCTL(unixnu_pen_filt_min_mhz, sheng_pen_filt_min_mhz, 0u, 50000u,
                   "Stylus One-Euro filter min cutoff in mHz (0=off, 0..50000)");
 UNIXNU_PEN_SYSCTL(unixnu_pen_filt_beta, sheng_pen_filt_beta, 0u, 10000u,
                   "Stylus One-Euro filter velocity slope beta (0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_decode_min, sheng_pen_decode_min, 60u, 1000u,
+                  "Stylus 0x1d capacitive decode floor (60..1000, default 260)");
 #undef UNIXNU_PEN_SYSCTL
 
 static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
@@ -1707,7 +1710,7 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            native_touch_pin_level ? native_touch_pin_level() : 2u);
   }
   if (&sheng_pen_diag_format) {
-    char prow[320];
+    char prow[384];
     prow[0] = '\0';
     if (sheng_pen_diag_format(prow, sizeof prow) && prow[0]) {
       static const char f_pen[] BL_DC_STR = "[pen] %s\n";

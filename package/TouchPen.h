@@ -16,6 +16,9 @@ constexpr unsigned planeBytes = 480 * 2;
 constexpr int shortMax = 20319;
 constexpr int longMax = 30479;
 constexpr int pressureMax = 8191;
+constexpr int defaultDecodeMin = 260;
+constexpr int minDecodeMin = 60;
+constexpr int maxDecodeMin = 1000;
 constexpr unsigned inRange = 1, tip = 2, barrel = 4, secondBarrel = 8;
 constexpr uint64_t pressureTimeoutNs = 500000000ull;
 // Post-pen-lift palm rejection cooldown: suppress residual palm touches for
@@ -99,7 +102,10 @@ static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int thr
             }
         }
     }
-    if (!rawPeak) return false;
+    if (!rawPeak) {
+        if (energyOut) *energyOut = 0;
+        return false;
+    }
 
     unsigned adjacent = line == 0 ? 1 : line - 1;
     if (line + 1 < Lines && value(peak, line + 1) > value(peak, adjacent)) adjacent = line + 1;
@@ -123,9 +129,9 @@ static bool axis(const uint8_t *plane, const uint16_t (&centres)[Nodes], int thr
     const int right = peak + 1 < Nodes ?
         clamp(response(peak + 1) - background, 0, centre > 0 ? centre : 0) : 0;
     const int energy = centre + left + right;
+    if (energyOut) *energyOut = (centre > 0 && energy > 0) ? energy : 0;
     if (centre <= 0 || energy < threshold) return false;
     if ((peak == 0 || peak + 1 == Nodes) && centre < 650 && left + right < centre / 4) return false;
-    if (energyOut) *energyOut = energy;
 
     int offset = 0;
     if (peak && peak + 1 < Nodes) {
@@ -158,8 +164,19 @@ static inline int tilt(int delta)
     return delta < 0 ? -angle : angle;
 }
 
-static inline bool decode(const uint8_t *payload, size_t length, bool tracking, Point &point)
+static inline int decodeTrackThreshold(int decodeMin)
 {
+    const int acq = clamp(decodeMin, minDecodeMin, maxDecodeMin);
+    const int track = (acq * 10) / 13;
+    return track < 45 ? 45 : track;
+}
+
+static inline bool decode(const uint8_t *payload, size_t length, bool tracking, Point &point,
+                          int decodeMin = defaultDecodeMin,
+                          int *rawShortOut = nullptr, int *rawLongOut = nullptr)
+{
+    if (rawShortOut) *rawShortOut = 0;
+    if (rawLongOut) *rawLongOut = 0;
     if (length < planeOffset + 4 * planeBytes || payload[kindOffset] != kind) return false;
     constexpr uint16_t shortCentres[] = {
         26,78,130,182,234,286,338,390,442,494,546,598,650,702,754,806,
@@ -174,17 +191,22 @@ static inline bool decode(const uint8_t *payload, size_t length, bool tracking, 
         2873,2923,2973,3023
     };
     const uint8_t *planes = payload + planeOffset;
-    int shortAxis, longAxis;
+    int shortAxis = 0, longAxis = 0;
     int shortEnergy = 0, longEnergy = 0;
-    const int signalThreshold = tracking ? 200 : 260;
-    if (!axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis, &shortEnergy) ||
-        !axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis, &longEnergy)) return false;
+    const int acquireThresh = clamp(decodeMin, minDecodeMin, maxDecodeMin);
+    const int trackThresh = decodeTrackThreshold(acquireThresh);
+    const int signalThreshold = tracking ? trackThresh : acquireThresh;
+    const bool shortOk = axis<40,12,false>(planes, shortCentres, signalThreshold, shortAxis, &shortEnergy);
+    const bool longOk = axis<60,8,true>(planes + planeBytes, longCentres, signalThreshold, longAxis, &longEnergy);
+    if (rawShortOut) *rawShortOut = shortEnergy;
+    if (rawLongOut) *rawLongOut = longEnergy;
+    if (!shortOk || !longOk) return false;
 
     const int tipStrength = shortEnergy < longEnergy ? shortEnergy : longEnergy;
     point = {clamp(longAxis, 0, longMax), shortMax - clamp(shortAxis, 0, shortMax), 0, 0, tipStrength};
-    int ringShort, ringLong;
-    if (axis<40,12,false>(planes + 2 * planeBytes, shortCentres, 200, ringShort) &&
-        axis<60,8,true>(planes + 3 * planeBytes, longCentres, 200, ringLong)) {
+    int ringShort = 0, ringLong = 0;
+    if (axis<40,12,false>(planes + 2 * planeBytes, shortCentres, trackThresh, ringShort) &&
+        axis<60,8,true>(planes + 3 * planeBytes, longCentres, trackThresh, ringLong)) {
         const int dx = ringLong - longAxis, dy = shortAxis - ringShort;
         if (dx >= -1500 && dx <= 1500 && dy >= -1500 && dy <= 1500) {
             point.tiltX = tilt(dx);
