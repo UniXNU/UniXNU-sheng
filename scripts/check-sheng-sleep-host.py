@@ -49,8 +49,9 @@ constexpr uint32_t kIOMapAnywhere = 0;
 constexpr uint32_t kIOMapInhibitCache = 0;
 static inline void IOLog(const char *, ...) {}
 static inline void IOSleep(unsigned) {}
+static inline void *IOMallocData(size_t) { return nullptr; }
 ''',
-    'IOKit/IOMemoryDescriptor.h': '#pragma once\nclass IOMemoryMap { public: uintptr_t getVirtualAddress() const { return 0; } };\n',
+    'IOKit/IOMemoryDescriptor.h': '#pragma once\nclass IOMemoryMap { public: uintptr_t getVirtualAddress() const { return 0; } void release() {} };\n',
     'IOKit/IODeviceMemory.h': r'''
 #pragma once
 #include <IOKit/IOMemoryDescriptor.h>
@@ -308,9 +309,19 @@ with tempfile.TemporaryDirectory() as tmp:
         dst = mock_inc / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_text(content)
+    (mock_inc / 'IOKit' / 'IOLocks.h').write_text(
+        '#pragma once\n'
+        'struct IOLock { int unused; };\n'
+        'static inline IOLock *IOLockAlloc(void) { return nullptr; }\n'
+        'static inline void IOLockFree(IOLock *) {}\n'
+        'static inline void IOLockLock(IOLock *) {}\n'
+        'static inline void IOLockUnlock(IOLock *) {}\n'
+    )
     sanitized = (sleep_src
                  .replace('__asm__ volatile("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
-                 .replace('__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));', 'hz = 19200000ull;'))
+                 .replace('__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));', 'hz = 19200000ull;')
+                 .replace('__asm__ volatile("mrs %0, cntpct_el0\\n\\tmrs %1, cntfrq_el0" : "=r"(nowTicks), "=r"(freqHz));',
+                          'nowTicks = 0ull; freqHz = 19200000ull;'))
     (tmp_path / 'ShengSleep_host.cpp').write_text(sanitized)
     driver = tmp_path / 'sheng_sleep_integration_host.cpp'
     driver.write_text(INTEGRATION_DRIVER)
@@ -323,14 +334,40 @@ uint32_t sheng_display_standby_wake_gen(void) { return gStrongFakeWakeGen; }
 }
 ''')
     exe = tmp_path / 'sheng-sleep-integration-host'
+    rpmh_obj = tmp_path / 'QcomRpmh.o'
+    subprocess.run(['cc', '-std=c11', '-c', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-I', str(PACKAGE),
+                    str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_obj)], check=True)
+    weak_syms = [
+        '_armcpu_core_midr', '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
+        '_armcpu_sleep_deep', '_armcpu_sleep_deep_gicd', '_armcpu_sleep_wake_after_control',
+        '_qcom_pmgr_boot_init', '_qcom_pmgr_platform_sleep_enter', '_qcom_pmgr_platform_sleep_exit',
+        '_qcom_pmgr_sleep_prepare', '_qcom_pmgr_sleep_restore',
+    ]
+    weak_flags = [f'-Wl,-U,{sym}' for sym in weak_syms]
     subprocess.run(['c++', '-std=c++17', '-DXNU_TARGET_OS_OSX=1', '-Wall', '-Wextra', '-Werror',
                     '-Wno-unused-function', '-Wno-unused-variable', '-O1', '-g',
                     '-fsanitize=address,undefined', '-I', str(tmp_path), '-I', str(mock_inc),
-                    '-I', str(PACKAGE), str(driver), str(strong_wake), '-o', str(exe)], check=True)
+                    '-I', str(PACKAGE), str(driver), str(strong_wake), str(rpmh_obj),
+                    *weak_flags, '-o', str(exe)], check=True)
     res = subprocess.run([str(exe)], capture_output=True, text=True)
     sys.stderr.write(res.stderr)
     if res.returncode != 0:
         raise SystemExit('FAIL: sheng sleep integration host tests')
     print(res.stdout.strip())
+
+    # Standalone C11 check for QcomSleepStats + QcomRpmh helpers
+    stats_exe = tmp_path / 'qcom_sleep_stats_host'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                    '-I', str(PACKAGE),
+                    str(PACKAGE / 'QcomRpmh.c'),
+                    str(PACKAGE / 'tests' / 'qcom_sleep_stats_host.c'),
+                    '-o', str(stats_exe)], check=True)
+    sres = subprocess.run([str(stats_exe)], capture_output=True, text=True)
+    sys.stderr.write(sres.stderr)
+    if sres.returncode != 0:
+        raise SystemExit('FAIL: qcom_sleep_stats_host tests')
+    print(sres.stdout.strip())
 
 print('PASS: sheng sleep host tests')

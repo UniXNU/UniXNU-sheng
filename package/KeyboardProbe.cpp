@@ -101,8 +101,8 @@ namespace {
 // __TEXT (libkern/os/log.c resolve_dso), and a format placed in __DATA_CONST reached the message buffer alone, so `log show` had no
 // line of this driver (scripts/check-log-formats.py).
 
-constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;
-constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;
+constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL;
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
 // gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.
 constexpr uint32_t kVote = 0x52010, kVoteBits = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5);
 constexpr uint32_t kHalts[] = {0x233d4, 0x233d0, 0x233cc, 0x23004, 0x1e13c};
@@ -299,41 +299,12 @@ bool setupPins() {
 
 // The two supplies: one request per register of a rail (mode 7 HPM, voltage in mV, enable), as the RPMh regulator driver sends them.
 bool setupRails() {
-    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
-    if (!copy.bytes) return fail(2, -12);
-    Region db, rsc;
-    if (!mapRegion(kCmdDb, kCmdDbSize, db) || !mapRegion(kRsc, 0x10000, rsc)) return fail(2, -12);
-    for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd32(db.va, i); memcpy(copy.bytes + i, &w, 4);}
+    if (!qcom_pmgr_vrm_vote) return fail(2, -12);
     const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};
-    QcomRpmhResource res[2];
-    for (unsigned i = 0; i < 2; ++i) if (qcom_cmd_db_find(copy.bytes, kCmdDbSize, rails[i].name, &res[i])) return fail(2, 0x100 + (int32_t)i);
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
-    AppsSmmuLock tcsOwner;
-    if (!tcsOwner.ready()) return fail(2, -16);
-    auto send = [&](const uint32_t *addresses, const uint32_t *values, unsigned count) {
-        QcomRpmhWrite writes[24];
-        for (unsigned wait = 0; wait < 2500u; ++wait) {
-            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
-            const uint32_t en = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.cmd_enable);
-            if ((st & 1u) && en == 0u) break;
-            IODelay(10);
-        }
-        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addresses, values, count, writes, 24);
-        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
-        const uint32_t irqBit = 1u << kTcs;
-        for (unsigned wait = 0; wait < 2500u; ++wait) {
-            const uint32_t ist = rd32(rsc.va, kRscTcs + layout.irq_status);
-            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
-            if ((ist & irqBit) && (st & 1u)) break;
-            IODelay(10);
-        }
-        const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 24);
-        for (unsigned i = 0; i < m; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
-    };
     for (unsigned i = 0; i < 2; ++i) {
-        const uint32_t addrs[3] = {res[i].address + 8, res[i].address, res[i].address + 4};
-        const uint32_t vals[3] = {7u, rails[i].millivolts, 1u};
-        send(addrs, vals, 3);
+        if (qcom_pmgr_vrm_vote(rails[i].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */, rails[i].millivolts, 7u, 1, 0) != 0) {
+            return fail(2, 0x100 + (int32_t)i);
+        }
     }
     return true;
 }
