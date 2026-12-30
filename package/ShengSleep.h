@@ -156,6 +156,104 @@ static inline int sheng_sleep_should_request_user_active(
     return 0;
 }
 
+// Constants matching ShengBattmgr.h (verified by static_assert in ShengBattery.cpp).
+#define SHENG_SLEEP_PWR_SAME         0
+#define SHENG_SLEEP_PWR_CONNECTED    1
+#define SHENG_SLEEP_PWR_DISCONNECTED 2
+
+// Suppress spurious empty-port USB/UCSI power-change wake requests during system sleep
+// (clean-room SM8550 analog of empty Type-C DRP role toggling).
+// - Awake: never suppress; clear any deferred attach marker.
+// - Sleeping + BmPowerConnected (1) with empty UCSI port (ucsi_disconnected=1): suppress
+//   immediately and record *suppressed_attach_io = 1 so a subsequent UCSI attach confirmation
+//   (handling battmgr-before-UCSI lag) can still replay VBUS/AC/wake if a real cable attached.
+// - Sleeping + BmPowerDisconnected (2): suppress if closing a previously suppressed empty-port
+//   attach glitch (*suppressed_attach_io != 0) or if !wake_on_ac; preserve a genuine physical
+//   unplug wake when wake_on_ac=1 (where UCSI naturally reads disconnected).
+static inline int sheng_sleep_should_suppress_usb_wake(
+    int power_change,
+    int system_sleeping,
+    int ucsi_disconnected,
+    int wake_on_ac,
+    int *suppressed_attach_io)
+{
+    if (!system_sleeping) {
+        if (suppressed_attach_io) *suppressed_attach_io = 0;
+        return 0;
+    }
+    if (power_change == SHENG_SLEEP_PWR_CONNECTED) {
+        if (ucsi_disconnected) {
+            // Always record glitch/pending attach even if wake_on_ac==0 now, so a matching
+            // phantom DISCONNECTED edge is still suppressed if wake_on_ac flips mid-sleep.
+            if (suppressed_attach_io) *suppressed_attach_io = 1;
+            return 1;
+        }
+        if (suppressed_attach_io) *suppressed_attach_io = 0;
+        return !wake_on_ac ? 1 : 0;
+    }
+    if (power_change == SHENG_SLEEP_PWR_DISCONNECTED) {
+        const int was_glitch = (suppressed_attach_io && *suppressed_attach_io) ? 1 : 0;
+        if (suppressed_attach_io) *suppressed_attach_io = 0;
+        if (was_glitch || !wake_on_ac) return 1;
+        return 0;
+    }
+    return 0;
+}
+
+// Recover a genuine physical plug-in whose battmgr notification arrived ahead of UCSI:
+// returns 1 once when UCSI confirms bit 19 == 1 while still sleeping and battmgr sees external power.
+// Caller replays AC/VBUS/thermal state unconditionally on return 1, and gates requestUserActive on wake_on_ac.
+static inline int sheng_sleep_ucsi_confirm_deferred_attach(
+    int *suppressed_attach_io,
+    int system_sleeping,
+    int last_external,
+    int ucsi_connected)
+{
+    if (!suppressed_attach_io || !*suppressed_attach_io) return 0;
+    if (!system_sleeping || last_external != 1) {
+        *suppressed_attach_io = 0;
+        return 0;
+    }
+    if (!ucsi_connected) return 0;
+    *suppressed_attach_io = 0;
+    return 1;
+}
+
+static inline int sheng_sleep_ucsi_confirm_deferred_wake(
+    int *suppressed_attach_io,
+    int system_sleeping,
+    int last_external,
+    int ucsi_connected,
+    int wake_on_ac)
+{
+    return sheng_sleep_ucsi_confirm_deferred_attach(
+               suppressed_attach_io, system_sleeping, last_external, ucsi_connected) &&
+           wake_on_ac ? 1 : 0;
+}
+
+// SM8550 VideoProbe MM1 BCM TCS command encoding (mainline Linux bcm-voter.c / tcs.h):
+// Active enable: commit=1 (bit 30), valid=1 (bit 29), enable_mask=1 -> 0x60000001u.
+// Sleep zero-vote: commit=1 (bit 30), valid=0 (bit 29 MUST be 0), vote=0 -> 0x40000000u.
+static inline uint32_t sheng_video_mm1_bcm_cmd(int enable)
+{
+    return enable ? ((1u << 30) | (1u << 29) | 1u) : (1u << 30);
+}
+
+// Quiesce bitmask recorded into sheng_sleep_quiesce_mask on kIOMessageSystemWillSleep.
+// SHENG_SLEEP_Q_VIDEO, SHENG_SLEEP_Q_ALS, and SHENG_SLEEP_Q_USB reflect confirmed quiesce
+// return > 0; legacy void board hooks (AUDIO..DISPLAY) record that the hook was invoked.
+#define SHENG_SLEEP_Q_AUDIO   (1u << 0)
+#define SHENG_SLEEP_Q_BT      (1u << 1)
+#define SHENG_SLEEP_Q_GPU     (1u << 2)
+#define SHENG_SLEEP_Q_CPUFREQ (1u << 3)
+#define SHENG_SLEEP_Q_AWDL    (1u << 4)
+#define SHENG_SLEEP_Q_WIFI    (1u << 5)
+#define SHENG_SLEEP_Q_DP      (1u << 6)
+#define SHENG_SLEEP_Q_DISPLAY (1u << 7)
+#define SHENG_SLEEP_Q_VIDEO   (1u << 8)
+#define SHENG_SLEEP_Q_ALS     (1u << 9)
+#define SHENG_SLEEP_Q_USB     (1u << 10)
+
 // Decide whether prepare() must keep the lid armed level-high and preserve pending lid status.
 static inline int sheng_sleep_pending_open_wake(
     uint32_t active_sleep_gen,

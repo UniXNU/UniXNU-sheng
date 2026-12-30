@@ -4,8 +4,9 @@
  * as a threaded interrupt, the deferred work (autosuspend and the system error recovery), the clocks and power domains through
  * Sm8550VideoCc, the RPMh votes, and the firmware through the peripheral authentication service (PAS 9) from the Data addon.
  *
- * RPMh: on the first power-on MMCX and MXC are voted to nominal and the MM1 bus clock enabled; the votes are never lowered (one
- * fixed operating point, MVS0 at 1332 MHz, the core at 444 MHz). Nothing else is voted. */
+ * RPMh: on the first power-on MMCX and MXC are voted to nominal (and never lowered, shared display/VPU safety) and the MM1 bus clock
+ * is enabled (0x60000001u); during system sleep when VPU is powered off, MM1 is dropped to zero-vote (0x40000000u, commit=1, valid=0)
+ * and re-voted on the next power-on (one fixed operating point, MVS0 at 1332 MHz, the core at 444 MHz). */
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,6 +21,7 @@ extern "C" {
 #include "QcomRpmh.h"
 #include "QcomScm.h"
 #include "ShengScm.h"
+#include "ShengSleep.h"
 #include "Sm8550AppsSmmu.h"
 #include "Sm8550VideoCc.h"
 #include "ArmSmmu4KLive.h"
@@ -30,10 +32,13 @@ void sheng_fw_close(void *handle);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern volatile int native_gpu_addon_stage;
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile uint32_t sheng_usb_sleep_quiescing __attribute__((weak_import));
 /* [0] stage (negative: the step that failed), [1] its error, [2] bank | asid << 8 | output bits << 24, [3] interrupts, [4] thread
  * passes, [5] core state, [6] last system error, [7] recoveries, [8] suspends, [9] resumes, [10] firmware load result, [11] videocc
  * failed step | value << 8, [12] SCM x0 of the last failed call, [13] its x1, [14] RPMh resources found (bit 0 mmcx, 1 mxc, 2 MM1),
- * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers. native_video_text: the firmware's image version. */
+ * [15] the last table status, [16] bytes mapped / 4 KiB, [17] live buffers, [18] sleep quiesce state (bit 0 MM1 active, bit 1 sleep
+ * quiesced, bits 8..23 quiesce count, bits 24..31 MM1 RPMh error count). native_video_text: the firmware's image version. */
 volatile int32_t native_video_stats[24];
 char native_video_text[128];
 /* The last buffer the VPU could not be given: [0] how many, [1] its bytes / 4 KiB, [2] the step (1 the memory, 2 wiring it, 3 its
@@ -154,7 +159,9 @@ struct Video {
     struct qcom_iris_mmu mmu;
     TablePages tables;
     QcomIrisBuffer uc;
-    bool voted, ready, initSignalled;
+    bool voted, mm1Active, mm1DisableConfirmed, ready, initSignalled, initializing;
+    uint32_t mm1Addr;
+    QcomRscLayout rscLayout;
     IOSimpleLock *irqLock;
     unsigned irqDepth;
     volatile uint32_t irqPending;
@@ -218,43 +225,154 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
 bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
 constexpr uint32_t kSvcBoot = 0x01, kBootSetRemoteState = 0x0a, kSvcMp = 0x0c, kMpVideoVar = 0x08;
 
-// ---- RPMh: MMCX and MXC at nominal, MM1 enabled; raised once, never lowered ----
+// ---- RPMh: MMCX and MXC raised once and never lowered (shared display/VPU safety on SM8550);
+// MM1 bus clock is enabled on active power-on (0x60000001u) and dropped to zero-vote (0x40000000u,
+// commit=1, valid=0) during system sleep when VPU is autosuspended, then re-voted on next power-on. ----
+bool tcsCompleteLocked(unsigned cmdCount)
+{
+    const uint32_t tcsBit = 1u << kOwnedTcs;
+    if (rd(v.rsc, kRscTcs + v.rscLayout.irq_status) & tcsBit) return true;
+    const uint32_t base = v.rscLayout.tcs_stride * kOwnedTcs;
+    if (!(rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u)) return false;
+    const uint32_t cmdStatusOff = v.rscLayout.cmd_data + 4u;
+    for (unsigned c = 0; c < cmdCount; ++c) {
+        const uint32_t cmdBase = base + v.rscLayout.cmd_stride * c;
+        if (!(rd(v.rsc, kRscTcs + cmdBase + cmdStatusOff) & (1u << 16))) return false;
+    }
+    return cmdCount > 0u;
+}
+
+enum RpmhSendRc { kRpmhPreFail = 0, kRpmhOk = 1, kRpmhTimeout = 2 };
+
+RpmhSendRc sendOneRpmhLocked(uint32_t address, uint32_t value)
+{
+    if (!v.rsc.va) return kRpmhPreFail;
+    const uint32_t base = v.rscLayout.tcs_stride * kOwnedTcs;
+    bool idle = false;
+    for (unsigned t = 0; t < 50u; ++t) {
+        if (rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u) { idle = true; break; }
+        IODelay(100);
+    }
+    if (!idle) return kRpmhPreFail;
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&v.rscLayout, kOwnedTcs, &address, &value, 1, writes, 16);
+    if (!n || n > 16u) return kRpmhPreFail;
+    for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
+    barrier();
+    IODelay(10);
+    bool done = false;
+    for (unsigned t = 0; t < 20u; ++t) {
+        if (tcsCompleteLocked(1u)) { done = true; break; }
+        IODelay(50);
+    }
+    for (unsigned t = 0; !done && t < 20u; ++t) {
+        if (tcsCompleteLocked(1u)) { done = true; break; }
+        IOSleep(1);
+    }
+    if (done || (rd(v.rsc, kRscTcs + base + v.rscLayout.status) & 1u)) {
+        const unsigned m = qcom_rpmh_finish(&v.rscLayout, kOwnedTcs, writes, 16);
+        if (m && m <= 16u) {
+            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
+            barrier();
+        }
+    }
+    return done ? kRpmhOk : kRpmhTimeout;
+}
+
+bool setMm1Vote(bool enable)
+{
+    if (!v.rsc.va || !v.mm1Addr) return false;
+    if (enable && v.mm1Active) return true;
+    if (!enable && !v.mm1Active && v.mm1DisableConfirmed) return true;
+    AppsSmmuLock guard;
+    if (!guard.ready()) return false;
+    // Re-check USB sleep quiesce state strictly inside AppsSmmuLock on BOTH enable and disable
+    // paths so VideoProbe never touches shared APSS TCS 2 while USB rails are sleep-quiesced.
+    if (&sheng_usb_sleep_quiescing != nullptr &&
+        __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    const uint32_t val = sheng_video_mm1_bcm_cmd(enable ? 1 : 0);
+    const RpmhSendRc rc = sendOneRpmhLocked(v.mm1Addr, val);
+    if (rc != kRpmhOk) {
+        const uint32_t cur = (uint32_t)native_video_stats[18];
+        const uint32_t errs = ((cur >> 24) + 1u) & 0xffu;
+        uint32_t next = (cur & 0x00ffffffu) | (errs << 24);
+        // On any post-trigger timeout (enable OR disable), hardware MM1 state is indeterminate:
+        // mark mm1Active=false (so next powerOnController() re-votes MM1 active) AND
+        // mm1DisableConfirmed=false (clearing bits 0..1 so next sleep retries zero-vote).
+        if (rc == kRpmhTimeout) {
+            v.mm1Active = false;
+            v.mm1DisableConfirmed = false;
+            next &= ~3u;
+        }
+        native_video_stats[18] = (int32_t)next;
+        IOLog("sheng video: mm1 %s vote failed (rc=%d)\n", enable ? "active" : "sleep", (int)rc);
+        return false;
+    }
+    v.mm1Active = enable;
+    v.mm1DisableConfirmed = !enable;
+    const uint32_t cur = (uint32_t)native_video_stats[18];
+    if (enable) {
+        native_video_stats[18] = (int32_t)((cur | 1u) & ~2u);
+    } else {
+        const uint32_t cnt = (((cur >> 8) & 0xffffu) + 1u) & 0xffffu;
+        native_video_stats[18] = (int32_t)((cur & 0xff000000u) | (cnt << 8) | 2u);
+    }
+    return true;
+}
+
 bool vote()
 {
-    if (v.voted) return true;
+    if (v.voted) return v.mm1Active ? true : setMm1Vote(true);
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     Window dbw = {};
     bool ok = db && mapWindow(dbw, kCmdDb, kCmdDbSize) && (v.rsc.va || mapWindow(v.rsc, kRsc, 0x10000));
     if (ok) {
         for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4);}
-        const QcomRscLayout layout = qcom_rsc_layout(rd(v.rsc, 0));
+        v.rscLayout = qcom_rsc_layout(rd(v.rsc, 0));
         QcomRpmhResource mmcx, mxc, mm1;
         uint32_t mmcxLevel = 0, mxcLevel = 0;
         if (!qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) && !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLevel))
             native_video_stats[14] |= 1;
         if (!qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) && !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLevel))
             native_video_stats[14] |= 2;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
+        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) {
+            v.mm1Addr = mm1.address;
+            native_video_stats[14] |= 4;
+        }
         ok = native_video_stats[14] == 7;
         AppsSmmuLock guard;
-        auto send = [&](uint32_t address, uint32_t value) {
-            QcomRpmhWrite writes[16];
-            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
-            for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            IOSleep(2);
-            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
-            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-        };
+        if (!guard.ready()) ok = false;
+        if (ok && &sheng_usb_sleep_quiescing != nullptr &&
+            __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) != 0u) {
+            ok = false;
+        }
         if (ok) {
-            send(mxc.address, mxcLevel);
-            send(mmcx.address, mmcxLevel);
-            // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
-            send(mm1.address, 1u << 30 | 1u << 29 | 1u);
+            const bool railsOk = (sendOneRpmhLocked(mxc.address, mxcLevel) == kRpmhOk) &&
+                                 (sendOneRpmhLocked(mmcx.address, mmcxLevel) == kRpmhOk);
+            if (railsOk) {
+                v.voted = true;
+                const RpmhSendRc mm1Rc = sendOneRpmhLocked(mm1.address, sheng_video_mm1_bcm_cmd(1));
+                ok = (mm1Rc == kRpmhOk);
+                if (ok) {
+                    v.mm1Active = true;
+                    v.mm1DisableConfirmed = false;
+                    native_video_stats[18] = (int32_t)(((uint32_t)native_video_stats[18] | 1u) & ~2u);
+                } else {
+                    v.mm1Active = false;
+                    v.mm1DisableConfirmed = false;
+                    const uint32_t cur = (uint32_t)native_video_stats[18];
+                    const uint32_t errs = ((cur >> 24) + 1u) & 0xffu;
+                    native_video_stats[18] = (int32_t)(((cur & 0x00ffffffu) & ~3u) | (errs << 24));
+                }
+            } else {
+                ok = false;
+            }
         }
     }
     unmap(dbw);
     if (db) IOFreeData(db, kCmdDbSize);
-    v.voted = ok;
     return ok;
 }
 
@@ -382,7 +500,9 @@ bool waitInit(void *, unsigned ms)
 {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    v.initializing = true;
     while (!v.initSignalled && mach_absolute_time() < deadline) IOLockSleepDeadline(v.lock, &v.initSignalled, deadline, THREAD_UNINT);
+    v.initializing = false;
     const bool signalled = v.initSignalled;
     v.initSignalled = false;
     return signalled;
@@ -458,6 +578,18 @@ void workThread(void *, wait_result_t)
             const bool was = v.core.suspended;
             qcom_iris_core_autosuspend(&v.core);
             if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
+        }
+        // If delayed autosuspend finishes (or an earlier pre-trigger MM1 drop retried) while
+        // system sleep is active and before USB has begun quiescing shared APSS RSC TCS 2,
+        // drop MM1 as well (re-checked atomically under AppsSmmuLock inside setMm1Vote).
+        if (!v.initializing && v.voted && !v.core.powered &&
+            (v.core.suspended || v.core.state == QcomIrisCoreDeinit) &&
+            !v.mm1DisableConfirmed &&
+            (&sheng_system_sleeping != nullptr &&
+             __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) &&
+            (&sheng_usb_sleep_quiescing == nullptr ||
+             __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE) == 0u)) {
+            (void)setMm1Vote(false);
         }
         note();
         uint64_t next = UINT64_MAX;
@@ -673,6 +805,38 @@ bool start()
     return true;
 }
 }  // namespace
+
+extern "C" int sheng_video_sleep_quiesce(void)
+{
+    if (!QcomIrisDeviceReady() || !v.lock) return 0;
+    int quiesced = 0;
+    IOLockLock(v.lock);
+    if (v.initializing) {
+        note();
+        IOLockUnlock(v.lock);
+        return 0;
+    }
+    v.suspendAt = 0;
+    // If VPU is already idle (usage == 0) inside the QCOM_IRIS_AUTOSUSPEND_MS hysteresis window,
+    // expire last_busy_ms so qcom_iris_core_autosuspend() suspends immediately instead of
+    // leaving VPU + MM1 powered during sleep.
+    if (v.core.usage == 0u && v.core.powered && !v.core.suspended) {
+        v.core.last_busy_ms = 0u;
+    }
+    const bool was = v.core.suspended;
+    qcom_iris_core_autosuspend(&v.core);
+    if (!was && v.core.suspended) native_video_stats[8] = native_video_stats[8] + 1;
+    // Guard against QcomIrisCoreError where suspended=true while powered=true: only drop MM1
+    // once VPU hardware is confirmed powered off (suspended or deinit after failed boot).
+    if (v.voted && !v.core.powered && (v.core.suspended || v.core.state == QcomIrisCoreDeinit)) {
+        if (v.mm1DisableConfirmed || setMm1Vote(false)) {
+            quiesced = 1;
+        }
+    }
+    note();
+    IOLockUnlock(v.lock);
+    return quiesced;
+}
 
 extern "C" void qcom_iris_video_publish(void) __attribute__((weak_import));
 extern "C" void sheng_video_probe(void)

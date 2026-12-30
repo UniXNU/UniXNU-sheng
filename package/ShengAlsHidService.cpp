@@ -20,12 +20,16 @@
 #include "ShengAlsHidCore.h"
 
 // [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved (kept free for True Tone)
 extern "C" {
 volatile int32_t native_als_hid_stats[8];
+// Separate sleep-suppression counter (avoids colliding with native_als_hid_stats[7]).
+volatile uint32_t native_als_hid_sleep_suppressed;
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
 class ShengAlsHidService;
+static IOSimpleLock *volatile gAlsHidLock = nullptr;
 static ShengAlsHidService *volatile gAlsHidService = nullptr;
 
 class ShengAlsHidService : public IOHIDEventService {
@@ -43,6 +47,7 @@ class ShengAlsHidService : public IOHIDEventService {
     uint32_t lastLux = 0u;
     bool pendingValid = false;
     bool hasSample = false;
+    bool stopping = false;
 
     static uint64_t nowMs() {
         uint64_t ns = 0;
@@ -69,23 +74,48 @@ class ShengAlsHidService : public IOHIDEventService {
         if (self) self->flushPending();
     }
 
+    static uint32_t sleepingFlag() {
+        return (&sheng_system_sleeping != nullptr)
+                   ? __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)
+                   : 0u;
+    }
+
     void flushPending() {
         if (!stateLock) return;
         uint32_t mlux = 0u;
         bool valid = false;
+        bool suppressed = false;
         IOLockLock(stateLock);
-        if (pendingValid) {
+        if (stopping) {
+            pendingValid = false;
+        } else if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            suppressed = pendingValid;
+            pendingValid = false;
+        } else if (pendingValid) {
             mlux = pendingMlux;
             pendingValid = false;
             valid = true;
         }
         IOLockUnlock(stateLock);
+        if (suppressed) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
         if (!valid) return;
 
         const uint32_t lux = sheng_als_mlux_to_lux(mlux);
         const uint64_t ms = nowMs();
         bool emit = false;
         IOLockLock(stateLock);
+        if (stopping) {
+            IOLockUnlock(stateLock);
+            return;
+        }
+        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            IOLockUnlock(stateLock);
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
         lastLux = lux;
         hasSample = true;
         emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
@@ -94,14 +124,103 @@ class ShengAlsHidService : public IOHIDEventService {
         native_als_hid_stats[5] = static_cast<int32_t>(lux);
         if (!emit) return;
 
+        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            return;
+        }
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
         IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
             mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
         if (event) {
-            dispatchEvent(event, 0u);
+            if (sheng_als_hid_should_dispatch(sleepingFlag())) {
+                dispatchEvent(event, 0u);
+                native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
+            } else {
+                __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+            }
             event->release();
-            native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
         }
+    }
+
+    static IOReturn armTimerAction(OSObject *owner, void *, void *, void *, void *) {
+        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
+        if (!self || !self->stateLock) return kIOReturnSuccess;
+        IOTimerEventSource *timer = nullptr;
+        bool shouldArm = false;
+        IOLockLock(self->stateLock);
+        if (!self->stopping && self->dispatchTimer && self->pendingValid &&
+            sheng_als_hid_should_dispatch(sleepingFlag())) {
+            timer = self->dispatchTimer;
+            shouldArm = true;
+        }
+        IOLockUnlock(self->stateLock);
+        if (shouldArm && timer) timer->setTimeoutUS(1);
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn quiesceAction(OSObject *owner, void *arg0, void *, void *, void *) {
+        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
+        int *rcOut = static_cast<int *>(arg0);
+        if (!self || !self->stateLock) {
+            if (rcOut) *rcOut = 0;
+            return kIOReturnSuccess;
+        }
+        IOTimerEventSource *timer = nullptr;
+        bool hadPending = false;
+        bool active = false;
+        IOLockLock(self->stateLock);
+        active = !self->stopping;
+        hadPending = self->pendingValid;
+        self->pendingValid = false;
+        timer = self->dispatchTimer;
+        if (timer) timer->retain();
+        IOLockUnlock(self->stateLock);
+        if (timer) {
+            timer->cancelTimeout();
+            timer->release();
+        }
+        if (hadPending) {
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, 1u, __ATOMIC_RELAXED);
+        }
+        if (rcOut) *rcOut = active ? 1 : 0;
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn stopAction(OSObject *owner, void *, void *, void *, void *) {
+        ShengAlsHidService *self = OSDynamicCast(ShengAlsHidService, owner);
+        if (!self) return kIOReturnSuccess;
+        IOTimerEventSource *timer = nullptr;
+        if (self->stateLock) {
+            IOLockLock(self->stateLock);
+            self->stopping = true;
+            self->pendingValid = false;
+            timer = self->dispatchTimer;
+            self->dispatchTimer = nullptr;
+            IOLockUnlock(self->stateLock);
+        } else {
+            timer = self->dispatchTimer;
+            self->dispatchTimer = nullptr;
+        }
+        if (timer) {
+            timer->cancelTimeout();
+            if (self->workLoop) self->workLoop->removeEventSource(timer);
+            timer->release();
+        }
+        return kIOReturnSuccess;
+    }
+
+    void unregisterGlobal() {
+        IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
+        ShengAlsHidService *dropped = nullptr;
+        if (lk) {
+            IOSimpleLockLock(lk);
+            if (__atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED) == this) {
+                __atomic_store_n(&gAlsHidService, nullptr, __ATOMIC_RELEASE);
+                dropped = this;
+            }
+            IOSimpleLockUnlock(lk);
+        }
+        if (dropped) dropped->release();
     }
 
 public:
@@ -136,32 +255,45 @@ public:
         setProperty("ALSSensorType", 0ULL, 32);
         publishContainerID();
 
+        IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
+        if (!lk) {
+            IOSimpleLock *fresh = IOSimpleLockAlloc();
+            if (!fresh) return false;
+            IOSimpleLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gAlsHidLock, &expected, fresh, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOSimpleLockFree(fresh);
+                lk = expected;
+            } else {
+                lk = fresh;
+            }
+        }
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
+        ShengAlsHidService *prev = nullptr;
+        IOSimpleLockLock(lk);
+        prev = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED);
+        this->retain();
         __atomic_store_n(&gAlsHidService, this, __ATOMIC_RELEASE);
+        IOSimpleLockUnlock(lk);
+        if (prev) prev->release();
         native_als_hid_stats[0] = 1;
         return true;
     }
 
     void handleStop(IOService *provider) override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        unregisterGlobal();
         native_als_hid_stats[0] = 0;
-        if (dispatchTimer) {
-            dispatchTimer->cancelTimeout();
-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
-            OSSafeReleaseNULL(dispatchTimer);
+        if (workLoop) {
+            workLoop->runAction(&ShengAlsHidService::stopAction, this);
+        } else {
+            stopAction(this, nullptr, nullptr, nullptr, nullptr);
         }
         IOHIDEventService::handleStop(provider);
     }
 
     void free() override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        if (dispatchTimer) {
-            dispatchTimer->cancelTimeout();
-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
-            OSSafeReleaseNULL(dispatchTimer);
-        }
+        unregisterGlobal();
+        stopAction(this, nullptr, nullptr, nullptr, nullptr);
         OSSafeReleaseNULL(transportStr);
         OSSafeReleaseNULL(manufacturerStr);
         OSSafeReleaseNULL(productStr);
@@ -226,17 +358,47 @@ public:
     }
 
     void onLuxSample(uint32_t mlux) {
-        if (!stateLock || !dispatchTimer) return;
+        if (!stateLock || !workLoop) return;
         IOLockLock(stateLock);
+        if (stopping || !dispatchTimer) {
+            IOLockUnlock(stateLock);
+            return;
+        }
+        if (!sheng_als_hid_should_dispatch(sleepingFlag())) {
+            const uint32_t drops = pendingValid ? 2u : 1u;
+            pendingValid = false;
+            IOLockUnlock(stateLock);
+            __atomic_fetch_add(&native_als_hid_sleep_suppressed, drops, __ATOMIC_RELAXED);
+            return;
+        }
         pendingMlux = mlux;
         pendingValid = true;
         IOLockUnlock(stateLock);
-        native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
-        dispatchTimer->setTimeoutUS(1);
+        __atomic_fetch_add(&native_als_hid_stats[1], 1, __ATOMIC_RELAXED);
+        // Serialize timer arming under workLoop gate so it cannot race handleStop()/removeEventSource()
+        // or re-arm dispatchTimer after quiesceAction() returns during WillSleep.
+        workLoop->runAction(&ShengAlsHidService::armTimerAction, this);
+    }
+
+    int quiesceForSleep() {
+        if (!workLoop || !stateLock) return 0;
+        int rc = 0;
+        workLoop->runAction(&ShengAlsHidService::quiesceAction, this, &rc);
+        return rc;
     }
 };
 
 OSDefineMetaClassAndStructors(ShengAlsHidService, IOHIDEventService)
+
+static ShengAlsHidService *acquireAlsHidService() {
+    IOSimpleLock *lk = __atomic_load_n(&gAlsHidLock, __ATOMIC_ACQUIRE);
+    if (!lk) return nullptr;
+    IOSimpleLockLock(lk);
+    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED);
+    if (svc) svc->retain();
+    IOSimpleLockUnlock(lk);
+    return svc;
+}
 
 extern "C" IOService *sheng_als_hid_allocate(void) {
     return new ShengAlsHidService;
@@ -247,6 +409,17 @@ extern "C" int sheng_als_hid_active(void) {
 }
 
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
-    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
-    if (svc) svc->onLuxSample(mlux);
+    ShengAlsHidService *svc = acquireAlsHidService();
+    if (svc) {
+        svc->onLuxSample(mlux);
+        svc->release();
+    }
+}
+
+extern "C" int sheng_als_hid_sleep_quiesce(void) {
+    ShengAlsHidService *svc = acquireAlsHidService();
+    if (!svc) return 0;
+    const int rc = svc->quiesceForSleep();
+    svc->release();
+    return rc;
 }

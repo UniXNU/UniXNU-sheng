@@ -528,6 +528,11 @@ static void test_als_hid_core(void)
     CHECK(sheng_als_hid_filter_accept(&f, 101u, 149u) == 0);
     CHECK(sheng_als_hid_filter_accept(&f, 101u, 150u) == 1);
 
+    /* System sleep gating prevents ALS IOHIDEvent dispatch from aborting macOS sleep */
+    CHECK(sheng_als_hid_should_dispatch(0u) == 1);
+    CHECK(sheng_als_hid_should_dispatch(1u) == 0);
+    CHECK(sheng_als_hid_should_dispatch(2u) == 0);
+
     /* Built-in display container UUID matches NativeLegacyDisplay/NativeHidInput FNV-1a v5 format */
     char u0[37], u1[37];
     sheng_als_format_container_uuid(0x0123456789abcdefull, u0);

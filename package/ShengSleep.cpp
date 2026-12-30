@@ -54,6 +54,10 @@ extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__(
 extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
+extern "C" int sheng_video_sleep_quiesce(void) __attribute__((weak_import));              // VideoProbe.cpp
+extern "C" int sheng_als_hid_sleep_quiesce(void) __attribute__((weak_import));            // ShengAlsHidService.cpp
+extern "C" int qcom_dwc3_sleep_quiesce(void) __attribute__((weak_import));                // QcomDwc3.cpp
+extern "C" int qcom_dwc3_sleep_wake(void) __attribute__((weak_import));                   // QcomDwc3.cpp
 // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
 // source-order checks comparing sheng_dp_sleep_quiesce() against sheng_display_standby_sleep_quiesce()
 // observe the sleep sequence order. Strong definitions override automatically at link time.
@@ -72,6 +76,12 @@ extern "C" {
 volatile int32_t sheng_sleep_stats[8];
 // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
 volatile uint32_t sheng_system_sleeping;
+// Monotonic non-zero sleep generation paired with sheng_system_sleeping (published before sheng_system_sleeping=1).
+volatile uint32_t sheng_system_sleep_gen;
+// Bitmask (SHENG_SLEEP_Q_*) of subsystems quiesced on the most recent kIOMessageSystemWillSleep.
+volatile uint32_t sheng_sleep_quiesce_mask;
+// 1 from immediately before qcom_dwc3_sleep_quiesce() until USB wake restores shared APSS TCS 2 rails.
+volatile uint32_t sheng_usb_sleep_quiescing;
 }
 
 namespace {
@@ -213,6 +223,9 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         const uint32_t sleepGen = nextSleepGen();
         gSource = ShengWakeNone;
         gLidClosedAtSleep = lidClosed();
+        const uint32_t prevUsbQuiescing = __atomic_load_n(&sheng_usb_sleep_quiescing, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_system_sleep_gen, sleepGen, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
         const uint64_t freshState = sheng_sleep_state_pack(sleepGen, 0u);
         __atomic_store_n(&gSleepGenState, freshState, __ATOMIC_RELEASE);
@@ -228,24 +241,55 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
                                                   __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
             }
         }
-        if (sheng_audio_sleep_quiesce) sheng_audio_sleep_quiesce();
-        if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
-        if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
-        if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
-        if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
-        if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
-        if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
+        uint32_t qmask = 0u;
+        if (sheng_als_hid_sleep_quiesce && sheng_als_hid_sleep_quiesce() > 0) qmask |= SHENG_SLEEP_Q_ALS;
+        if (sheng_audio_sleep_quiesce) { sheng_audio_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AUDIO; }
+        if (sheng_bt_sleep_quiesce) { sheng_bt_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_BT; }
+        if (sheng_gpu_sleep_quiesce) { sheng_gpu_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_GPU; }
+        if (sheng_cpufreq_sleep_quiesce) { sheng_cpufreq_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_CPUFREQ; }
+        if (sheng_video_sleep_quiesce && sheng_video_sleep_quiesce() > 0) qmask |= SHENG_SLEEP_Q_VIDEO;
+        if (sheng_wifi_awdl_sleep_quiesce) { sheng_wifi_awdl_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_AWDL; }
+        if (sheng_wifi_sleep_radio) { sheng_wifi_sleep_radio(1); qmask |= SHENG_SLEEP_Q_WIFI; }
+        if (sheng_dp_sleep_quiesce) { sheng_dp_sleep_quiesce(); qmask |= SHENG_SLEEP_Q_DP; }
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        if (sheng_display_standby_sleep_quiesce) qmask |= SHENG_SLEEP_Q_DISPLAY;
+        // Release idle USB xo.lvl/SN2 APSS votes LAST, after all other APSS consumers have quiesced.
+        // Publish sheng_usb_sleep_quiescing BEFORE calling qcom_dwc3_sleep_quiesce() so concurrent
+        // TCS 2 consumers (VideoProbe) re-checking under AppsSmmuLock cannot race. If USB was
+        // already quiesced from an un-woken prior sleep (prevUsbQuiescing != 0), keep the guard active.
+        if (qcom_dwc3_sleep_quiesce) {
+            __atomic_store_n(&sheng_usb_sleep_quiescing, 1u, __ATOMIC_RELEASE);
+            const int usbRc = qcom_dwc3_sleep_quiesce();
+            if (usbRc > 0) {
+                qmask |= SHENG_SLEEP_Q_USB;
+            } else if (usbRc == 0 && prevUsbQuiescing != 0u) {
+                qmask |= SHENG_SLEEP_Q_USB;
+            } else {
+                if (prevUsbQuiescing == 0u) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
+                if (usbRc < 0) IOLog("sheng sleep: usb quiesce failed (%d)\n", usbRc);
+            }
+        }
+        __atomic_store_n(&sheng_sleep_quiesce_mask, qmask, __ATOMIC_RELEASE);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
-        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s\n", gLidClosedAtSleep ? "closed" : "open",
-              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO");
+        IOLog("sheng sleep: sleeping, lid %s; wakes by lid %s, power key %s, qmask 0x%x\n",
+              gLidClosedAtSleep ? "closed" : "open",
+              (lidArmed() && wakeOnLid) ? "yes" : "NO", powerArmed() ? "yes" : "NO", qmask);
         break;
     }
     case kIOMessageSystemWillNotSleep: {
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+        // Restore APSS xo.lvl/SN2 votes FIRST before clearing sheng_system_sleeping or resuming consumers.
+        // Clear sheng_usb_sleep_quiescing only when USB wake succeeds (or no USB wake hook is linked).
+        int usbWakeRc = 0;
+        if (qcom_dwc3_sleep_wake) {
+            usbWakeRc = qcom_dwc3_sleep_wake();
+            if (usbWakeRc < 0) IOLog("sheng sleep: usb wake (will-not-sleep) failed (%d)\n", usbWakeRc);
+        }
+        if (usbWakeRc >= 0) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
@@ -265,12 +309,26 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         break;
     }
     case kIOMessageSystemWillPowerOn:
+        // Restore APSS USB rails BEFORE IOKit dispatches setPowerState(ON) to USB controllers.
+        if (qcom_dwc3_sleep_wake) {
+            const int usbRc = qcom_dwc3_sleep_wake();
+            if (usbRc < 0) IOLog("sheng sleep: usb wake (will-power-on) failed (%d)\n", usbRc);
+            else __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
+        }
         if (root && gSource != ShengWakeNone) root->claimSystemWakeEvent(root, kWakeEventSource, gSource == ShengWakeLid ? "sheng lid" : "sheng power");
         break;
     case kIOMessageSystemHasPoweredOn: {
         const uint64_t sleepState = __atomic_exchange_n(&gSleepGenState, 0ull, __ATOMIC_ACQ_REL);
         const uint32_t active = sheng_sleep_state_active(sleepState);
         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+        // Idempotent fallback if WillPowerOn was skipped or failed earlier, strictly before clearing sheng_system_sleeping.
+        int usbWakeRc = 0;
+        if (qcom_dwc3_sleep_wake) {
+            usbWakeRc = qcom_dwc3_sleep_wake();
+            if (usbWakeRc < 0) IOLog("sheng sleep: usb wake (has-powered-on) failed (%d)\n", usbWakeRc);
+        }
+        if (usbWakeRc >= 0) __atomic_store_n(&sheng_usb_sleep_quiescing, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&sheng_sleep_quiesce_mask, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
