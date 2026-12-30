@@ -201,6 +201,72 @@ static void sleep_gen_and_lid_intent(void)
     CHECK(sheng_sleep_state_active(smax) == 0xffffffffu && sheng_sleep_state_intent(smax) == 0xffffffffu);
 }
 
+static void empty_usb_phantom_wake_and_mm1_encoding(void)
+{
+    int deferred = 1;
+    // Awake: never suppress normal cable connect/disconnect user activity; clears deferred marker.
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 0, 1, 1, &deferred) == 0);
+    CHECK(deferred == 0);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 0, 1, 0, &deferred) == 0);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_SAME, 1, 1, 1, NULL) == 0);
+
+    // Sleeping + empty-port phantom glitch (0->1 while UCSI empty, then glitch ends 1->0):
+    // BOTH edges are suppressed even when WakeOnAC=1.
+    deferred = 0;
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 1, &deferred) == 1);
+    CHECK(deferred == 1);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 1);
+    CHECK(deferred == 0);
+
+    // Sleeping + genuine physical unplug of previously attached charger (deferred==0, UCSI naturally empty):
+    // WakeOnAC=1 MUST NOT be falsely suppressed; WakeOnAC=0 IS suppressed.
+    deferred = 0;
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 0);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 0, &deferred) == 1);
+
+    // Sleeping + genuine physical plug-in where battmgr arrives ahead of UCSI (lag recovery):
+    // Initial empty-UCSI edge is suppressed and marks deferred=1; UCSI bit 19 == 1 recovers wake once.
+    deferred = 0;
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 1, &deferred) == 1);
+    CHECK(deferred == 1);
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 0, 1) == 0 && deferred == 1);
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 1) == 1 && deferred == 0);
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 1) == 0);
+
+    // Deferred wake cleared on system wake or loss of external power; respects WakeOnAC=0.
+    // Deferred attach confirmation still fires when WakeOnAC=0 so AC/VBUS/thermal replay runs without waking.
+    deferred = 1;
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 0, 1, 1, 1) == 0 && deferred == 0);
+    deferred = 1;
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 0, 1, 1) == 0 && deferred == 0);
+    deferred = 1;
+    CHECK(sheng_sleep_ucsi_confirm_deferred_wake(&deferred, 1, 1, 1, 0) == 0 && deferred == 0);
+    deferred = 1;
+    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 0) == 0 && deferred == 1);
+    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 1) == 1 && deferred == 0);
+    CHECK(sheng_sleep_ucsi_confirm_deferred_attach(&deferred, 1, 1, 1) == 0);
+
+    // Sleeping + confirmed cable attach (ucsi_disconnected=0): allows WakeOnAC=1, suppresses WakeOnAC=0.
+    deferred = 0;
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 0, 1, &deferred) == 0 && deferred == 0);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 0, 0, &deferred) == 1 && deferred == 0);
+    // Empty-port phantom attach while WakeOnAC=0 still marks deferred=1 so a subsequent phantom
+    // disconnect stays suppressed even if WakeOnAC flips to 1 mid-sleep!
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_CONNECTED, 1, 1, 0, &deferred) == 1 && deferred == 1);
+    CHECK(sheng_sleep_should_suppress_usb_wake(SHENG_SLEEP_PWR_DISCONNECTED, 1, 1, 1, &deferred) == 1 && deferred == 0);
+
+    // VideoProbe MM1 BCM encoding: zero-vote MUST have commit=1, valid=0 (0x40000000u, NOT 0x60000000u!).
+    CHECK(sheng_video_mm1_bcm_cmd(0) == 0x40000000u);
+    CHECK((sheng_video_mm1_bcm_cmd(0) & (1u << 29)) == 0u);
+    CHECK(sheng_video_mm1_bcm_cmd(1) == 0x60000001u);
+    // Quiesce bitmask bits are pairwise disjoint across AUDIO..USB.
+    const uint32_t all = SHENG_SLEEP_Q_AUDIO | SHENG_SLEEP_Q_BT | SHENG_SLEEP_Q_GPU |
+                         SHENG_SLEEP_Q_CPUFREQ | SHENG_SLEEP_Q_AWDL | SHENG_SLEEP_Q_WIFI |
+                         SHENG_SLEEP_Q_DP | SHENG_SLEEP_Q_DISPLAY | SHENG_SLEEP_Q_VIDEO |
+                         SHENG_SLEEP_Q_ALS | SHENG_SLEEP_Q_USB;
+    CHECK(all == ((1u << 11) - 1u));
+}
+
 int main(void)
 {
     tlmm_keep_only_lid();
@@ -221,6 +287,7 @@ int main(void)
     woke_by_names();
     lid_status_cleared_open_or_closed();
     sleep_gen_and_lid_intent();
+    empty_usb_phantom_wake_and_mm1_encoding();
     printf("%u checks\n", checks);
     return 0;
 }

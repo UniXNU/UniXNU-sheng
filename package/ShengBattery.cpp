@@ -37,6 +37,7 @@ extern "C" {
 #include "ShengChargeAuth.h"
 #include "ShengChargeThermal.h"
 #include "ShengPowerPolicy.h"
+#include "ShengSleep.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
 }
@@ -44,7 +45,13 @@ extern "C" {
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern "C" volatile uint32_t sheng_system_sleep_gen __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
+static_assert(BmPowerSame == SHENG_SLEEP_PWR_SAME &&
+              BmPowerConnected == SHENG_SLEEP_PWR_CONNECTED &&
+              BmPowerDisconnected == SHENG_SLEEP_PWR_DISCONNECTED,
+              "ShengSleep.h power-change constants diverged from ShengBattmgr.h");
 
 extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
@@ -172,17 +179,48 @@ class ShengBattery : public IOPMPowerSource {
     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
+    int suppressedAttachDuringSleep = 0;
     IONotifier *sleepNotifier = nullptr;
-    volatile uint32_t wakePending = 0, sleepPending = 0;
+    volatile uint32_t wakePending = 0, sleepPending = 0, wakeLatched = 0, wakeLatchedGen = 0;
+
+    bool isSystemSleeping() {
+        if (__atomic_load_n(&wakePending, __ATOMIC_ACQUIRE) != 0u) return false;
+        if (systemSleeping || __atomic_load_n(&sleepPending, __ATOMIC_ACQUIRE) != 0u) return true;
+        const bool globalSleep = (&sheng_system_sleeping != nullptr) &&
+                                 __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+        if (__atomic_load_n(&wakeLatched, __ATOMIC_ACQUIRE) != 0u) {
+            if (!globalSleep) {
+                __atomic_store_n(&wakeLatched, 0u, __ATOMIC_RELEASE);
+                return false;
+            }
+            if (&sheng_system_sleep_gen != nullptr) {
+                const uint32_t curGen = __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE);
+                const uint32_t latchedGen = __atomic_load_n(&wakeLatchedGen, __ATOMIC_ACQUIRE);
+                if (curGen != 0u && curGen != latchedGen) {
+                    __atomic_store_n(&wakeLatched, 0u, __ATOMIC_RELEASE);
+                    return true;
+                }
+            }
+            return false;
+        }
+        return globalSleep;
+    }
 
     static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {
         ShengBattery *self = static_cast<ShengBattery *>(target);
         if (!self || !self->inbox) return kIOReturnSuccess;
         if (message == kIOMessageSystemWillSleep) {
+            __atomic_store_n(&self->wakeLatched, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&self->wakePending, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
-        } else if (message == kIOMessageSystemHasPoweredOn) {
+        } else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+            const uint32_t gen = (&sheng_system_sleep_gen != nullptr)
+                                 ? __atomic_load_n(&sheng_system_sleep_gen, __ATOMIC_ACQUIRE) : 0u;
+            __atomic_store_n(&self->wakeLatchedGen, gen, __ATOMIC_RELEASE);
+            __atomic_store_n(&self->wakeLatched, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&self->sleepPending, 0u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
         return kIOReturnSuccess;
@@ -203,7 +241,54 @@ class ShengBattery : public IOPMPowerSource {
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
         }
-        const int connected = ((status >> 19) & 1) && !usbDisconnected;
+        const int ucsiConnected = ((status >> 19) & 1) ? 1 : 0;
+        const int connected = ucsiConnected && !usbDisconnected;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        ShengBatterySnapshot snap;
+        sheng_battmgr_snapshot(&bm, &snap);
+        const int bmExternal = (snap.external_known && snap.external) ? 1 : 0;
+        const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
+        if (sheng_sleep_ucsi_confirm_deferred_attach(
+                &suppressedAttachDuringSleep, isSystemSleeping() ? 1 : 0,
+                bmExternal, connected ? 1 : 0)) {
+            const int usbVal = (((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0)
+                               ? bm.value[BmUsbOnline] : 1;
+            if (qcom_dwc3_vbus) qcom_dwc3_vbus(usbVal);
+            if (sheng_touch_charger_changed) sheng_touch_charger_changed(usbVal);
+            lastExternal = 1;
+            setExternalConnected(true);
+            setExternalChargeCapable(!snap.charge_inhibited);
+            const bool isCharging = snap.status_known ? (snap.charging != 0) : (snap.percent < 100);
+            setIsCharging(isCharging);
+            setAdapterInfo(snap.adapter_watts > 0 ? snap.adapter_watts : 1);
+            flag("AppleRawExternalConnected", true);
+            __atomic_store_n(&sheng_battery_ac_connected, 1, __ATOMIC_RELEASE);
+            if (sheng_power_policy_set_ac) {
+                sheng_power_policy_set_ac(1);
+            } else if (&sheng_pm_settings_mask) {
+                __atomic_fetch_or(&sheng_pm_settings_mask, (uint32_t)SHENG_PM_BIT_AC_CONNECTED, __ATOMIC_RELEASE);
+            }
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                if (sheng_battmgr_root_ac_sync(&rootAcSent, 1, 1, 1)) {
+                    constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
+                    constexpr UInt32 kSetValue = kIOPMSetValue;
+                    root->receivePowerNotification(kAcNotify | kSetValue);
+                }
+                if (wakeOnAc) {
+                    root->requestUserActive(this, "sheng power connected (ucsi confirmed)");
+                }
+            }
+            if (chargeThermalEnabled) {
+                stepChargeThermal(true);
+                syncChargeLimit();
+                updateChargeThermalTimer(true);
+            }
+            sheng_battmgr_refresh(&bm, 1);
+            if (refresh) refresh->setTimeoutMS(refreshIntervalMs());
+            updateStatus();
+            IOLog("sheng battery: power connected confirmed by UCSI during sleep (wake_on_ac=%d)\n", wakeOnAc);
+        }
+#endif
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
         /* Accept either UCSI PD sink OR firmware RealType PD/DRP/PPS for MiPPS auth. */
         const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
@@ -438,7 +523,10 @@ class ShengBattery : public IOPMPowerSource {
               adc5Dev.apid, adc5Dev.owner, (unsigned)adc5Dev.perph_type);
     }
 
-    uint32_t refreshIntervalMs() const {
+    uint32_t refreshIntervalMs() {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (isSystemSleeping() || suppressedAttachDuringSleep != 0) return kRefreshMs;
+#endif
         if (lastExternal != 1) return kRefreshMs;
         const bool panelOff = (&native_legacy_panel_off &&
                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
@@ -484,7 +572,12 @@ class ShengBattery : public IOPMPowerSource {
 
     void updateChargeThermalTimer(bool externalConnected) {
         if (!chargeThermalTimer) return;
-        const bool shouldRun = wasUp && chargeThermalEnabled && externalConnected && !systemSleeping;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool sleepingNow = isSystemSleeping();
+#else
+        const bool sleepingNow = systemSleeping;
+#endif
+        const bool shouldRun = wasUp && chargeThermalEnabled && externalConnected && !sleepingNow;
         if (shouldRun) {
             if (!chargeThermalArmed) {
                 chargeThermalArmed = true;
@@ -563,12 +656,22 @@ class ShengBattery : public IOPMPowerSource {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self) return;
         self->chargeThermalArmed = false;
-        if (!self->wasUp || !self->chargeThermalEnabled || self->systemSleeping || self->lastExternal != 1)
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool sleeping = self->isSystemSleeping();
+#else
+        const bool sleeping = self->systemSleeping;
+#endif
+        if (!self->wasUp || !self->chargeThermalEnabled || sleeping || self->lastExternal != 1)
             return;
         self->stepChargeThermal(true);
         self->syncChargeLimit();
         self->pump();
-        if (self->wasUp && !self->systemSleeping && self->lastExternal == 1) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool sleepingAfter = self->isSystemSleeping();
+#else
+        const bool sleepingAfter = self->systemSleeping;
+#endif
+        if (self->wasUp && !sleepingAfter && self->lastExternal == 1) {
             self->chargeThermalArmed = true;
             sender->setTimeoutMS(SHENG_CT_POLL_MS);
         }
@@ -665,7 +768,7 @@ class ShengBattery : public IOPMPowerSource {
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
     }
-    void recordRaw() {
+    void recordRaw(bool sleepingNow, bool ucsiEmpty) {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
         native_battery_raw[7] = (int32_t)(bm.valid & 0xffffffffu);
@@ -675,8 +778,17 @@ class ShengBattery : public IOPMPowerSource {
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
         if ((bm.valid >> BmUsbOnline) & 1u) {
-            if (qcom_dwc3_vbus) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
-            if (sheng_touch_charger_changed) sheng_touch_charger_changed(bm.value[BmUsbOnline]);
+            int usbOnline = bm.value[BmUsbOnline];
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // Suppress phantom empty-port VBUS notifications while asleep using the single publish() snapshot
+            // and the same unconfirmed-attach predicate as phantomSleepAttach so a real attached charger is never torn down.
+            if (usbOnline != 0 && (lastExternal <= 0 || suppressedAttachDuringSleep != 0) &&
+                sleepingNow && ucsiEmpty) usbOnline = 0;
+#else
+            (void)sleepingNow; (void)ucsiEmpty;
+#endif
+            if (qcom_dwc3_vbus) qcom_dwc3_vbus(usbOnline);
+            if (sheng_touch_charger_changed) sheng_touch_charger_changed(usbOnline);
         }
         for (unsigned i = 0; i < 13; ++i)
             native_charger_stats[i] = (bm.valid >> charger[i]) & 1u ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
@@ -698,10 +810,41 @@ class ShengBattery : public IOPMPowerSource {
         syncChargeLimit();
         ShengBatterySnapshot s;
         sheng_battmgr_snapshot(&bm, &s);
+        // Snapshot sleep and UCSI state once per publish() to eliminate intra-publish TOCTOU races.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        const bool sleepingNow = isSystemSleeping();
+#else
+        const bool sleepingNow = systemSleeping;
+#endif
+        const bool ucsiEmpty = ucsiExplicitlyDisconnected();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // Gate ALL AC-connected side effects (including acDebounce, IOPMPowerSource, powerd,
+        // IOPMrootDomain, thermal timer, refresh acceleration, and lastExternal) BEFORE running
+        // sheng_battmgr_ac_debounce() so an empty-port phantom glitch never poisons acDebounce.effective.
+        const bool phantomSleepAttach = s.external_known && s.external &&
+                                        (lastExternal <= 0 || suppressedAttachDuringSleep != 0) &&
+                                        sleepingNow && ucsiEmpty;
+        bool firstSuppressedPhantom = false;
+        if (phantomSleepAttach) {
+            s.external = 0;
+            s.charging = 0;
+            s.fully_charged = 0;
+            s.adapter_family = 0;
+            firstSuppressedPhantom = (suppressedAttachDuringSleep == 0);
+            suppressedAttachDuringSleep = 1;
+        } else if (s.external_known) {
+            // Either glitch ended (rawExternal==0), UCSI confirmed/unavailable, or system woke:
+            // clear deferred marker so subsequent real edges are never falsely treated as glitches.
+            suppressedAttachDuringSleep = 0;
+        }
+#else
+        const bool phantomSleepAttach = false;
+        const bool firstSuppressedPhantom = false;
+#endif
         int debouncedExternal = s.external;
         const int debounceState = sheng_battmgr_ac_debounce(
             &acDebounce, s.external_known, s.external,
-            ucsiExplicitlyDisconnected() ? 1 : 0, chargeNowMs(), &debouncedExternal);
+            ucsiEmpty ? 1 : 0, chargeNowMs(), &debouncedExternal);
         const bool acPendingDrop = debounceState == BmAcDebouncePending;
         if (acPendingDrop) {
             if (!acDebounceArmed && acDebounceTimer) {
@@ -826,30 +969,37 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[5] = s.present | s.external << 1 | s.charging << 2 | s.fully_charged << 3 | bm.enabled << 4;
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
-        recordRaw();
+        recordRaw(sleepingNow, ucsiEmpty);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery!)
-        // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.
-        if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-            if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, 1)) {
-                constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
-                constexpr UInt32 kSetValue = kIOPMSetValue;
-                root->receivePowerNotification(s.external ? (kAcNotify | kSetValue) : kAcNotify);
-                IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
+        // and on every confirmed AC edge; defer empty-port phantom 0->1 notifications while sleeping until UCSI confirms.
+        if (!phantomSleepAttach) {
+            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                if (sheng_battmgr_root_ac_sync(&rootAcSent, s.external_known, s.external, 1)) {
+                    constexpr UInt32 kAcNotify = kIOPMSetACAdaptorConnected;
+                    constexpr UInt32 kSetValue = kIOPMSetValue;
+                    root->receivePowerNotification(s.external ? (kAcNotify | kSetValue) : kAcNotify);
+                    IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
+                }
             }
         }
 #endif
-        const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
+        const int change = phantomSleepAttach
+                           ? BmPowerSame
+                           : sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
         if (chargeThermalEnabled && s.external_known) {
-            const bool ext = s.external != 0;
-            if (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active)) {
+            const bool ext = (s.external != 0);
+            if (!phantomSleepAttach && (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active))) {
                 stepChargeThermal(ext);
                 syncChargeLimit();
             }
             updateChargeThermalTimer(ext);
-            if (change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
+            if (!phantomSleepAttach && change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
         }
         (void)change;
+        if (firstSuppressedPhantom) {
+            IOLog("sheng battery: power connected suppressed during sleep (ucsi_empty=1 deferred=1)\n");
+        }
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
             // The properties are in place before anyone finds the service.
@@ -864,7 +1014,14 @@ class ShengBattery : public IOPMPowerSource {
             const int wakeOnAc = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_AC) ? 1 : 0;
             const int panelOff = (&native_legacy_panel_off &&
                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) ? 1 : 0;
-            if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
+            const int ucsiEmptyInt = ucsiEmpty ? 1 : 0;
+            const int sleepingInt = sleepingNow ? 1 : 0;
+            if (sheng_sleep_should_suppress_usb_wake(
+                    change, sleepingInt, ucsiEmptyInt, wakeOnAc, &suppressedAttachDuringSleep)) {
+                IOLog("sheng battery: power %s suppressed during sleep (ucsi_empty=%d wake_on_ac=%d deferred=%d)\n",
+                      change == BmPowerConnected ? "connected" : "disconnected",
+                      ucsiEmptyInt, wakeOnAc, suppressedAttachDuringSleep);
+            } else if (sheng_battmgr_should_request_user_active(change, wakeOnAc, panelOff)) {
                 if (IOPMrootDomain *root = IOService::getPMRootDomain())
                     root->requestUserActive(this, change == BmPowerConnected ? "sheng power connected" : "sheng power disconnected");
                 IOLog("sheng battery: power %s, user activity requested\n", change == BmPowerConnected ? "connected" : "disconnected");
@@ -873,7 +1030,7 @@ class ShengBattery : public IOPMPowerSource {
             }
         }
 #endif
-        updateStatus();
+        if (!phantomSleepAttach) updateStatus();
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
@@ -940,6 +1097,9 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                self->suppressedAttachDuringSleep = 0;
+#endif
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
             }
@@ -990,6 +1150,9 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                self->suppressedAttachDuringSleep = 0;
+#endif
             }
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -999,6 +1162,7 @@ class ShengBattery : public IOPMPowerSource {
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = false;
+            self->suppressedAttachDuringSleep = 0;
             self->lastCtMs = 0;
             if (self->wasUp) {
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)

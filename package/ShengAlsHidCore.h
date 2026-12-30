@@ -57,6 +57,13 @@ static inline void sheng_als_hid_filter_set_interval(ShengAlsHidFilter *f, uint3
     f->report_interval_us = sheng_als_clamp_report_interval_us(interval_us);
 }
 
+/* Returns 1 when ALS HID dispatch is permitted (never while system sleep is active,
+ * preventing post-WillSleep lux changes from aborting macOS sleep via HID activity). */
+static inline int sheng_als_hid_should_dispatch(uint32_t system_sleeping)
+{
+    return system_sleeping == 0u ? 1 : 0;
+}
+
 /* Returns 1 when a HID ALS event should be dispatched to IOHIDEventService clients:
  * always on the first valid sample, whenever integer lux changes, or once per report interval. */
 static inline int sheng_als_hid_filter_accept(ShengAlsHidFilter *f, uint32_t lux, uint64_t now_ms)
