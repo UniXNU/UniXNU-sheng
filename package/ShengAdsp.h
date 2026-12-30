@@ -24,6 +24,15 @@ ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uin
 /* Queues one message (at most SHENG_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int sheng_adsp_send(ShengAdspChannel *channel, const void *data, uint32_t length);
 
+/* Shared IPCC / AOSS QMP / RPMh helpers for coexisting remoteproc drivers (e.g. CDSP). */
+typedef void (*ShengIpccHandler)(void *context, uint16_t client, uint16_t signal);
+int sheng_ipcc_register(uint32_t client, uint32_t signal, ShengIpccHandler handler, void *context);
+int sheng_ipcc_send(uint32_t client, uint32_t signal);
+void sheng_ipcc_get_stats(uint32_t *irqs, uint32_t *unhandled, uint32_t *storms);
+int sheng_aoss_qmp_send(const char *msg, uint32_t timeout_ms);
+int sheng_cdsp_proxy_vote(int enable);
+uint32_t sheng_adsp_boot_state(void);
+
 #ifdef __cplusplus
 }
 #endif

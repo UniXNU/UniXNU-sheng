@@ -1,0 +1,103 @@
+Subject: [PATCH] baldur: allow an ANE client to prepare private scratch allocations
+
+Only the synchronous in-band allocation shape is eligible. Both the
+original and the advance allocation must pass the connection filter.
+Observe completed mapping destruction only after the native trap returns.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5168,3 +5168,20 @@
++extern "C" {
++void (*baldur_ane_scratch_drop)(IOUserClient *, uint32_t) = nullptr;
++IOReturn (*baldur_ane_scratch_call)(IOUserClient *, IOExternalMethodArguments *) = nullptr;
++IOReturn
++baldur_ane_prepare_surface(IOUserClient *client, IOExternalMethodArguments *args)
++{
++	io_filter_policy_t policy = client->filterForTask(current_task(), 0);
++	if (policy && gIOUCFilterCallbacks->io_filter_applier) {
++		IOReturn r = gIOUCFilterCallbacks->io_filter_applier(client, policy,
++		    io_filter_type_external_method, args->selector);
++		if (r != kIOReturnSuccess) {
++			return r;
++		}
++	}
++	return client->callExternalMethod(args->selector, args);
++}
++}
+ /* Routine io_user_client_method */
+ kern_return_t
+ is_io_connect_method
+@@ -5253,17 +5270,24 @@
+-	if (kIOReturnSuccess == ret) {
+-		ret = client->callExternalMethod( selector, &args );
+-	}
+-
+-	*scalar_outputCnt = args.scalarOutputCount;
+-	*inband_outputCnt = args.structureOutputSize;
+-	*ool_output_size  = args.structureOutputDescriptorSize;
+-
+-	if (inputMD) {
+-		inputMD->release();
+-	}
+-	if (outputMD) {
+-		outputMD->release();
+-	}
+-
+-	return ret;
++	if (kIOReturnSuccess == ret) {
++		auto scratch = __atomic_load_n(&baldur_ane_scratch_call, __ATOMIC_ACQUIRE);
++		if (selector == 0 && scratch && !inputMD && !outputMD &&
++		    inband_inputCnt == 88 && *inband_outputCnt == 0xc68 &&
++		    scalar_inputCnt == 1 && scalar_input[0] == 0 && *scalar_outputCnt == 0) {
++			ret = scratch(client, &args);
++		} else {
++			ret = client->callExternalMethod( selector, &args );
++		}
++	}
++
++	*scalar_outputCnt = args.scalarOutputCount;
++	*inband_outputCnt = args.structureOutputSize;
++	*ool_output_size  = args.structureOutputDescriptorSize;
++
++	if (inputMD) {
++		inputMD->release();
++	}
++	if (outputMD) {
++		outputMD->release();
++	}
++
++	return ret;
+ }
+@@ -6568,13 +6592,19 @@
+-				if (func) {
+-					result = (target->*func)(args->p1, args->p2, args->p3, args->p4, args->p5, args->p6);
+-				}
+-			}
+-
+-			iokit_remove_connect_reference(userClient);
+-		} else {
+-			OSSafeReleaseNULL(ref_current_task);
+-		}
+-	}
+-
+-	return result;
++				if (func) {
++					result = (target->*func)(args->p1, args->p2, args->p3, args->p4, args->p5, args->p6);
++					if (result == kIOReturnSuccess && args->index == 5) {
++						auto drop = __atomic_load_n(&baldur_ane_scratch_drop, __ATOMIC_ACQUIRE);
++						if (drop) {
++							drop(userClient, (uint32_t)(uintptr_t)args->p1);
++						}
++					}
++				}
++			}
++
++			iokit_remove_connect_reference(userClient);
++		} else {
++			OSSafeReleaseNULL(ref_current_task);
++		}
++	}
++
++	return result;
+ }
