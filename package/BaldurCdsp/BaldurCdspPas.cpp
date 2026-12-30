@@ -482,22 +482,25 @@ void serviceSmp2p(CdspRuntime *rt)
 	}
 }
 
-int reverseLookup(void *opaque, const char *path, uint8_t **data, uint32_t *len)
+// Both filenames select the same registered image for reads and DMA opens.
+static int reverseImageIndex(const char *path)
 {
-	auto *r = static_cast<CdspReverse *>(opaque);
-	if (!r || !path || !data || !len) return -1;
 	const char *base = path;
 	for (const char *p = path; *p; ++p) {
 		if (*p == '/') base = p + 1;
 	}
-	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
-		idx = 0U;
-	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
-		idx = 1U;
-	} else {
-		return -1;
-	}
+	if (strcmp(base, "libbaldur_htp_skel.so") == 0 ||
+	    strcmp(base, "libqcom_htp_skel.so") == 0) return 0;
+	if (strcmp(base, "libggml-htp-v73.so") == 0) return 1;
+	return -1;
+}
+
+int reverseLookup(void *opaque, const char *path, uint8_t **data, uint32_t *len)
+{
+	auto *r = static_cast<CdspReverse *>(opaque);
+	if (!r || !path || !data || !len) return -1;
+	const int idx = reverseImageIndex(path);
+	if (idx < 0) return -1;
 	if (!r->images[idx].data) return -1;
 	*data = r->images[idx].data;
 	*len  = r->images[idx].len;
@@ -508,18 +511,8 @@ int reverseOpenFd(void *opaque, const char *path, int32_t *outFd, int32_t *outLe
 {
 	auto *r = static_cast<CdspReverse *>(opaque);
 	if (!r || !path || !outFd || !outLen) return -1;
-	const char *base = path;
-	for (const char *p = path; *p; ++p) {
-		if (*p == '/') base = p + 1;
-	}
-	unsigned idx = 0U;
-	if (strcmp(base, "libbaldur_htp_skel.so") == 0) {
-		idx = 0U;
-	} else if (strcmp(base, "libggml-htp-v73.so") == 0) {
-		idx = 1U;
-	} else {
-		return -1;
-	}
+	const int idx = reverseImageIndex(path);
+	if (idx < 0) return -1;
 	if (!r->images[idx].data || r->images[idx].dmaHandle == 0U) return -1;
 	*outFd  = static_cast<int32_t>(r->images[idx].dmaHandle);
 	*outLen = static_cast<int32_t>(r->images[idx].len);
@@ -1645,6 +1638,12 @@ cdsp_probe_ctl SYSCTL_HANDLER_ARGS
 	}
 	return EINVAL;
 }
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_status_read, "A", "Qualcomm Hexagon HTP CDSP/NPU PAS, SMMU & FastRPC status");
+
+SYSCTL_PROC(_hw, OID_AUTO, qcom_cdsp_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, cdsp_probe_ctl, "I", "Write 1 to cold-boot Qualcomm Hexagon HTP CDSP/NPU");
 
 SYSCTL_PROC(_hw, OID_AUTO, baldur_cdsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, cdsp_status_read, "A", "SM8550 Hexagon HTP v73 CDSP/NPU PAS, SMMU & FastRPC status");
