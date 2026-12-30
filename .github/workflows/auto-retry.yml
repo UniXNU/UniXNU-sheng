@@ -6,23 +6,27 @@ on:
 permissions:
   actions: write
   contents: read
+concurrency:
+  group: auto-retry-package
+  cancel-in-progress: false
 jobs:
   kick:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350
     steps:
-      - name: Count active package runs
-        id: chk
+      - name: Loop dispatch while macOS capacity is scarce
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CYCLES: ${{ github.event_name == 'workflow_dispatch' && '16' || '1' }}
         run: |
-          active=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow=package.yml --limit 30 --json status --jq '[.[] | select(.status != "completed")] | length' || echo 0)
-          echo "active=$active" >> "$GITHUB_OUTPUT"
-      - name: Dispatch lanes when idle
-        if: steps.chk.outputs.active == '0'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          for ref in ci-a ci-b ci-c ci-d ci-15; do
-            if gh workflow run package.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f os=macos -f page_size=16k -f ram=12gb -f init_data=true -f data_size_gib=210; then echo "dispatched $ref"; else echo "failed $ref"; fi
+          set -u
+          for i in $(seq 1 "$CYCLES"); do
+            active=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow=package.yml --limit 30 --json status --jq '[.[] | select(.status != "completed")] | length' 2>/dev/null || echo 1)
+            echo "cycle $i active=$active"
+            if [ "$active" = "0" ]; then
+              for ref in ci-a ci-b ci-c ci-d ci-15; do
+                if gh workflow run package.yml --repo "$GITHUB_REPOSITORY" --ref "$ref" -f os=macos -f page_size=16k -f ram=12gb -f init_data=true -f data_size_gib=210; then echo "dispatched $ref"; else echo "failed $ref"; fi
+              done
+            fi
+            if [ "$i" -lt "$CYCLES" ]; then sleep 1200; fi
           done
