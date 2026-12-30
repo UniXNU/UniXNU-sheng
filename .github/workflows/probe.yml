@@ -1,0 +1,23 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: echo ubuntu-ok
+  macos14:
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && xcodebuild -version
+  macos15:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && xcodebuild -version
+  macos26:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && xcodebuild -version
