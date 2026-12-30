@@ -43,9 +43,16 @@ LEGACY_PROTOTYPES = {
     'getRefreshAttributes': 'bool getRefreshAttributes(uint64_t *,bool)',
     'collectCompletionReports': 'IOReturn collectCompletionReports(uint32_t,void *,uint32_t *,uint32_t)=0',
     'applyStateRequest': 'int applyStateRequest(OriginalLegacyStateRequest *,bool)',
-    'cancelSwapsAfterTimeout': 'bool cancelSwapsAfterTimeout()',
     'create_default_fb_surface': 'void create_default_fb_surface()',
     'protectionBits': 'uint64_t protectionBits()',
+}
+# Preserve the reviewed macOS spellings, including the five-digit opaque name.
+# Slot 470 is a const query, independent of the family's queue cleanup.
+LEGACY_MACOS_V2 = {
+    'are_timings_enabled': ('are_timings_enabled', 'bool are_timings_enabled() const'),
+    'clear_up_swap_queue_gated': ('clear_up_swap_queue_gated', 'void clear_up_swap_queue_gated()'),
+    'getDigitalModeBlock': ('opaque333_35712',
+                            'IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const'),
 }
 # The slots the macOS family leaves pure that the reference build's fixtures do not name, with the oracle's method name: the
 # backend implements them as the virtual-machine display does. Every other family slot keeps the family's own code.
@@ -167,7 +174,7 @@ def opaque_names(requests):
 
 def mangled_suffixes(cls, prototypes):
     """The parameter part of each prototype's mangled name (after the method name), as clang mangles it."""
-    lines = ['#include <stdint.h>', 'typedef int IOReturn; typedef struct task *task_t;',
+    lines = ['#include <stdint.h>', '#include <stddef.h>', 'typedef int IOReturn; typedef struct task *task_t;',
              'struct OriginalLegacySwapRequest; struct OriginalLegacyStateRequest;', f'struct {cls} {{']
     for label, prototype in prototypes.items():
         declaration = prototype.split('=')[0].strip().replace(f'{label}(', f'P{label}X(')
@@ -176,9 +183,9 @@ def mangled_suffixes(cls, prototypes):
     for label, prototype in prototypes.items():
         declaration = prototype.split('=')[0].strip()
         returns, rest = declaration.split(f'{label}(', 1)
-        params = rest.rsplit(')', 1)[0]
+        params, qualifiers = rest.rsplit(')', 1)
         named = ','.join(f'{p} a{i}' if p.strip() else '' for i, p in enumerate(params.split(','))) if params.strip() else ''
-        lines.append(f'{returns}{cls}::P{label}X({named}){{ {"" if returns.strip() == "void" else "return {};"} }}')
+        lines.append(f'{returns}{cls}::P{label}X({named}){qualifiers}{{ {"" if returns.strip() == "void" else "return {};"} }}')
     with tempfile.TemporaryDirectory() as work:
         source, obj = Path(work) / 'probe.cpp', Path(work) / 'probe.o'
         source.write_text('\n'.join(lines) + '\n')
@@ -279,6 +286,63 @@ def reference_roles(reference, diversities, extra=None):
     return mapping
 
 
+def legacy_declarations(reference, slots, required, pure, base, oracle_names, family_slots):
+    """Rebuild the declaration maps independently of the kernel collection reader."""
+    cls = 'IOMobileFramebufferLegacy'
+    roles = reference_roles(reference, required, reference.get('caller_diversity'))
+    methods = {label: roles[slot] for label, slot in reference['methods'].items()
+               if label != 'cancelSwapsAfterTimeout'}
+    prototypes = dict(LEGACY_PROTOTYPES)
+    for label, (method, prototype) in LEGACY_MACOS.items():
+        found = [slot for slot, name in oracle_names.items() if f'{len(method)}{method}E' in name]
+        if len(found) != 1:
+            raise SystemExit(f'{label}: the oracle names {len(found)} slots {method}')
+        methods[label] = found[0]
+        prototypes[label] = prototype
+    for label, slot in family_slots.items():
+        methods[label] = slot
+        prototypes[label] = LEGACY_MACOS_FAMILY[label][1]
+    prototypes.update({label: prototype for label, (_, prototype) in LEGACY_MACOS_V2.items()})
+    suffixes = mangled_suffixes(cls, prototypes)
+    names = {}
+    for label, (name, prototype) in LEGACY_MACOS_V2.items():
+        cv = 'K' if prototype.endswith(' const') else ''
+        suffix = suffixes[label]
+        diversity = discriminator(f'_ZN{cv}{len(cls)}{cls}{len(name)}{name}{suffix}')
+        if required.count(diversity) != 1:
+            raise SystemExit(f'{label}: expected one slot with diversity {diversity:#x}')
+        methods[label] = required.index(diversity)
+        names[label] = [name, suffix]
+    if len(set(methods.values())) != len(methods):
+        raise SystemExit('two methods on one slot')
+    unimplemented = [slot for slot, (target, _) in enumerate(slots) if target == pure and slot not in methods.values()]
+    if unimplemented:
+        raise SystemExit(f'pure slots without a backend method: {unimplemented}')
+    prefix = f'_ZN{len(cls)}{cls}'
+    requests, labels = [], []
+    for slot in range(base, len(slots)):
+        label = next((k for k, v in methods.items() if v == slot), None)
+        if label in names:
+            continue
+        requests.append((prefix, slot, suffixes[label] if label else 'Ev', required[slot]))
+        labels.append(label or f'opaque{slot}')
+    names.update({label: [name, request[2]] for label, name, request in zip(labels, opaque_names(requests), requests)})
+    return methods, prototypes, names
+
+
+def legacy_original_bindings(kc, entry, slots):
+    bindings = {}
+    for symbol, declaration in (
+        ('__ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv', '_ZN25IOMobileFramebufferLegacy25clear_up_swap_queue_gatedEv'),
+        ('__ZN25IOMobileFramebufferLegacy13setPropertiesEP8OSObject', '_ZN15IORegistryEntry13setPropertiesEP8OSObject'),
+    ):
+        target = kc.symbol(entry, symbol)
+        if slots.count((target, discriminator(declaration))) != 1:
+            raise SystemExit(f'{symbol}: original implementation does not match its vtable entry')
+        bindings[symbol] = hex(target)
+    return bindings
+
+
 def legacy_fixture(kc, oracle, reference, build):
     entry, cls = 'com.apple.iokit.IOMobileGraphicsFamily', 'IOMobileFramebufferLegacy'
     start, slots = kc.vtable(entry, cls)
@@ -293,43 +357,25 @@ def legacy_fixture(kc, oracle, reference, build):
             diversity = apd[slot][1]   # the concrete subclass's entry: the declaration's own discriminator
         required.append(diversity)
     base = kc.service_slots()
-    roles = reference_roles(reference, required, reference.get('caller_diversity'))
-    methods = {label: roles[slot] for label, slot in reference['methods'].items()}
-    if 'cancelSwapsAfterTimeout' not in methods:
-        methods['cancelSwapsAfterTimeout'] = roles[366]
     oracle_names = {}
     for slot, (target, _) in enumerate(apd[:len(slots)]):
         for name in oracle.names.get(target, []):
             oracle_names.setdefault(slot, name)
-    prototypes = dict(LEGACY_PROTOTYPES)
-    for label, (method, prototype) in LEGACY_MACOS.items():
-        found = [slot for slot, name in oracle_names.items() if f'{len(method)}{method}E' in name]
-        if len(found) != 1:
-            raise SystemExit(f'{label}: the oracle names {len(found)} slots {method}')
-        methods[label] = found[0]
-        prototypes[label] = prototype
-    for label, slot in family_overrides(kc, slots).items():
-        methods[label] = slot
-        prototypes[label] = LEGACY_MACOS_FAMILY[label][1]
-    if len(set(methods.values())) != len(methods):
-        raise SystemExit('two methods on one slot')
-    unimplemented = [slot for slot, (target, _) in enumerate(slots) if target == pure and slot not in methods.values()]
-    if unimplemented:
-        raise SystemExit(f'pure slots without a backend method: {unimplemented}')
-    suffixes = mangled_suffixes(cls, prototypes)
-    prefix = f'_ZN{len(cls)}{cls}'
-    requests, labels = [], []
-    for slot in range(base, len(slots)):
-        label = next((k for k, v in methods.items() if v == slot), None)
-        requests.append((prefix, slot, suffixes[label] if label else 'Ev', required[slot]))
-        labels.append(label or f'opaque{slot}')
-    names = {label: [name, request[2]] for label, name, request in zip(labels, opaque_names(requests), requests)}
+    methods, prototypes, names = legacy_declarations(
+        reference, slots, required, pure, base, oracle_names, family_overrides(kc, slots))
     getters = {'_native_legacy_surface_descriptor': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface19getMemoryDescriptorEv'),
                '_native_legacy_surface_width': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface8getWidthEv'),
                '_native_legacy_surface_height': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface9getHeightEv'),
                '_native_legacy_surface_stride': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface14getBytesPerRowEv'),
                '_native_legacy_surface_format': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface14getPixelFormatEv'),
                '_native_legacy_surface_planes': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface13getPlaneCountEv'),
+               '_native_legacy_surface_plane_offset': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface14getPlaneOffsetEj'),
+               '_native_legacy_surface_plane_size': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface12getPlaneSizeEj'),
+               '_native_legacy_surface_plane_width': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface13getPlaneWidthEj'),
+               '_native_legacy_surface_plane_height': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface14getPlaneHeightEj'),
+               '_native_legacy_surface_plane_stride': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface19getPlaneBytesPerRowEj'),
+               '_native_legacy_surface_plane_element': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface23getPlaneBytesPerElementEj'),
+               '_native_legacy_surface_copy_value': ('com.apple.iokit.IOSurface', '__ZNK9IOSurface9copyValueEPKcPj'),
                '_native_legacy_surface_create': ('com.apple.iokit.IOSurface', '__ZN13IOSurfaceRoot13createSurfaceEP4taskP12OSDictionary'),
                '_native_legacy_surface_allocate': ('com.apple.iokit.IOSurface', '__ZN9IOSurface8allocateEv'),
                '_native_legacy_vsync_notify': (entry, '__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy'),
@@ -346,6 +392,7 @@ def legacy_fixture(kc, oracle, reference, build):
     bindings = kc.bindings(entry, cls)
     for name, (owner, symbol) in getters.items():
         bindings[name] = hex(kc.symbol(owner, symbol))
+    bindings.update(legacy_original_bindings(kc, entry, slots))
     # The accessors are plain loads; their code is checked, so a moved field cannot hide behind the name.
     checks = [[bindings[name], kc.code(int(bindings[name], 16), 12).hex()] for name in
               ('_native_legacy_surface_descriptor', '_native_legacy_surface_width', '_native_legacy_surface_height',

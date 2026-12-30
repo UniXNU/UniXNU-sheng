@@ -1,0 +1,15 @@
+# Pinned companion repository commits for reproducible UniXNU-sheng builds and releases.
+# Update these 40-character commit SHAs when intentionally bumping UniXNU, NativeMetal,
+# or uefi-sheng. UniXNU-sm8550-common is pinned in feeds.toml and unixnu.lock.
+
+[companion.unixnu]
+repository = "UniXNU/UniXNU"
+commit = "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+
+[companion.nativemetal]
+repository = "UniXNU/NativeMetal"
+commit = "2ff51c48d99817a3ae586108388e8a3af4cd219b"
+
+[companion.uefi]
+repository = "UniXNU/uefi-sheng"
+commit = "f8cd5789f33614fabee0901fbb512b050efbaa58"
