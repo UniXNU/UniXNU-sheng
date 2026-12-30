@@ -1,0 +1,8 @@
+name: p14
+on:
+  workflow_dispatch:
+jobs:
+  t:
+    runs-on: macos-14
+    steps:
+      - run: sw_vers

@@ -39,9 +39,15 @@ def main():
         password = os.environ.get('UNIXNU_LAB_PASSWORD', '')
         if not password or '\0' in password:
             raise SystemExit('Set UNIXNU_LAB_PASSWORD to create the macOS administrator account')
+        data_gib = str(ctx.board['payload']['runtime']['data_gib'])
+        requested_gib = os.environ.get('UNIXNU_DATA_GIB', '').strip()
+        if requested_gib:
+            if not requested_gib.isdigit() or int(requested_gib) <= 0:
+                raise SystemExit('UNIXNU_DATA_GIB must be a positive integer GiB')
+            data_gib = requested_gib
         subprocess.run(['sudo', sys.executable, str(ROOT / 'scripts/make-macos-data-seed.py'),
                         str(source.disk_image('OS')), str(seed), '--gib',
-                        str(ctx.board['payload']['runtime']['data_gib']), '--skip-setup',
+                        data_gib, '--skip-setup',
                         '--user-stdin', '--auto-login'],
                        input=json.dumps({'name': 'unixnu', 'password': password}).encode(), check=True)
         subprocess.run(['sudo', 'chown', str(os.getuid()), str(seed)], check=True)
