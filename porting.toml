@@ -1301,6 +1301,11 @@ limits = ["Calls and microphone (HFP/SCO), sleep and wake, idle power and recove
 next_action = ["Boot an image built from the submodule to confirm the kern.qbt_* sysctls, then test calls and microphone, sleep and wake, idle power and recovery."]
 
 [[area.evidence]]
+kind = "source"
+reference = "package/BluetoothProbe.cpp"
+result = "With a profile-capable QcaBluetooth and touch-pen enabled, register the Focus Pen profile after each successful controller boot. Earlier registrations are cleared during startup."
+
+[[area.evidence]]
 kind = "host"
 reference = "scripts/check-wcn-power.py"
 command = "python3 scripts/check-wcn-power.py"
@@ -1401,6 +1406,11 @@ findings = ["The macOS desktop transport builds BootShim, board firmware and Dar
 completion = ["A Mac enumerates the device, usbmuxd lists it and lockdownd answers, at 10 Gbps on a USB 3 cable and 480 Mbps on a USB 2 cable.", "A physical reconnect re-enumerates.", "Trust appears on the panel, the Mac pairs and starts a session, and lockdownd starts installation_proxy, afc, atc and diagnostics_relay."]
 limits = ["Sustained transfers and app installation have not run.", "One cable orientation has run on USB 3.", "Host mode runs Apple's xHCI stack and completes commands; enumerating a peripheral is not verified.", "MobileDeviceMinimumVersion has no answer; a Mac treats that as no update needed.", "fairplayd.A2 and adid stay disabled: with both enabled, SpringBoard does not finish starting."]
 next_action = ["Run a sustained transfer and an app installation.", "Test the reverse cable orientation on USB 3.", "Verify peripheral enumeration in host mode."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengBattery.cpp"
+result = "The pen observer reads the two existing pen address fields. It sends no USB or charger commands."
 
 [[area.evidence]]
 kind = "source"
@@ -1878,6 +1888,11 @@ findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart 
 completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Charge current stays at 2 A without fuel gauge and adapter authentication.", "A low-battery shutdown panics in vnode_rele_ext during unmount.", "Per-peripheral controls and battery publication have separate coverage from system suspend.", "The GPU governor changes level several times a second and spends most busy time at 680 MHz; its effect on frame times is not measured."]
 next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengBattery.cpp"
+result = "The last valid nonzero pen address remains available to Bluetooth after undocking."
 
 [[area.evidence]]
 kind = "source"
@@ -2474,6 +2489,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BluetoothProbe.cpp"
+result = "Pen discovery uses the existing touch-pen setting. The dock address callback adds no address logging or diagnostics interface."
 
 [[area.evidence]]
 kind = "source"

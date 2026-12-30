@@ -22,6 +22,13 @@ extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" IOService *native_hid_pen_allocate(unsigned) __attribute__((weak_import));
+extern "C" IOService *native_hid_pen_pointer_allocate(void) __attribute__((weak_import));
+extern "C" void native_hid_pen_ble_start(void) __attribute__((weak_import));
+extern "C" void sheng_pen_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengPenHidService.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_pen_hid_allocate(unsigned, unsigned, unsigned, unsigned) __attribute__((weak_import));
+#endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
 #endif
@@ -274,6 +281,25 @@ void native_hid_input_probe(void) {
                         bool touchStarted=touch && touch->metaCast("IOHIDDevice") && touch->init() && touch->attach(resource) && touch->start(resource);
                         if(!touchStarted && touch){touch->detach(resource);OSSafeReleaseNULL(touch);}
                     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    unsigned penMode=0;
+                    if(started && &native_hid_pen_allocate && PE_parse_boot_argn("touch-pen",&penMode,sizeof(penMode)) && penMode>=1u && penMode<=3u) {
+                        IOService *pen=native_hid_pen_allocate(penMode);
+                        const bool penAttached=pen && pen->metaCast("IOHIDDevice") && pen->init() && pen->attach(resource);
+                        if(!penAttached || !pen->start(resource)) {
+                            if(penAttached)pen->detach(resource);
+                            OSSafeReleaseNULL(pen);
+                        }
+                        if(penMode==3u && &native_hid_pen_pointer_allocate) {
+                            IOService *ptr=native_hid_pen_pointer_allocate();
+                            const bool ptrAttached=ptr && ptr->metaCast("IOHIDDevice") && ptr->init() && ptr->attach(resource);
+                            if(!ptrAttached || !ptr->start(resource)) {
+                                if(ptrAttached)ptr->detach(resource);
+                                OSSafeReleaseNULL(ptr);
+                            }
+                        }
+                    }
+#endif
                     if(started && split!=1) {
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
@@ -310,6 +336,34 @@ void native_hid_input_probe(void) {
                     if (!alsAttached || !als->start(resource)) {
                         if (alsAttached) als->detach(resource);
                         OSSafeReleaseNULL(als);
+                    }
+                }
+            }
+        }
+#endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned penSvcMode = 0;
+        if (resource && native_hid_class_sizes[2] == 200 &&
+            &sheng_pen_hid_static_init && &sheng_pen_hid_allocate &&
+            PE_parse_boot_argn("touch-pen", &penSvcMode, sizeof(penSvcMode)) &&
+            (penSvcMode >= 4u && penSvcMode <= 6u)) {
+            unsigned penModel = 1u, penPmax = 0u, penTiltScale = 2u, penPscale = 1u;
+            PE_parse_boot_argn("touch-pen-model", &penModel, sizeof(penModel));
+            PE_parse_boot_argn("touch-pen-pmax", &penPmax, sizeof(penPmax));
+            PE_parse_boot_argn("touch-pen-tilt-scale", &penTiltScale, sizeof(penTiltScale));
+            PE_parse_boot_argn("touch-pen-pscale", &penPscale, sizeof(penPscale));
+            if (penPmax < 256u || penPmax > 65535u) penPmax = (penModel == 2u) ? 8191u : 4095u;
+            void *penHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (penHandle) {
+                sheng_pen_hid_static_init();
+                if (OSMetaClass::postModLoad(penHandle) == 0) {
+                    IOService *penSvc = sheng_pen_hid_allocate(penSvcMode, penPmax, penTiltScale, penPscale);
+                    const bool penSvcAttached = penSvc && penSvc->metaCast("IOHIDEventService") && penSvc->init() && penSvc->attach(resource);
+                    if (!penSvcAttached || !penSvc->start(resource)) {
+                        if (penSvcAttached) penSvc->detach(resource);
+                        OSSafeReleaseNULL(penSvc);
+                    } else if (&native_hid_pen_ble_start) {
+                        native_hid_pen_ble_start();
                     }
                 }
             }

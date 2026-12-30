@@ -364,6 +364,25 @@ int loopbackCheck() {
     e=stopEngine();if(e)return e;
     return prepareEngine();
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX && defined(QBT_STYLUS_ADV_API) && QBT_STYLUS_ADV_API >= 1
+#define SHENG_STYLUS_ADV_ENABLED 1
+extern "C" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) __attribute__((weak_import));
+static const qbt_stylus_adv_profile kShengStylusAdvProfiles[] = {
+    /* [0] Xiaomi Focus Pen (M80p & Pro revisions) — matched by raw name prefix or docked MAC */
+    {
+        "Xiaomi Focus Pen",
+        0x03c2u,
+        0x1812u,
+        0x06u,
+        QBT_STYLUS_ADDR_TYPE_ANY,
+        {0u, 0u, 0u},
+        "Xiaomi Focus Pen",
+    },
+};
+static int shengStylusAdvTarget(void *, uint8_t mac_le[6], uint32_t *profile_idx) {
+    return &sheng_pen_ble_adv_target ? sheng_pen_ble_adv_target(mac_le, profile_idx) : 0;
+}
+#endif
 int powerOn() {
     if(bt.powered)return 0;
     native_bluetooth_stats[14]=1;int e=resources();if(e)return e;
@@ -400,6 +419,16 @@ int powerOn() {
         native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     }
     e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;
+    // qbt_boot clears board registrations on every controller startup.
+#ifdef SHENG_STYLUS_ADV_ENABLED
+    unsigned penAdvMode = 0;
+    if (!e && PE_parse_boot_argn("touch-pen", &penAdvMode, sizeof(penAdvMode)) &&
+        penAdvMode >= 1u && penAdvMode <= 6u) {
+        qbt_set_stylus_adv_config(bt.core, kShengStylusAdvProfiles,
+                                  (unsigned)(sizeof(kShengStylusAdvProfiles) / sizeof(kShengStylusAdvProfiles[0])),
+                                  shengStylusAdvTarget, nullptr);
+    }
+#endif
     if(bt.log>=2) {
         static const uint32_t regs[]={0x40,0x610,0x640,0xc40,0xd40,0x800,0xd54};
         native_bluetooth_boot_state[2]=linePins();
@@ -491,6 +520,11 @@ void worker(void *,wait_result_t) {
         else printf("[bluetooth hci] allocation failed\n");
     }
     bt.core=qbt_create(&ops);if(!bt.core){native_bluetooth_stats[0]=3;return;}
+#ifdef QBT_LE_CONN_PARAM_API
+    /* Clamp incoming LE remote conn param requests to 15.00 ms (12 * 1.25 ms) to match
+     * the host floor and avoid bluetoothd rejection; persists across qbt_boot(). */
+    qbt_set_le_conn_param_min_interval(bt.core, 12);
+#endif
     struct qbt_transport_ops transport={nullptr,wake,requestPower};
     int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;return;}
     while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
