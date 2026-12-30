@@ -223,6 +223,7 @@ ramdisk_max_bytes = 199229440
 
 ["package"."defconfig"]
 "macos-27.3-26C5035r" = "sheng_macos_defconfig"
+"macos-27.3.1-26C91" = "sheng_macos_defconfig"
 "ipados-27.0.1-24A446" = "sheng_ipados27_defconfig"
 "ipados-26.5.2-23F84" = "sheng_ipados26_defconfig"
 "ipados-17.7.11-21H461" = "sheng_defconfig"
@@ -422,5 +423,160 @@ ramdisk_max_bytes = 199229440
 ]
 
 ["os_overrides"."macos-27.3-26C5035r"."bootimg"]
+"template" = false
+"max_image_bytes" = 202375168
+
+["os_overrides"."macos-27.3.1-26C91"."kernel"]
+"defconfig" = "sheng_macos_defconfig"
+"config_fragments" = ["arch:configs/common.config", "os:configs/macos.config"]
+"archives" = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "prepare-sheng-gmu.py",
+  "prepare-sheng-gpu-smmu.py",
+  "prepare-sheng-gmu-votes.py",
+  "component:Adreno740",
+  "build-adreno740-kits.py",
+  "build-adreno740-accelerator.py",
+  "component:AppleKeyStoreState",
+  "build-gop-legacy-display-27.py",
+]
+
+["os_overrides"."macos-27.3.1-26C91"."kernel"."embedded_components"]
+# SoftwareAES and ShengHidInput are compiled against the 26C91 fixtures inside build-gop-legacy-display-27.py.
+"ShengHidInput" = "build-gop-legacy-display-27.py"
+"SoftwareAES" = "build-gop-legacy-display-27.py"
+
+["os_overrides"."macos-27.3.1-26C91"."payload"]
+"timeout" = 1
+# The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
+# iPadOS 17 and 26 images boot on this device with 208 MiB.
+"size_mib" = 256
+# GPU: NativeMetal is the mainline direct Adreno 740 Metal frontend (AIR -> NIR -> ir3 -> PM4); pass --gpu-backend m2v
+# for the deprecated fallback. fb-bgra=1 presents 8-bit BGRA for direct DPU 9.0 scanout (dpu-scanout=2), and fb-gpu=1
+# hands frames to the GPU copy path when direct scanout cannot take them.
+# macOS runtime: storage, display, HID, USB, CPU, GPU, Mode B Dolby DAP audio + mic, Wi-Fi, Bluetooth, and
+# FPC1020 fingerprint. AppSync and the launchd watchdog policy (lite) are iPadOS only.
+# The macOS-only kernel switches (timebase-user, cs-lazy, keyboard-lone, armcpu-edge, boot-payload-release, thermal,
+# thermal-level, board-clock, acm_fastsim, vmm-hide) are built-in arguments of package/BootWatchdogPolicy.c so this
+# command line stays under the 1000-byte limit; name=0 here overrides any built-in switch.
+# vm_compression_limit=163840 caps the in-core compressor pool at 2.5 GiB on 16 KiB CPU pages (163840 * 16 KiB).
+# aks-sls=3 enables AppleKeyStoreState soft screen-lock and selector 43 handling on both iPadOS 27 and macOS 27.3.
+# aks-data-identity=1 loads /private/var/.unixnu-aks-identity-v1 read-only when present (preserving existing unique-chip-id keychains on upgrades without silent AKS identity rotation); fresh installs override with aks-data-identity=2.
+# aks-keybag=1 enables the dual-slot pure-integer software keybag (/private/var/.unixnu-aks-keybag-v1) on macOS 27.3.
+# dpu-vblank=1 enables hardware DPU INTF_1 VBlank IRQ (GIC SPI 83) for direct scanout pacing on macOS 27.3.
+# dp=3 enables USB-C DisplayPort Alt-Mode external display (DPU 9.0 CTL_1/DMA4-5/INTF_0 with UBWC 4.0 and INTF_0 VSync IRQ).
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "dpu-vblank=1", "dp=3", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
+
+# Signed-text fixups applied when each page passes code-signing validation (macOS 27.3.1 / 26C91):
+# 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (26C91 dyld_shared_cache_arm64e.03 +0x5e8a68c): keep 8-bit BGRA
+#    instead of 'RGhA' while CADeviceIsVirtualized is set (vmm-present).
+# 2. QuartzCore IOMFBDisplay::clone_update (26C91 dyld_shared_cache_arm64e.03 +0x5ea73b0): clear virtualized bit 0x1000
+#    so Metal GPU cloning runs during AirPlay Screen Mirroring.
+# 3. appstoreagent MacLaunchServicesCatalog (26C91 fat +0x6d7388): scan @"/System/Volumes/Data" so installed Mac App Store
+#    apps are recognized across separate APFS containers.
+# 4. AppPredictionClient +[ATXAppDisplayIdentifiers supportsAppWithRecord:] (26C91 dyld_shared_cache_arm64e.11 +0x761d7f4):
+#    redirect URLByStandardizingPath to URLByResolvingSymlinksInPath so firmlinked user apps and Safari appear in Apps.app.
+"text_fixups" = [
+  "dyld_shared_cache_arm64e.03,5e8a68c,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5ea73b0,c332082a,e303162a",
+  "appstoreagent,6d7388,412a009021801f91,c12a009021003591",
+  "dyld_shared_cache_arm64e.11,761d7f4,73961d94,3b841894",
+]
+
+["os_overrides"."macos-27.3.1-26C91"."payload"."install"]
+"title" = "Initialize macOS Data and boot"
+"confirm" = "Erase macOS Data and initialize it from this installation seed?"
+"confirm_titles" = ["Initialize Data and boot"]
+"confirm_args" = ["data-reset=1 aks-data-identity=2"]
+
+["os_overrides"."macos-27.3.1-26C91"."payload"."adt"]
+# T6050, the chip of Mac17,11.
+"chip_id" = "6050"
+# Universal 6 GiB bootstrap window spanning the high bank (works on 8/12/16 GiB units).
+# DarwinBoot lists holes and firmware reservations so XNU skips them when creating VM pages.
+"owned_memory_size" = "0x180000000"
+"owned_memory_excluded_ranges" = 64
+# DarwinBoot records where the payload RAM disk and the entry's initrd buffer lie in the firmware's memory map
+# (sysctl kern.boot_payload_memory).
+"loader_inputs" = true
+# XNU adopts the low bank through DarwinBoot's free-range table. Keep the
+# fixed <4 GiB DMA buffers outside the VM allocator (16 KiB / 64 KiB aligned):
+#   0xd0000000..0xd000ffff (64 KiB): AudioProbe ADSP period buffer
+#   0xd0010000..0xd0013fff (16 KiB): ShengDisplayStandby Dual-DSI CMD DMA
+#   0xd0020000..0xd0023fff (16 KiB): ShengFastRpc metadata page
+#   0xd0030000..0xd006ffff (256 KiB): ShengFastRpc listener heap
+"owned_memory_outside_ranges" = 64
+"owned_memory_outside_reserved" = ["0xd0000000:0x70000"]
+
+["os_overrides"."macos-27.3.1-26C91"."payload"."runtime"]
+"target" = "macos27"
+"build" = "26C91"
+# Direct Adreno 740 Metal plugin (NativeMetal mainline, macos27 build) staged to /Library/GPUBundles.
+# Pass --gpu-backend m2v (or UNIXNU_GPU_BACKEND=m2v) for the deprecated metal2vulkan fallback.
+"gpu_addon" = true
+"gpu_backend" = "native"
+"fingerprint" = true
+# The macOS seed keeps the Data template's owners, so it is made as root (runtime.py prints the command).
+"data_seed_tool" = "scripts/make-macos-data-seed.py"
+"skip_setup" = true
+# The persistent Data store sits below the 1 GiB log reserve at the end of userdata and must clear the root image
+# (16.4 GiB with OS, SystemOS, App and their .vroot tables). 215 GiB overlapped it by 36 MiB; 210 GiB leaves 5 GiB.
+"data_gib" = 210
+# The owner apfs_boot_util for the read-only root container (launchd mount-phase-1/2), with apfs-boot-shim=1.
+"boot_shims" = true
+# Mode B Stock Dolby DAP + CS35L43 HALO DSP audio server plug-in in /Library/Audio/Plug-Ins/HAL (Library/ files of addon).
+"audio_tool" = "scripts/build-sheng-audio-hal.py"
+"audio_target" = "arm64e-apple-macos27.0"
+# The WiFi supplicant runs from /private/var/ngpu/bin; its job is a plist of /Library/LaunchDaemons (no launchd cache merge).
+"wifi_target" = "macos27"
+# Bluetooth: the patched daemon and BlueTool in the addon's sbin (shown over /usr/sbin), the capability library in its lib.
+"bluetooth_target" = "macos27"
+"wifi_bin_prefix" = "bin"
+"firmware_tools" = ["scripts/stage-video-firmware.py", "scripts/stage-devauth-firmware.py"]
+
+["os_overrides"."macos-27.3.1-26C91"]
+"remove" = [
+  "payload.skip_setup_tool",
+  "payload.runtime.wallpapers",
+  "payload.runtime.wifi_launchd_cache",
+  "payload.runtime.appsync",
+  "payload.runtime.apple_auth_compat",
+  "payload.runtime.launchd_job_environment",
+  "kernel.embedded_components.NativeIOA2Audio",
+]
+
+["os_overrides"."macos-27.3.1-26C91"."components"]
+"include" = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "XnuPrelink",
+  "DarwinBoot",
+  "ShengPreflight",
+  "ShengUfs",
+  "VerifiedRoot",
+  "RamBlock",
+  "GopFramebuffer",
+  "AppleKeyStoreState",
+  "SoftwareAES",
+  "Adreno740",
+  "NativeMetal",
+  "QcomIris",
+  "QcaBluetooth",
+  "Ath12kWifi",
+  "QcomDwc3",
+  "QcomGeniSpi",
+  "ShengHidInput",
+  "ShengNovatekTouch",
+]
+
+["os_overrides"."macos-27.3.1-26C91"."bootimg"]
 "template" = false
 "max_image_bytes" = 202375168

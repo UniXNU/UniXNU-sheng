@@ -173,8 +173,8 @@ def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, objec
 
 
 def build_virtual_uvc(device, tree, cam_dir, abi_sha256, compile_cpp, triple, sdk, llvm_dir,
-                      slide, object_symbols, object_vtable, discriminator, require):
-    fixture = json.loads((device / "scripts/usb-uvc-26C5035r.json").read_text())
+                      slide, object_symbols, object_vtable, discriminator, require, build="26C5035r"):
+    fixture = json.loads((device / f"scripts/usb-uvc-{build}.json").read_text())
     require(fixture["kernelcache_sha256"] == abi_sha256, "Virtual UVC fixture matches kernelcache SHA-256")
 
     out = tree / "build/sheng-uvc"
