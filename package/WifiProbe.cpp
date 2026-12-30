@@ -103,7 +103,8 @@ constexpr uint32_t kParfLtssm = 0x1b0, kParfPhyCtrl = 0x40, kLinkControl = 0x80;
 constexpr unsigned kWlanEn = 80, kPerst = 94, kClkReq = 95;
 // gcc-sm8550.c: block resets, the pipe source mux (0 PHY, 2 TCXO) and the aux (TCXO) and rchng (GPLL0 even / 3) sources
 constexpr uint32_t kPcieBcr = 0x6b000, kPhyBcr = 0x6c01c, kPipeMux = 0x6b070, kAuxRcg = 0x6b074, kRchngRcg = 0x6b058;
-constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 22;
+constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = 1u << 12 | 1u << 19 | 1u << 20 | 1u << 22;
+constexpr uint32_t kGdscRetainFf = 1u << 11; // gdsc.c GDSC_RETAIN_FF_ENABLE (pcie_0_gdsc / pcie_0_phy_gdsc)
 // pcie-qcom.c
 constexpr uint32_t kParfSysCtrl = 0x0, kParfPmCtrl = 0x20, kParfDbiBase = 0x350, kParfDbiBaseHi = 0x354, kParfMhiClockReset = 0x174;
 constexpr uint32_t kParfAxiHalt = 0x1a8, kParfAtuBase = 0x634, kParfAtuBaseHi = 0x638, kParfDeviceType = 0x1000;
@@ -303,56 +304,27 @@ void pmicPrepare() {
 // (smps4) and 1856 mV (smps6), and 964 mV for smps4 of SID 4.
 struct Rail {const char *name; uint32_t millivolts; uint32_t ppid;};
 constexpr Rail kRails[] = {{"smpg5", 850, 0x6a7}, {"ldob15", 1800, 0}, {"smpg2", 850, 0x69e}, {"smpe4", 950, 0x4a4}, {"smpg4", 1300, 0x6a4}, {"smpg6", 1860, 0x6aa}};
-constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 
-// [20] bit i: rail i found in the command database and voted | 1 << (8 + i) request done; [21] RSC id | TCS << 24 (negative stage on failure)
+extern "C" uint32_t qcom_pmgr_rpmh_addr(const char *name) __attribute__((weak_import));
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t vx, uint32_t vy, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uint64_t kbps_x, uint64_t kbps_y, uint32_t buswidth, uint32_t *out_vote, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" int qcom_pmgr_gdsc_get_by_id(uint32_t id) __attribute__((weak_import));
+
+// [20] bit i: rail i voted via QcomPMGR; [21] RSC id (negative stage on failure)
 int powerRails(bool shared, bool pcie, bool on = true) {
-    // A copy of the command database, held only while the rails are voted (a static copy would sit in the kernel's __DATA).
-    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
-    uint8_t *const db = copy.bytes;
-    if (!db) return -1;
-    Window dbw = {}, rsc = {};
-    if (!mapWindow(dbw, kCmdDb, kCmdDbSize)) return -1;
-    for (uint64_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = dbw.va[i / 4]; memcpy(db + i, &w, 4);}
-    release(dbw);
-    if (!mapWindow(rsc, kRscDrv, 0x10000)) return -2;
-    volatile uint32_t *r = rsc.va;
-    const QcomRscLayout layout = qcom_rsc_layout(r[0]);
-    // apps_rsc qcom,tcs-config is <2 3>,<0 2>,<1 2>,<3 0>: type 2 (active) x3, type 0 (sleep) x2, type 1 (wake) x2, TCSs numbered in that order,
-    // so the active ones are 0 to 2; sleep and wake TCSs are only run by the solver on a low power entry or exit
-    const unsigned tcs = 0;
-    native_wifi_stats[21] = r[0];
-    // the done interrupt of the active TCSs stays enabled, as the RSC driver leaves it: the latch in the status register needs it.
-    // [26] the DRV's TCS configuration register (TCS count per DRV, commands per TCS), [27] the interrupt enable register afterwards, [28] the DRV id
-    r[kRscTcs / 4] = 7u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    native_wifi_stats[26] = r[0x0c / 4];
-    native_wifi_stats[27] = r[kRscTcs / 4];
-    native_wifi_stats[28] = r[0];
+    if (!qcom_pmgr_vrm_vote || !qcom_pmgr_bcm_vote || !qcom_pmgr_bcm_vote_kbps) return -2;
     uint32_t result = 0, enabledMask = 0;
     const uint64_t t0 = mach_absolute_time();
-    // One request per register of a rail, as the RPMh regulator driver sends them: the mode (7: HPM for the SMPSs and LDOs of these PMICs), the voltage
-    // in millivolts, then the enable. The done interrupt cannot be seen here (the TCS reads zero), so each request is followed by a fixed wait and the
-    // enable request by a look at the PMIC's own enable register.
-    auto send = [&](uint32_t address, uint32_t value) {
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&layout, tcs, &address, &value, 1, writes, 16);
-        for (unsigned i = 0; i < n; ++i) r[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
-        __asm__ volatile("dsb sy" ::: "memory");
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&layout, tcs, writes, 16);
-        for (unsigned i = 0; i < m; ++i) r[(kRscTcs + writes[i].offset) / 4] = writes[i].value;
-    };
     for (unsigned step = 0; shared && step < sizeof kRails / sizeof kRails[0]; ++step) {
         const unsigned i = on ? step : (unsigned)(sizeof kRails / sizeof kRails[0]) - 1 - step;
-        QcomRpmhResource res;
-        if (qcom_cmd_db_find(db, kCmdDbSize, kRails[i].name, &res)) continue;
-        native_wifi_pmic[11 + i] = res.address;
+        if (qcom_pmgr_rpmh_addr) native_wifi_pmic[11 + i] = qcom_pmgr_rpmh_addr(kRails[i].name);
+        if (qcom_pmgr_vrm_vote(kRails[i].name, 2u /* SHENG_PMGR_CLIENT_WIFI */,
+                               kRails[i].millivolts, 7u, on ? 1 : 0, 0) != 0) {
+            continue;
+        }
         result |= 1u << i;
-        if (!on) {send(res.address + 4, 0); continue;}
-        send(res.address + 8, 7);
-        send(res.address, kRails[i].millivolts);
-        send(res.address + 4, 1);
+        if (!on) continue;
         int owner = -1, apid = kRails[i].ppid ? pmicApid(gPmic, kRails[i].ppid, &owner) : -1;
         unsigned waited = 0;
         if (apid < 0) IOSleep(20);
@@ -363,28 +335,26 @@ int powerRails(bool shared, bool pcie, bool on = true) {
         }
         native_wifi_pmic[22] = enabledMask | (apid < 0 ? 0 : 1u << (8 + i)) | waited << 16;
     }
-    // The endpoint's DMA runs over the PCIe NoC, whose bus clock manager (SN7) the interconnect driver votes for when the link is brought up (pcie-mem path,
-    // always tag); nothing has done that here. Bandwidth in the units of the manager's aux data: vote = ceil(ceil(kBps * width / buswidth) * 1000 / unit), buswidth 16.
     if (pcie) {
-        QcomRpmhResource bcm;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "SN7", &bcm)) {
-            uint32_t vote = 0x400;
-            if (bcm.level_count >= 3 && (bcm.levels[0] | (uint32_t)bcm.levels[1] << 16) && bcm.levels[2]) {
-                const uint64_t unit = bcm.levels[0] | (uint32_t)bcm.levels[1] << 16;
-                const uint64_t kBps = 2000000;
-                const uint64_t scaled = (kBps * bcm.levels[2] + 15) / 16;
-                const uint64_t x = (scaled * 1000 + unit - 1) / unit;
-                vote = x < 1 ? 1 : x > 0x3fff ? 0x3fff : (uint32_t)x;
+        if (on) {
+            uint32_t vote = 0u;
+            if (qcom_pmgr_bcm_vote_kbps("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 2000000ULL, 2000000ULL, 16u, &vote, 1) == 0) {
+                native_wifi_pon[9] = vote | 0x80000000u;
+            } else {
+                native_wifi_pon[9] = 0x40000000u;
             }
-            send(bcm.address, 1u << 30 | 1u << 29 | vote << 14 | vote);
-            native_wifi_pon[9] = vote | (bcm.level_count << 16) | 0x80000000u;
-        } else native_wifi_pon[9] = 0x40000000u;
+            (void)qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1);
+            (void)qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 1u, 1);
+        } else {
+            (void)qcom_pmgr_bcm_vote("SN7", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+            (void)qcom_pmgr_bcm_vote("SH1", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+            (void)qcom_pmgr_bcm_vote("CN0", 2u /* SHENG_PMGR_CLIENT_WIFI */, 0u, 0u, 1);
+        }
     }
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     native_wifi_pmic[23] = uint32_t(ns / 1000000);
     native_wifi_stats[20] = result;
-    release(rsc);
     return shared && result != 0x3f ? -3 : 0;
 }
 
@@ -1585,13 +1555,21 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[19] = (t[kClkReq * 0x1000 / 4] & 0xffff) | t[(kClkReq * 0x1000 + 4) / 4] << 16;
     native_wifi_stats[0] = 10;
 
-    // both GDSCs are votable: a set bit in the collapse register (PCIe0 bit 0, PHY bit 3) keeps them collapsed
-    g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
+    // QcomPMGR owns GCC+0x52024 sanitization, collapse vote bits, and RETAIN_FF_ENABLE.
+    if (qcom_pmgr_gdsc_get_by_id) {
+        (void)qcom_pmgr_gdsc_get_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */);
+        (void)qcom_pmgr_gdsc_get_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */);
+    } else {
+        g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
+    }
     unsigned tries = 0;
     while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
     native_wifi_stats[11] = power;
     if (power != 3) {native_wifi_stats[0] = -11; return;}
+    g[kGdsc / 4] |= kGdscRetainFf;
+    g[kPhyGdsc / 4] |= kGdscRetainFf;
+    __asm__ volatile("dsb sy" ::: "memory");
     native_wifi_stats[0] = 11;
 
     // sources first (an RCG takes a new CFG on CMD bit 0), the pipe mux parked on TCXO until the PHY runs, then the branch votes

@@ -57,7 +57,8 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvQmpReq = 32;
+constexpr uint32_t kSleepStateAwakeBit = 1u << 12; // PROC_AWAKE_ID per ianchb/sm8550-mainline e9c36e8a48
 constexpr unsigned kClients = 5, kQueue = 32;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -83,12 +84,20 @@ void note(const char *prefix, const char *text) {
     native_adsp_text[at] = 0;
 }
 
+extern "C" int qcom_pmgr_arc_vote_idx(const char *name, uint32_t client_id, uint32_t level_idx, int allow_sleep_drop) __attribute__((weak_import));
+
 Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
 QcomSmp2p gP2p;
+IOLock *gSmp2pLock;
 int gStopEntry = -1;
+int gSleepStateEntry = -1;
 QcomQmp gQmp;
+IOLock *gQmpCallLock, *gQmpStateLock;
+char gQmpReqText[QCOM_QMP_MESSAGE];
+bool gQmpReqPending, gQmpReqDone, gQmpHandling;
+int gQmpReqRc;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -239,6 +248,12 @@ int gTcs = -1;
 // to 2 (tcs-config lists the active type first); the WiFi bring-up sends through TCS 0, so the two never share one. A request whose done
 // interrupt is not seen still counts (bit 15 of [15]): the WiFi rails show such requests take effect.
 int vote(uint32_t lcx, uint32_t lmx) {
+    if (qcom_pmgr_arc_vote_idx) {
+        int rc1 = qcom_pmgr_arc_vote_idx("lcx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lcx, 1);
+        int rc2 = qcom_pmgr_arc_vote_idx("lmx.lvl", 7u /* SHENG_PMGR_CLIENT_ADSP */, lmx, 1);
+        native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8);
+        return rc1 ? rc1 : rc2;
+    }
     if (gTcs < 0) {
         gTcs = 1;
         gRscIrqBits = 1u << gTcs;
@@ -366,12 +381,16 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 uint32_t gSlave;
 bool gHandedOver;
 void serviceSmp2p() {
+    uint32_t value = 0, changed = 0;
+    bool ring = false;
+    if (gSmp2pLock) IOLockLock(gSmp2pLock);
     if (!gP2p.in) {
         if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
-        else return;
+        else { if (gSmp2pLock) IOLockUnlock(gSmp2pLock); return; }
     }
-    uint32_t value = 0, changed = 0;
-    if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
+    ring = qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed) != 0;
+    if (gSmp2pLock) IOLockUnlock(gSmp2pLock);
+    if (ring) kickSmp2p();
     gSlave = value;
     native_adsp_stats[3] = (int32_t)value;
     if ((changed & value & kFatal)) readCrashReason();
@@ -401,10 +420,13 @@ void serviceGlink() {
     if (gGlink.version_agreed && native_adsp_stats[0] >= StReady && native_adsp_stats[0] < StGlink) stage(StGlink);
     if (up && native_adsp_stats[0] >= StGlink) stage(StChannel);
 }
+void serviceQmpRequest();
+
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
+    if ((bits & kEvQmpReq) && !gQmpHandling) serviceQmpRequest();
 }
 // Runs events until done() holds or ms pass; returns done().
 template <typename F> bool waitUntil(uint32_t ms, F done) {
@@ -418,6 +440,36 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
         service(waitEvents((uint32_t)(left / 1000000) + 1));
     }
     return true;
+}
+
+void serviceQmpRequest() {
+    if (!gQmpStateLock) return;
+    char local[QCOM_QMP_MESSAGE];
+    IOLockLock(gQmpStateLock);
+    if (!gQmpReqPending) { IOLockUnlock(gQmpStateLock); return; }
+    strlcpy(local, gQmpReqText, sizeof local);
+    gQmpReqPending = false;
+    IOLockUnlock(gQmpStateLock);
+
+    gQmpHandling = true;
+    int rc = 0;
+    if (gQmp.state != QcomQmpOpen) {
+        (void)qcom_qmp_step(&gQmp);
+    }
+    const int sendRc = qcom_qmp_send(&gQmp, local);
+    if (sendRc != QcomQmpSending) {
+        rc = sendRc;
+    } else if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
+        qcom_qmp_abandon(&gQmp);
+        rc = -ETIMEDOUT;
+    }
+    gQmpHandling = false;
+
+    IOLockLock(gQmpStateLock);
+    gQmpReqRc = rc;
+    gQmpReqDone = true;
+    IOLockUnlock(gQmpStateLock);
+    thread_wakeup((event_t)&gQmpReqDone);
 }
 
 // ---- client glue (DSP thread side) ----
@@ -546,8 +598,12 @@ bool start() {
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(StSmp2p, rc); release(dtb); release(adsp); return false;}
+    if (gSmp2pLock) IOLockLock(gSmp2pLock);
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
+    gSleepStateEntry = qcom_smp2p_add_entry(&gP2p, "sleepstate");
+    if (gSleepStateEntry >= 0) (void)qcom_smp2p_update(&gP2p, gSleepStateEntry, kSleepStateAwakeBit, kSleepStateAwakeBit);
+    if (gSmp2pLock) IOLockUnlock(gSmp2pLock);
     stage(StSmp2p);
     if (!attachIrqs()) {release(dtb); release(adsp); return false;}
     kickSmp2p();
@@ -687,12 +743,69 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
     return 0;
 }
 
+extern "C" int sheng_aoss_qmp_send(const char *json, uint32_t timeout_ms) {
+    if (!json || !json[0] || strlen(json) >= QCOM_QMP_MESSAGE) return -EINVAL;
+    if (native_adsp_stats[0] < StLoadState || !gQmpCallLock || !gQmpStateLock) return -ENXIO;
+    if (!timeout_ms) timeout_ms = 1000u;
+    IOLockLock(gQmpCallLock);
+    IOLockLock(gQmpStateLock);
+    strlcpy(gQmpReqText, json, sizeof gQmpReqText);
+    gQmpReqPending = true;
+    gQmpReqDone = false;
+    gQmpReqRc = -ETIMEDOUT;
+    IOLockUnlock(gQmpStateLock);
+    wake(kEvQmpReq);
+
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout_ms, kMillisecondScale, &deadline);
+    int rc = -ETIMEDOUT;
+    for (;;) {
+        IOLockLock(gQmpStateLock);
+        const bool done = gQmpReqDone;
+        if (done) rc = gQmpReqRc;
+        IOLockUnlock(gQmpStateLock);
+        if (done) break;
+        if (mach_absolute_time() >= deadline) {
+            IOLockLock(gQmpStateLock);
+            if (gQmpReqDone) rc = gQmpReqRc;
+            else gQmpReqPending = false;
+            IOLockUnlock(gQmpStateLock);
+            break;
+        }
+        assert_wait_deadline((event_t)&gQmpReqDone, THREAD_UNINT, deadline);
+        IOLockLock(gQmpStateLock);
+        const bool ready = gQmpReqDone;
+        IOLockUnlock(gQmpStateLock);
+        if (ready) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+        } else {
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    }
+    IOLockUnlock(gQmpCallLock);
+    return rc;
+}
+
+extern "C" int sheng_adsp_set_sleep_state(int sleeping) {
+    if (native_adsp_stats[0] < StSmp2p || gSleepStateEntry < 0 || !gSmp2pLock || !gIpcc.va) return -ENXIO;
+    const uint32_t val = sleeping ? 0u : kSleepStateAwakeBit;
+    IOLockLock(gSmp2pLock);
+    const int changed = qcom_smp2p_update(&gP2p, gSleepStateEntry, kSleepStateAwakeBit, val);
+    __asm__ volatile("dsb sy" ::: "memory");
+    IOLockUnlock(gSmp2pLock);
+    if (changed) kickSmp2p();
+    return 0;
+}
+
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
     gClientLock = IOLockAlloc();
+    gSmp2pLock = IOLockAlloc();
+    gQmpCallLock = IOLockAlloc();
+    gQmpStateLock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.

@@ -579,6 +579,10 @@ bool memBcmTcsComplete(unsigned cmdCount) {
     return cmdCount > 0;
 }
 
+extern "C" int qcom_pmgr_bcm_batch_kbps(uint32_t client_id, const char *const *names, const uint64_t *kbps,
+                                        const uint32_t *enable_masks, unsigned count, uint32_t *out_votes,
+                                        int allow_sleep_drop) __attribute__((weak_import));
+
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
     // The governor retains the lock until completion; never reacquire here.
@@ -597,15 +601,32 @@ void reclaimMemBcmInFlight() {
 }
 
 bool sendMemBcmTier(uint32_t tier) {
-    if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
-    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
-    reclaimMemBcmInFlight();
-    if (gMemBcm.inFlight) return false;
+    if (tier > 2) return false;
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     // ACV is SM8550 fixed perfmode BCM (BIT(3) = 8 per pinned a6xx_catalog.c / ShengGmuVotesSource.h).
     static const uint64_t kTierKBps[3] CF_RO_CONST = {0ull, 34400000ull, 68800000ull};
     static constexpr uint32_t kSm8550AcvPerfmode = 1u << 3;
+    if (qcom_pmgr_bcm_batch_kbps) {
+        static const char *const kNames[3] CF_RO_CONST = {"SH0", "MC0", "ACV"};
+        const uint64_t kBps = kTierKBps[tier];
+        const uint64_t kbpsArr[3] = {kBps, kBps, 0ull};
+        const uint32_t enArr[3] = {0u, 0u, tier >= 2u ? kSm8550AcvPerfmode : 0u};
+        uint32_t votes[3] = {};
+        if (qcom_pmgr_bcm_batch_kbps(0u /* SHENG_PMGR_CLIENT_CPUFREQ */, kNames, kbpsArr, enArr, 3u, votes, 1) != 0) {
+            return false;
+        }
+        gMemBcm.tier = tier;
+        gMemBcm.sh0Vote = votes[0];
+        gMemBcm.mc0Vote = votes[1];
+        gMemBcm.acvVote = votes[2];
+        ++gMemBcm.sends;
+        return true;
+    }
+    if (!gMemBcm.ready || !gMemBcm.rscVa) return false;
+    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
+    reclaimMemBcmInFlight();
+    if (gMemBcm.inFlight) return false;
     const uint64_t kBps = tier < 3 ? kTierKBps[tier] : kTierKBps[2];
     uint32_t addrs[3] = {}, vals[3] = {}, voteX[3] = {}, voteY[3] = {};
     uint8_t vcds[3] = {};
