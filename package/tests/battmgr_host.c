@@ -19,7 +19,7 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
 /* The scripted firmware: battery and USB property tables; a property marked failing answers with result 1. */
 static int32_t battery[24], usb[8], board[256];
 static uint32_t usb_set[8], usb_set_count, usb_set_result;
-static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result;
+static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result, keyboard_set_prop;
 static uint32_t smart_chg_set_count, smart_chg_set_value, smart_chg_set_result;
 static int smart_chg_nav_ok = 1, smart_chg_global_ok = 1;
 static int smart_chg_mode_disable_clears = 1, smart_chg_zero_clears = 1;
@@ -42,7 +42,10 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
         CHECK(property < 256);
         put32(out + 16, (uint32_t)board[property]); put32(out + 20, !board_answers);
     } else if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
-        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
+        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN ||
+            property == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4040 ||
+            property == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS1) {
+            keyboard_set_prop = property;
             keyboard_set_value = le32(request + 20);
             keyboard_set_count++;
             put32(out + 16, keyboard_set_value); put32(out + 20, keyboard_set_result);
@@ -823,6 +826,346 @@ int main(void)
         run_cycle(&b);
         CHECK(sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
         board[0x07] = 0;
+        board_answers = 0;
+    }
+
+    /* Issue #259 multi-firmware variant matrix: OS4.0.24 (default), OS4.0.4.0, OS1.0.1.0.
+     * Verifies per-variant property tables (NO blind global +1, thermal limits untouched),
+     * 10-property valid_mask classifier (including cold negative temp, degraded 1950 mAh cell,
+     * uAh readings, 0% flat battery, timeout/error guards, bounded retry), and UnknownFallback write refusal. */
+    {
+        enum { P86 = 0, P87 = 1, P8A = 2, P8B = 3, P9D = 4, P9E = 5, P9F = 6, PA6 = 7, PA7 = 8, PA8 = 9 };
+        const uint16_t ALL10 = (uint16_t)((1u << SHENG_BATTMGR_FW_PROBE_COUNT) - 1u);
+
+        /* 1. Pure read-only classifier across all 3 physical firmware captures and adversarial counterexamples */
+        const int32_t v_os4024[10] = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, 290};
+        const int32_t v_os4040[10] = {0, 0, 3900, 4850, 0, 0, 0, 1, 3850, 4850};
+        const int32_t v_os1[10]    = {3900, 4850, 120, 1, 1, 3850, 4850, 290, 295, 0};
+        CHECK(sheng_battmgr_detect_fw_variant(v_os4024, ALL10) == ShengBattFwOs4024);
+        CHECK(sheng_battmgr_detect_fw_variant(v_os4040, ALL10) == ShengBattFwOs4040);
+        CHECK(sheng_battmgr_detect_fw_variant(v_os1,    ALL10) == ShengBattFwOs1);
+
+        /* Cold/sub-zero FG2 temperature (-5.0 C -> -50, -0.1 C -> -1) on OS4.0.24 MUST still classify as OS4.0.24 */
+        const int32_t v_cold[10]   = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, -50};
+        const int32_t v_m1[10]     = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, -1};
+        CHECK(sheng_battmgr_detect_fw_variant(v_cold, ALL10) == ShengBattFwOs4024);
+        CHECK(sheng_battmgr_detect_fw_variant(v_m1,   ALL10) == ShengBattFwOs4024);
+
+        /* Timed-out/failed 0xa8 (bit PA8 clear in valid_mask) MUST NOT misclassify OS4.0.4.0 as OS4.0.24 */
+        const int32_t v_pa8_to[10] = {0, 0, 3900, 4850, 0, 0, 0, 1, 3500, 0};
+        CHECK(sheng_battmgr_detect_fw_variant(v_pa8_to, (uint16_t)(ALL10 & ~(1u << PA8))) == -1);
+        /* Timed-out 0x8b MUST NOT misclassify as OS1 */
+        CHECK(sheng_battmgr_detect_fw_variant(v_os1, (uint16_t)(ALL10 & ~(1u << P8B))) == -1);
+
+        /* Degraded cell (FCC=1950 mAh) on OS4.0.4.0 with voltage-like 0x86/0x87 MUST classify as OS4.0.4.0 (NOT OS1!) */
+        const int32_t v_deg[10]    = {3800, 4200, 1500, 1950, 0, 0, 0, 1, 1500, 1950};
+        CHECK(sheng_battmgr_detect_fw_variant(v_deg, ALL10) == ShengBattFwOs4040);
+        /* Severely degraded (<1000 mAh) OS4 unit with voltage-like 0x86/0x87 and no OS1 FG2 MUST return -1 (NOT OS1!) */
+        const int32_t v_sdeg[10]   = {3800, 4200, 500, 900, 0, 0, 0, 1, 500, 900};
+        CHECK(sheng_battmgr_detect_fw_variant(v_sdeg, ALL10) == -1);
+        /* Missing OS1 FG2 (0x9d/0x9e/0x9f zero) MUST NOT match OS1 even if 0x86/0x87 look plausible */
+        const int32_t v_no_os1_fg2[10] = {3800, 4850, 10, 0, 0, 0, 0, 0, 0, 0};
+        CHECK(sheng_battmgr_detect_fw_variant(v_no_os1_fg2, ALL10) == -1);
+
+        /* uAh fuel-gauge readings (e.g. 3100000/4600000) and 0% flat battery (rm=0) both classify cleanly */
+        const int32_t v_uah[10]    = {0, 0, 3100000, 4600000, 0, 0, 0, 1, 3139000, 4487000};
+        const int32_t v_flat24[10] = {0, 0, 0, 4500, 0, 0, 0, 0, 4500, 280};
+        const int32_t v_flat40[10] = {0, 0, 0, 4500, 0, 0, 0, 1, 0, 4500};
+        const int32_t v_flat1[10]  = {0, 4500, 50, 0, 1, 0, 4500, 280, 280, 0};
+        CHECK(sheng_battmgr_detect_fw_variant(v_uah,    ALL10) == ShengBattFwOs4040);
+        CHECK(sheng_battmgr_detect_fw_variant(v_flat24, ALL10) == ShengBattFwOs4024);
+        CHECK(sheng_battmgr_detect_fw_variant(v_flat40, ALL10) == ShengBattFwOs4040);
+        CHECK(sheng_battmgr_detect_fw_variant(v_flat1,  ALL10) == ShengBattFwOs1);
+
+        /* Zeroed / empty / NULL / ambiguous inputs return -1 */
+        const int32_t v_zero[10] = {0};
+        CHECK(sheng_battmgr_detect_fw_variant(v_zero, ALL10) == -1);
+        CHECK(sheng_battmgr_detect_fw_variant(v_os4040, 0u) == -1);
+        CHECK(sheng_battmgr_detect_fw_variant(NULL, ALL10) == -1);
+        /* Out-of-range variant clamps cleanly to ShengBattFwOs4024 */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_fw_variant(&b, 99u);
+        CHECK(b.fw_variant == ShengBattFwOs4024 && b.fw_state == ShengBattFwStatePinned && sheng_battmgr_fw_writes_allowed(&b));
+
+        /* 1b. Runtime 10-step read-only BOARD_GET probe runs BEFORE any BOARD_SET writes */
+        board_answers = 1;
+        /* Case A: OS4.0.4.0 auto-detected at runtime (with mid-probe OP_NOTIFICATION!) -> keyboard write goes to 0xe5 */
+        memset(board, 0, sizeof board);
+        board[0x8a] = 3500; board[0x8b] = 5000; board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        CHECK(!sheng_battmgr_fw_writes_allowed(&b));
+        sheng_battmgr_keyboard(&b, 1);
+        keyboard_set_count = 0; keyboard_set_prop = 0; smart_chg_set_count = 0;
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_fw_probing(&b) && !sheng_battmgr_fw_writes_allowed(&b));
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            CHECK(sheng_battmgr_busy(&b) && keyboard_set_count == 0 && smart_chg_set_count == 0);
+            if (step == 3) {
+                uint8_t notif[16] = {0};
+                put32(notif, SHENG_BATTMGR_OWNER); put32(notif + 4, SHENG_BATTMGR_TYPE_NOTIFY);
+                put32(notif + 8, SHENG_BATTMGR_OP_NOTIFICATION);
+                CHECK(sheng_battmgr_receive(&b, notif, 16) == BmNotified);
+                CHECK(b.fw_probe_in_flight == 1 && b.fw_probe_cursor == 3);
+            }
+            answer(request, reply);
+            CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(!sheng_battmgr_fw_probing(&b) && sheng_battmgr_fw_writes_allowed(&b));
+        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs4040);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xe5u);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
+
+        /* Case B: OS1.0.1.0 auto-detected at runtime (with full FG1 0x86/0x87 + FG2 0x9d/0x9e/0x9f) -> kb=0xdc */
+        memset(board, 0, sizeof board);
+        board[0x86] = 4000; board[0x87] = 5000; board[0x8a] = 55; board[0x8b] = 0;
+        board[0x9d] = 1; board[0x9e] = 4000; board[0x9f] = 5000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        keyboard_set_count = 0; keyboard_set_prop = 0;
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs1 && sheng_battmgr_fw_writes_allowed(&b));
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xdcu);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xdcu);
+
+        /* Case C1: Unknown firmware (all 10 probes cleanly answer 0, no error) -> UnknownFallback:
+         * refuses BOTH keyboard AND SMART_CHG (0x70) BOARD_SET writes, falls back to BmCapacity, does NOT spam retries */
+        memset(board, 0, sizeof board);
+        battery[0] = 1; battery[2] = 1; battery[4] = 9000;
+        usb[0] = 1; usb[6] = 6; usb[7] = 6;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        sheng_battmgr_set_charge_limit(&b, 80);
+        keyboard_set_count = 0; smart_chg_set_count = 0;
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(!sheng_battmgr_fw_probing(&b) && !sheng_battmgr_fw_writes_allowed(&b));
+        CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_variant == ShengBattFwOs4024 && !b.fw_probe_had_error);
+        sheng_battmgr_refresh(&b, 0);
+        CHECK(!sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == 0); /* no retry when firmware cleanly answered 0 */
+        run_cycle(&b);
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0); /* ZERO blind BOARD_SET (kb or 0x70) on unknown fw */
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 90);
+
+        /* Case C2: Transient boot timeout on probe 0xa8 on a REAL OS4.0.4.0 board -> UnknownFallback:
+         * - MUST NOT trust OS4.0.24 gauges (0x8a/0x8b/0xa6/0xa7 = 3500/5000/1/3500 would give wrong 41%!)
+         * - MUST NOT trust unverified BmRealType (0x07=6 forcing SDP->PD in snapshot, or 0x07=1 forcing OP_USB_SET on DCP)
+         * - MUST emit ZERO keyboard/0x70 writes during fallback cycle
+         * - On retry #1 -> Detected (OS4.0.4.0), MUST clear stale OS4.0.24-indexed board valid bits immediately
+         *   (before run_cycle) and force slow_due=1 so BmSlaveAuthentic is re-read from 0xa6 even on slow=0 refresh! */
+        memset(board, 0, sizeof board);
+        battery[0] = 1; battery[2] = 1; battery[4] = 7000; battery[18] = 9800000;
+        usb[0] = 1; usb[6] = 1; usb[7] = 0; usb[1] = 5000000; usb[4] = 2000000; usb[5] = 500000;
+        board[0x07] = 6; /* would falsely override SDP->PD if snapshot trusted BmRealType in UnknownFallback */
+        board[0x8a] = 3500; board[0x8b] = 5000; board[0xa5] = 0;
+        board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
+        board[0x18] = 1; board[0x33] = 120;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        sheng_battmgr_set_charge_limit(&b, 80);
+        keyboard_set_count = 0; smart_chg_set_count = 0; usb_set_count = 0;
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            if (step == PA8) {
+                sheng_battmgr_timeout(&b); /* transient timeout on 0xa8 */
+            } else {
+                answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+            }
+        }
+        CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_probe_had_error == 1 && !sheng_battmgr_fw_writes_allowed(&b));
+        /* Complete the queued slow=1 refresh cycle while still in UnknownFallback (caches stale OS4.0.24 0xa5=0, 0xa6=1, 0xa7=3500) */
+        run_cycle(&b);
+        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 70 && s.adapter_watts == 10 && s.adapter_family == 0xe0004000u); /* SDP, NOT forced PD, NOT 41%, NOT 120W */
+        /* Verify check_limit() ALSO ignores unverified BmRealType (0x07=1) on DCP (usb[7]=2) in UnknownFallback */
+        usb[6] = 2; usb[7] = 2; usb[5] = 500000; board[0x07] = 1;
+        usb_set_count = 0;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            sheng_battmgr_timeout(&b);
+        }
+        sheng_battmgr_refresh(&b, 1); /* note: retries=1 starts probing again; complete probe with timeout so UnknownFallback runs cycle */
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            sheng_battmgr_timeout(&b);
+        }
+        run_cycle(&b);
+        CHECK(b.limit_due == 0 && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0); /* check_limit MUST NOT issue OP_USB_SET(5) from unverified BmRealType=1 on DCP */
+
+        /* Now verify UnknownFallback -> Detected retry clears stale OS4.0.24 board bits & refreshes slow BmSlaveAuthentic */
+        usb[6] = 6; usb[7] = 6; board[0x07] = 6;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        keyboard_set_count = 0; keyboard_set_prop = 0;
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            if (step == PA8) sheng_battmgr_timeout(&b);
+            else { answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer); }
+        }
+        run_cycle(&b); /* slow=1 cycle caches OS4.0.24 BmFull, BmSlaveAuthentic(0xa5=0), BmGauge2(0xa6=1,0xa7=3500) */
+        CHECK(((b.valid >> BmFull) & 1u) && ((b.valid >> BmSlaveAuthentic) & 1u) && b.value[BmSlaveAuthentic] == 0);
+        /* Next slow=0 idle refresh triggers bounded retry #1 */
+        sheng_battmgr_refresh(&b, 0);
+        CHECK(sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == 1);
+        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs4040 && sheng_battmgr_fw_writes_allowed(&b));
+        CHECK(sheng_battmgr_smart_chg_allowed(&b));
+        /* Immediately after retry #1 finishes probing (BEFORE run_cycle), stale OS4.0.24 board bits MUST be cleared! */
+        CHECK(!((b.valid >> BmGauge2Remaining) & 1u) && !((b.valid >> BmGauge2Full) & 1u) && !((b.valid >> BmSlaveAuthentic) & 1u));
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 70); /* clean BmCapacity=70% before new cycle completes, NOT stale 41%! */
+        /* Keyboard write goes to 0xe5, and the already-queued slow=0 cycle MUST refresh BmSlaveAuthentic from 0xa6=1 */
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xe5u);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
+        run_cycle(&b);
+        CHECK(((b.valid >> BmSlaveAuthentic) & 1u) && b.value[BmSlaveAuthentic] == 1);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 70 && s.raw_mah == 7000 && s.adapter_watts == 120);
+
+        /* Case C3: Non-zero BOARD_GET error reply (result=1) during probe sets fw_probe_had_error and blocks writes;
+         * bounded retry stops after SHENG_BATTMGR_FW_PROBE_MAX_RETRIES (driven naturally via run_cycle). */
+        board_answers = 0; /* all BOARD_GET return result=1 */
+        sheng_battmgr_init(&b);
+        sheng_battmgr_enable_fw_probe(&b);
+        sheng_battmgr_keyboard(&b, 1);
+        keyboard_set_count = 0; smart_chg_set_count = 0;
+        for (unsigned pass = 0; pass <= SHENG_BATTMGR_FW_PROBE_MAX_RETRIES; ++pass) {
+            for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
+                CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
+                answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+            }
+            CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_probe_had_error == 1 && !sheng_battmgr_fw_writes_allowed(&b));
+            run_cycle(&b);
+            sheng_battmgr_refresh(&b, 0);
+        }
+        CHECK(!sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == SHENG_BATTMGR_FW_PROBE_MAX_RETRIES);
+        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0);
+
+        /* 2. Exact property ID assertions (OS4.0.4.0 shifts ONLY FG2/SlaveAuth/keyboard; NOT 0x18/0x2a/0x33/0x8a/0x8b) */
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmGauge1Remaining) == 0x8au);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmGauge2Remaining) == 0xa6u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmSlaveAuthentic) == 0xa5u);
+        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs4024) == 0xe4u);
+
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge1Remaining) == 0x8au);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge1Full) == 0x8bu);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmSlaveAuthentic) == 0xa6u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge2Remaining) == 0xa7u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge2Full) == 0xa8u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmPdVerified) == 0x18u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmInputSuspend) == 0x2au);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmPowerMax) == 0x33u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmRealType) == 0x07u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmSmartChg) == 0x70u);
+        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs4040) == 0xe5u);
+
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge1Remaining) == 0x86u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge1Full) == 0x87u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmSlaveAuthentic) == 0x9du);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge2Remaining) == 0x9eu);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge2Full) == 0x9fu);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmPdVerified) == 0x14u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmInputSuspend) == 0x26u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmPowerMax) == 0x2du);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmRealType) == 0x07u);
+        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmSmartChg) == 0x70u);
+        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs1) == 0xdcu);
+
+        /* 3. End-to-end refresh + keyboard write + 0% flat battery + zero-full guard + thermal preservation */
+        board_answers = 1;
+        memset(board, 0, sizeof board);
+        battery[0] = 1; battery[2] = 1; battery[4] = 6300; battery[11] = 15;
+        usb[0] = 1; usb[6] = 6; usb[7] = 6;
+
+        /* OS4.0.4.0: FG1 at 0x8a/0x8b, SlaveAuth=1 at 0xa6, FG2 at 0xa7/0xa8, PowerMax=120 at 0x33, kb=0xe5 */
+        board[0x03] = 1; board[0x18] = 1; board[0x33] = 120;
+        board[0x8a] = 3500; board[0x8b] = 5000;
+        board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_fw_variant(&b, ShengBattFwOs4040);
+        keyboard_set_count = 0; keyboard_set_prop = 0;
+        sheng_battmgr_keyboard(&b, 1);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == 0xe5u);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 70 && s.raw_mah == 7000 && b.value[BmGauge1Full] == 5000 && b.value[BmGauge2Full] == 5000);
+        CHECK(b.value[BmSlaveAuthentic] == 1 && b.value[BmPdVerified] == 1 && s.adapter_watts == 120);
+        CHECK(sheng_battmgr_thermal_level_max(&b) == SHENG_BATTMGR_THERMAL_MAX_DEFAULT);
+
+        /* Genuine 0% flat battery (rm=0, fcc=5000 on both cells) MUST report 0% and raw_mah=0 (not discard valid gauges!) */
+        board[0x8a] = 0; board[0x8b] = 5000; board[0xa7] = 0; board[0xa8] = 5000;
+        battery[4] = 500; /* 5% stale BmCapacity should be overridden by valid 0/10000 gauges */
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 0 && s.raw_mah == 0 && s.charge_known && !s.fully_charged);
+
+        /* Zero-full broken gauge (PR #198 regression guard: fcc=0) MUST fall back to BmCapacity (63%), NOT false 100% */
+        board[0x8a] = 42; board[0x8b] = 0; board[0xa7] = 23; board[0xa8] = 26;
+        battery[4] = 6300;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 63 && s.charge_known && !s.fully_charged);
+
+        /* OS1.0.1.0: FG1 at 0x86/0x87, SlaveAuth=1 at 0x9d, FG2 at 0x9e/0x9f, PdVerified=1 at 0x14, PowerMax=67 at 0x2d, kb=0xdc.
+         * SMART_CHG (0x70) is unverified on OS1.0.1.0 so OP_BOARD_SET 0x70 MUST remain disabled even when charge_limit_pct=80. */
+        memset(board, 0, sizeof board);
+        battery[0] = 1; battery[2] = 1; battery[4] = 9000; battery[11] = 15;
+        board[0x03] = 1; board[0x14] = 1; board[0x26] = 1; board[0x2d] = 67;
+        board[0x86] = 4500; board[0x87] = 5000;
+        board[0x9d] = 1; board[0x9e] = 4500; board[0x9f] = 5000;
+        sheng_battmgr_init(&b);
+        sheng_battmgr_set_fw_variant(&b, ShengBattFwOs1);
+        CHECK(sheng_battmgr_fw_writes_allowed(&b) && !sheng_battmgr_smart_chg_allowed(&b));
+        keyboard_set_count = 0; keyboard_set_prop = 0; smart_chg_set_count = 0;
+        sheng_battmgr_keyboard(&b, 1);
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == 0xdcu);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xdcu);
+        sheng_battmgr_refresh(&b, 1);
+        run_cycle(&b);
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(smart_chg_set_count == 0); /* NEVER blindly write unverified 0x70 on OS1.0.1.0 */
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 90 && s.raw_mah == 9000 && b.value[BmGauge1Full] == 5000 && b.value[BmGauge2Full] == 5000);
+        CHECK(b.value[BmSlaveAuthentic] == 1 && b.value[BmPdVerified] == 1 && b.value[BmInputSuspend] == 1 && s.adapter_watts == 67);
+        CHECK(sheng_battmgr_thermal_level_max(&b) == SHENG_BATTMGR_THERMAL_MAX_DEFAULT);
+
+        /* uAh low-SoC (~1%) raw_mah scaling uses full > 100000 (not remaining > 100000): 90000 uAh -> 90 mAh */
+        board[0x86] = 45000; board[0x87] = 4500000; board[0x9e] = 45000; board[0x9f] = 4500000;
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 1 && s.raw_mah == 90);
+
+        memset(board, 0, sizeof board);
         board_answers = 0;
     }
 

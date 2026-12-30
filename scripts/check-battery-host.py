@@ -34,6 +34,11 @@ REQUIRED_BATTERY_TOKENS = (
     'setExternalChargeCapable(s.external && !s.charge_inhibited)',
     'BmSmartChg',
     'bm.smart_chg_mode',
+    'batt-fw',
+    'sheng_battmgr_enable_fw_probe',
+    'sheng_battmgr_fw_writes_allowed',
+    'sheng_charge_auth_set_fw_variant',
+    'sheng_charge_auth_set_fw_writes_allowed',
 )
 
 battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
@@ -42,8 +47,11 @@ if missing:
     raise SystemExit(f'FAIL battery contract: missing {missing} in ShengBattery.cpp')
 
 battmgr_src = (PACKAGE / 'ShengBattmgr.c').read_text()
-if 'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or 'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src:
-    raise SystemExit('FAIL battmgr contract: 0x2a (SHENG_BATTMGR_INPUT_SUSPEND) must be read-only, never written')
+if ('put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or
+    'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND_OS1)' in battmgr_src or
+    'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src or
+    'prop == SHENG_BATTMGR_INPUT_SUSPEND_OS1' in battmgr_src):
+    raise SystemExit('FAIL battmgr contract: 0x2a/0x26 (SHENG_BATTMGR_INPUT_SUSPEND*) must be read-only, never written')
 if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
     raise SystemExit('FAIL battmgr contract: missing OP_BOARD_SET write to SHENG_BATTMGR_SMART_CHG (0x70)')
 
