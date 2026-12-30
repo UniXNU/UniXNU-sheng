@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Exercise the GLINK byte order against an independent HMAC implementation. */
 #include "../ShengChargeAuth.h"
+#include "../ShengBattmgr.h"
+_Static_assert((int)ShengBattFwOs4024 == (int)ShengChargeFwOs4024 &&
+               (int)ShengBattFwOs4040 == (int)ShengChargeFwOs4040 &&
+               (int)ShengBattFwOs1 == (int)ShengChargeFwOs1 &&
+               (int)ShengBattFwCount == (int)ShengChargeFwCount,
+               "ShengBattmgr and ShengChargeAuth firmware variant enums diverged");
 #include <CommonCrypto/CommonHMAC.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -452,11 +458,165 @@ static void sharkywoa_parity(void) {
         require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
     }
 }
+static void run_variant_mipps(uint8_t variant, uint8_t slave_prop, uint8_t pd_prop, uint8_t fastchg_prop,
+                              uint8_t pdo2_prop, uint8_t svid_prop, uint8_t vdm_base, uint8_t vdm_state_prop,
+                              uint8_t vdm_digest_prop, uint8_t id_prop, uint8_t verified_prop,
+                              uint8_t comp_prop, uint8_t reverse_prop, const uint8_t exp_diag[ChargeDiagnosticCount]) {
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    ShengChargeAuth a;
+    uint8_t request[52], reply[52];
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_set_fw_variant(&a, variant);
+    sheng_charge_auth_reconnect(&a, 20);
+    require(a.fw_variant == variant, "reconnect did not preserve fw_variant");
+    sheng_charge_auth_observe(&a, 1, 6, 20);
+
+    uint64_t now = 20;
+    uint8_t gauge_chal[2][32] = {{0}};
+    uint8_t adapter_chal[16] = {0};
+    uint32_t vdm = 0, slave_marked = 0, seen_pd_get = 0, seen_pdo2 = 0, seen_svid = 0, seen_vdm_writes = 0;
+    uint32_t seen_digest = 0, seen_id = 0, seen_verified_set = 0, seen_reverse_set = 0, seen_comp_set = 0, seen_pd_set = 0;
+    uint32_t diag_seen = 0;
+    uint8_t diag_order[ChargeDiagnosticCount] = {0};
+
+    for (unsigned step = 0; step < 400 && a.state != ChargeDone && a.state != ChargeFailed; ++step) {
+        if (a.state == ChargeHostRole) a.host_ready = 1;
+        if (now < a.due_ms) now = a.due_ms;
+        unsigned n = sheng_charge_auth_next(&a, now, request);
+        if (!n) { now++; continue; }
+        const uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
+        memset(reply, 0, sizeof reply); store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
+        unsigned rn = 24;
+        if (a.state == ChargeDiagnostics && op == 0x50) {
+            require(diag_seen < ChargeDiagnosticCount, "too many diagnostic reads");
+            diag_order[diag_seen++] = (uint8_t)prop;
+            store(reply + 16, 0x100u + diag_seen);
+        } else if (op == 0x51) {
+            if (prop == 1) {
+                memcpy(gauge_chal[request[48]], request + 16, 32);
+            } else if (prop == slave_prop) {
+                require(word(request + 20) == 1, "slave mark must write 1");
+                slave_marked = 1;
+            } else if (prop >= (uint32_t)(vdm_base + 1) && prop <= (uint32_t)(vdm_base + 5)) {
+                vdm = prop - vdm_base;
+                seen_vdm_writes |= 1u << (vdm - 1);
+                if (prop == (uint32_t)(vdm_base + 5))
+                    for (unsigned i = 0; i < 16; ++i) adapter_chal[i] = request[16 + (i & ~3u) + 3 - (i & 3u)];
+            } else if (prop == verified_prop) {
+                require(word(request + 20) == 1, "verified write must be 1");
+                seen_verified_set = 1;
+            } else if (prop == reverse_prop) {
+                vdm = 8;
+                seen_reverse_set = 1;
+            } else if (prop == comp_prop) {
+                require(word(request + 20) == 1, "compensation write must be 1");
+                seen_comp_set = 1;
+            } else if (prop == pd_prop) {
+                require(word(request + 20) == 1, "pd_verified mark must be 1");
+                seen_pd_set = 1;
+            } else if (prop != 3) {
+                require(0, "unexpected OP_BOARD_SET property ID for firmware variant");
+            }
+        } else if (op == 0x50) {
+            if (prop == 1) {
+                hmac(gauge_key, 32, gauge_chal[request[48]], 32, reply + 16);
+                rn = 48;
+            } else if (prop == 3) store(reply + 16, 1); /* FG1 already authed; force FG2 challenge+mark on slave_prop! */
+            else if (prop == slave_prop) store(reply + 16, slave_marked);
+            else if (prop == pd_prop) { seen_pd_get = 1; store(reply + 16, 0); }
+            else if (prop == fastchg_prop) store(reply + 16, 0);
+            else if (prop == pdo2_prop) { seen_pdo2 = 1; store(reply + 16, 0x2d12c); }
+            else if (prop == svid_prop) { seen_svid = 1; store(reply + 16, 0x2717); }
+            else if (prop == vdm_state_prop) store(reply + 16, vdm);
+            else if (prop == vdm_digest_prop) {
+                seen_digest = 1;
+                uint8_t message[20], digest[32];
+                memcpy(message, adapter_chal, 16); memcpy(message + 16, "\x12\x34\x56\x78", 4);
+                hmac(adapter_key, 32, message, 20, digest);
+                for (unsigned i = 0; i < 16; ++i) reply[16 + i] = digest[(i & ~3u) + 3 - (i & 3u)];
+                rn = 32;
+            } else if (prop == id_prop) { seen_id = 1; store(reply + 16, 0x12345678); }
+            else require(0, "unexpected OP_BOARD_GET property ID for firmware variant");
+        }
+        sheng_charge_auth_receive(&a, reply, rn, now);
+    }
+    require(a.state == ChargeDone && a.adapter_verified == 1 && (a.gauge_verified & 3u) == 3u, "variant MiPPS flow did not complete");
+    require(slave_marked && seen_pd_get && seen_pdo2 && seen_svid && seen_vdm_writes == 0x1fu &&
+            seen_digest && seen_id && seen_verified_set && seen_reverse_set && seen_comp_set && seen_pd_set,
+            "variant MiPPS flow missed expected board properties");
+    require(diag_seen == ChargeDiagnosticCount && memcmp(diag_order, exp_diag, ChargeDiagnosticCount) == 0,
+            "variant diagnostic property table mismatch");
+}
+static void fw_variants(void) {
+    const ShengChargeCrypto crypto = {random_bytes, hmac};
+    ShengChargeAuth a;
+    uint8_t request[52], reply[52];
+
+    static const uint8_t diag_os4[ChargeDiagnosticCount] = {
+        0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23, 0x8f, 0x0d, 0x0e, 0x0f
+    };
+    static const uint8_t diag_os1[ChargeDiagnosticCount] = {
+        0x13, 0x15, 0x12, 0x2c, 0x2d, 0x27, 0x2b, 0xe7, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x1f, 0x8b, 0x09, 0x0a, 0x0b
+    };
+
+    /* 1. Full end-to-end MiPPS + slave gauge challenge/mark + 18-prop diag check on OS4.0.4.0 */
+    run_variant_mipps(ShengChargeFwOs4040, 0xa6, 0x18, 0x2b, 0x19, 0x17, 0x0c, 0x1a, 0x11, 0x16, 0x12, 0x13, 0x14, diag_os4);
+    /* 2. Full end-to-end MiPPS + slave gauge challenge/mark + 18-prop diag check on OS1.0.1.0 */
+    run_variant_mipps(ShengChargeFwOs1, 0x9d, 0x14, 0x27, 0x15, 0x13, 0x08, 0x16, 0x0d, 0x12, 0x0e, 0x0f, 0x10, diag_os1);
+
+    /* 3. Verify ChargeCheckFastchg uses 0x2b on OS4.0.4.0 and 0x27 on OS1.0.1.0 when PdVerified == 1 */
+    for (unsigned v = 1; v <= 2; ++v) {
+        const uint8_t slave_p = v == 1 ? 0xa6 : 0x9d;
+        const uint8_t pd_p = v == 1 ? 0x18 : 0x14;
+        const uint8_t fast_p = v == 1 ? 0x2b : 0x27;
+        sheng_charge_auth_init(&a, &crypto);
+        sheng_charge_auth_set_fw_variant(&a, (uint8_t)v);
+        sheng_charge_auth_observe(&a, 1, 6, 10);
+        uint64_t now = 10;
+        const uint8_t props[4] = {3, slave_p, pd_p, fast_p};
+        for (unsigned i = 0; i < 4; ++i) {
+            if (now < a.due_ms) now = a.due_ms;
+            unsigned n = sheng_charge_auth_next(&a, now, request);
+            require(n == 24 && word(request + 8) == 0x50 && word(request + 16) == props[i], "fastchg check prop mismatch");
+            memset(reply, 0, sizeof reply); store(reply, 32778); store(reply + 4, 1); store(reply + 8, 0x50);
+            store(reply + 12, props[i]); store(reply + 16, 1);
+            sheng_charge_auth_receive(&a, reply, 24, now);
+        }
+        require(a.adapter_verified == 1 && a.state == ChargeDiagnostics, "already-verified fastchg skip failed");
+    }
+
+    /* 4. UnknownFallback write gate: fw_writes_allowed=0 emits ZERO requests, survives reconnect(), and clamps bad variant */
+    sheng_charge_auth_init(&a, &crypto);
+    sheng_charge_auth_set_fw_variant(&a, 99u);
+    require(a.fw_variant == 0, "out-of-range fw_variant did not clamp to 0");
+    sheng_charge_auth_set_fw_writes_allowed(&a, 0);
+    sheng_charge_auth_reconnect(&a, 50);
+    require(a.fw_writes_blocked == 1, "reconnect cleared fw_writes_blocked");
+    sheng_charge_auth_observe(&a, 1, 6, 50);
+    require(sheng_charge_auth_next(&a, 50, request) == 0 && a.writes == 0 && a.reads == 0,
+            "UnknownFallback emitted charge-auth request while fw_writes_allowed=0");
+    /* Also verify next() gate independently when already online and then fw_writes_allowed flips to 0 */
+    sheng_charge_auth_set_fw_writes_allowed(&a, 1);
+    sheng_charge_auth_observe(&a, 1, 6, 55);
+    require(a.online == 1, "expected auth session online");
+    sheng_charge_auth_set_fw_writes_allowed(&a, 0);
+    require(sheng_charge_auth_next(&a, 55, request) == 0 && sheng_charge_auth_wait_ms(&a, 55) == 0 &&
+            a.writes == 0 && a.reads == 0,
+            "sheng_charge_auth_next/wait_ms active when fw_writes_allowed flipped to 0 while online");
+    /* Mid-flight set_fw_variant guard: ignored while pending */
+    sheng_charge_auth_set_fw_writes_allowed(&a, 1);
+    sheng_charge_auth_set_fw_variant(&a, 1);
+    sheng_charge_auth_observe(&a, 1, 6, 60);
+    require(sheng_charge_auth_next(&a, 60, request) == 24 && a.pending == 1, "expected in-flight request");
+    sheng_charge_auth_set_fw_variant(&a, 2);
+    require(a.fw_variant == 1, "set_fw_variant mutated table while request was pending");
+}
 int main(void) {
     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
     run(&authentic); run(&mismatch); run(&standard_pps);
     reconnect();
     delayed_svid_and_throttle();
     sharkywoa_parity();
-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
+    fw_variants();
+    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle, SharkyWoA 1:1 parity and OS4.0.24/OS4.0.4.0/OS1 variants");
 }

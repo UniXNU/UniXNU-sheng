@@ -37,6 +37,30 @@ extern "C" {
 #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
 #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
 #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4040 0xe5u
+#define SHENG_BATTMGR_KEYBOARD_PLUGIN_OS1 0xdcu
+#define SHENG_BATTMGR_INPUT_SUSPEND_OS1 0x26u
+
+/* HyperOS firmware variants verified across physical sheng units (Issue #259 / PR #198):
+ *   Os4024 (default): HyperOS 2/3 & OS4.0.24 (v1.1.2 baseline)
+ *   Os4040:           HyperOS OS4.0.4.0.XNXCNXM (qti_battery_charger.ko objdump + 3 units in #259:
+ *                     0x03..0x8b unshifted; 0xa5..0xe4 shifted +1: slave_auth=0xa6, fg2=0xa7/0xa8, kb=0xe5)
+ *   Os1:              HyperOS OS1.0.1.0 (PR #198 device-verified: fg1=0x86/0x87, fg2=0x9e/0x9f,
+ *                     slave_auth=0x9d, pd_verified=0x14, input_suspend=0x26, power_max=0x2d, kb=0xdc) */
+enum {
+    ShengBattFwOs4024 = 0,
+    ShengBattFwOs4040 = 1,
+    ShengBattFwOs1 = 2,
+    ShengBattFwCount = 3
+};
+enum {
+    ShengBattFwStatePinned = 0,
+    ShengBattFwStateProbing = 1,
+    ShengBattFwStateDetected = 2,
+    ShengBattFwStateUnknownFallback = 3
+};
+#define SHENG_BATTMGR_FW_PROBE_COUNT 10u
+#define SHENG_BATTMGR_FW_PROBE_MAX_RETRIES 3u
 #define SHENG_BATTMGR_REQUEST_BYTES 24u
 #define SHENG_BATTMGR_ENABLE_BYTES 28u
 #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
@@ -101,6 +125,14 @@ typedef struct {
     uint8_t fcc_tries;
     uint32_t fcc_sets;
     int32_t fcc_result;
+    uint8_t fw_variant;           /* ShengBattFwOs4024 (default), ShengBattFwOs4040, or ShengBattFwOs1 */
+    uint8_t fw_state;             /* ShengBattFwStatePinned/Probing/Detected/UnknownFallback */
+    uint8_t fw_probe_cursor;      /* 0..10 read-only BOARD_GET probe index */
+    uint8_t fw_probe_in_flight;   /* 1 while awaiting a read-only firmware-probe reply */
+    uint16_t fw_probe_valid_mask; /* bit i set iff probe i answered with result == 0 */
+    uint8_t fw_probe_had_error;   /* 1 if any probe in the current pass timed out or returned non-zero result */
+    uint8_t fw_probe_retries;     /* bounded retry counter for transient boot probe errors */
+    int32_t fw_probe_vals[SHENG_BATTMGR_FW_PROBE_COUNT];
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
@@ -176,6 +208,24 @@ int sheng_battmgr_power_change(int *last_external, int external_known, int exter
 int sheng_battmgr_root_ac_sync(int *root_ac_sent, int external_known, int external, int has_root);
 /* Returns 1 when a power-change edge should request user activity (honors WakeOnACChange while panel is off). */
 int sheng_battmgr_should_request_user_active(int power_change, int wake_on_ac, int panel_off);
+/* Select explicit HyperOS firmware property table (defaults to ShengBattFwOs4024; out-of-range clamps to default). */
+void sheng_battmgr_set_fw_variant(ShengBattmgr *b, uint8_t variant);
+/* Start read-only 10-property BOARD_GET firmware auto-detection (runs before any BOARD_SET writes). */
+void sheng_battmgr_enable_fw_probe(ShengBattmgr *b);
+/* Non-zero while read-only firmware auto-detection is still in progress. */
+int sheng_battmgr_fw_probing(const ShengBattmgr *b);
+/* Non-zero iff firmware variant is explicitly pinned or cleanly detected (gates all OP_BOARD_SET writes). */
+int sheng_battmgr_fw_writes_allowed(const ShengBattmgr *b);
+/* Non-zero iff OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG) is verified for the active variant
+ * (verified on OS4.0.24 & OS4.0.4.0 via qti_battery_charger.ko; disabled on OS1.0.1.0 & UnknownFallback). */
+int sheng_battmgr_smart_chg_allowed(const ShengBattmgr *b);
+/* Resolve board/battery/USB property ID for a field under the given firmware variant (no blind global +1). */
+uint8_t sheng_battmgr_field_prop(uint8_t variant, unsigned field);
+uint8_t sheng_battmgr_keyboard_prop(uint8_t variant);
+/* Pure read-only firmware variant classifier from 10 BOARD_GET probes
+ * ({0x86, 0x87, 0x8a, 0x8b, 0x9d, 0x9e, 0x9f, 0xa6, 0xa7, 0xa8}) and explicit result==0 valid_mask;
+ * returns ShengBattFwOs1 / ShengBattFwOs4040 / ShengBattFwOs4024 when exactly one variant matches, else -1. */
+int sheng_battmgr_detect_fw_variant(const int32_t vals[SHENG_BATTMGR_FW_PROBE_COUNT], uint16_t valid_mask);
 
 #ifdef __cplusplus
 }

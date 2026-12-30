@@ -170,6 +170,40 @@ class ShengBattery : public IOPMPowerSource {
     // Alt Mode. Enabled by default when DP PAN is active; override with dp-uor=0.
     bool dpSwapEnabled = true, dpSwapArmed = false;
     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
+    uint8_t battFwVariant = ShengBattFwOs4024;
+    bool battFwPinned = false;
+    uint8_t lastLoggedFwState = 0xffu, lastLoggedFwVariant = 0xffu;
+    static_assert((int)ShengBattFwOs4024 == (int)ShengChargeFwOs4024 &&
+                  (int)ShengBattFwOs4040 == (int)ShengChargeFwOs4040 &&
+                  (int)ShengBattFwOs1 == (int)ShengChargeFwOs1 &&
+                  (int)ShengBattFwCount == (int)ShengChargeFwCount,
+                  "ShengBattmgr and ShengChargeAuth firmware variant enums must stay aligned");
+
+    void drainInboxRing() {
+        if (!ringLock) return;
+        IOSimpleLockLock(ringLock);
+        ringHead = 0;
+        ringCount = 0;
+        IOSimpleLockUnlock(ringLock);
+    }
+
+    void syncFwAuthState() {
+        const int writesOk = sheng_battmgr_fw_writes_allowed(&bm);
+        sheng_charge_auth_set_fw_writes_allowed(&auth, writesOk);
+        if (!sheng_battmgr_fw_probing(&bm) && !auth.pending) {
+            sheng_charge_auth_set_fw_variant(&auth, bm.fw_variant);
+            if (bm.fw_state != lastLoggedFwState || bm.fw_variant != lastLoggedFwVariant) {
+                lastLoggedFwState = bm.fw_state;
+                lastLoggedFwVariant = bm.fw_variant;
+                if (writesOk) {
+                    IOLog("sheng battery: fw variant=%u state=%u\n", (unsigned)bm.fw_variant, (unsigned)bm.fw_state);
+                } else {
+                    IOLog("sheng battery: fw variant unknown (state=%u valid=0x%x err=%u); BOARD_SET writes disabled (pin with batt-fw=0|1|2)\n",
+                          (unsigned)bm.fw_state, (unsigned)bm.fw_probe_valid_mask, (unsigned)bm.fw_probe_had_error);
+                }
+            }
+        }
+    }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
@@ -623,11 +657,13 @@ class ShengBattery : public IOPMPowerSource {
 
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 ||
+        if (auth.pending || bm.fw_probe_in_flight || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 ||
             bm.suspend_in_flight >= 0 || bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u) return;
+        syncFwAuthState();
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
-        if (!n) {
+        const int writesOk = sheng_battmgr_fw_writes_allowed(&bm);
+        if (!n && writesOk) {
             if (auth.state == ChargeHostRole) {
                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
                 // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
@@ -640,7 +676,7 @@ class ShengBattery : public IOPMPowerSource {
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
-        if (!n) {
+        if (!n && writesOk) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
             if (delay) authTimer->setTimeoutMS(delay);
         }
@@ -937,8 +973,14 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
+                self->drainInboxRing();
                 sheng_battmgr_init(&self->bm);
+                if (self->battFwPinned) sheng_battmgr_set_fw_variant(&self->bm, self->battFwVariant);
+                else sheng_battmgr_enable_fw_probe(&self->bm);
+                self->lastLoggedFwState = self->lastLoggedFwVariant = 0xffu;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                sheng_charge_auth_set_fw_variant(&self->auth, self->bm.fw_variant);
+                sheng_charge_auth_set_fw_writes_allowed(&self->auth, sheng_battmgr_fw_writes_allowed(&self->bm));
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
@@ -987,8 +1029,14 @@ class ShengBattery : public IOPMPowerSource {
                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
+                self->drainInboxRing();
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                if (self->battFwPinned) sheng_battmgr_set_fw_variant(&self->bm, self->battFwVariant);
+                else sheng_battmgr_enable_fw_probe(&self->bm);
+                self->lastLoggedFwState = self->lastLoggedFwVariant = 0xffu;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
+                sheng_charge_auth_set_fw_variant(&self->auth, self->bm.fw_variant);
+                sheng_charge_auth_set_fw_writes_allowed(&self->auth, sheng_battmgr_fw_writes_allowed(&self->bm));
                 self->cableKnown = self->usbDisconnected = false;
             }
         }
@@ -1109,6 +1157,27 @@ class ShengBattery : public IOPMPowerSource {
 public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
+        uint32_t fwVar = 0;
+        lastLoggedFwState = lastLoggedFwVariant = 0xffu;
+        if (PE_parse_boot_argn("batt-fw", &fwVar, sizeof fwVar)) {
+            if (fwVar < ShengBattFwCount) {
+                battFwPinned = true;
+                battFwVariant = static_cast<uint8_t>(fwVar);
+                sheng_battmgr_set_fw_variant(&bm, battFwVariant);
+                lastLoggedFwState = bm.fw_state;
+                lastLoggedFwVariant = bm.fw_variant;
+                IOLog("sheng battery: fw variant=%u pinned via batt-fw\n", (unsigned)battFwVariant);
+            } else {
+                battFwPinned = false;
+                battFwVariant = ShengBattFwOs4024;
+                sheng_battmgr_enable_fw_probe(&bm);
+                IOLog("sheng battery: ignoring invalid batt-fw=%u, using read-only auto-probe\n", (unsigned)fwVar);
+            }
+        } else {
+            battFwPinned = false;
+            battFwVariant = ShengBattFwOs4024;
+            sheng_battmgr_enable_fw_probe(&bm);
+        }
         sheng_battmgr_ac_debounce_init(&acDebounce);
         sheng_ct_init(&chargeThermal);
         uint32_t authentication = 1;
@@ -1123,6 +1192,8 @@ public:
         PE_parse_boot_argn(kArgChargeThermal, &chargeThermalArg, sizeof chargeThermalArg);
         chargeThermalEnabled = chargeThermalArg != 0;
         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
+        sheng_charge_auth_set_fw_variant(&auth, bm.fw_variant);
+        sheng_charge_auth_set_fw_writes_allowed(&auth, sheng_battmgr_fw_writes_allowed(&bm));
         uint32_t ma = 0;
         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
