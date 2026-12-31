@@ -144,6 +144,7 @@ IOMemoryMap *gTlmmMap;
 uintptr_t gTlmm;
 uint32_t gSaved[SHENG_SLEEP_GPIO_COUNT], gAsleep[SHENG_SLEEP_GPIO_COUNT];
 volatile int gLidClosedAtSleep;
+volatile int gSleepLidWakeArmed;   // lid was closed when this sleep began, or has been seen closed during it
 volatile int gSource;   // sheng_wake_source of the last wake
 const uint32_t kWakeSpis[] = {SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID};
 
@@ -152,6 +153,12 @@ volatile uint32_t *reg(uint32_t gpio, uint32_t offset) {
 }
 void barrier() {__asm__ volatile("dsb sy" ::: "memory");}
 int lidClosed() {return !sheng_sleep_lid_wakes(*reg(SHENG_SLEEP_LID_GPIO, kIo));}
+
+void clearApStatuses() {
+    for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
+        if (sheng_sleep_clear_ap_status(i, gSaved[i])) *reg(i, kIntrStatus) = 0;
+    }
+}
 
 void prepare() {
     gSource = ShengWakeNone;
@@ -170,12 +177,16 @@ void prepare() {
     const uint32_t lidArmedCfg = sheng_sleep_lid_cfg(gSaved[SHENG_SLEEP_LID_GPIO], closedAtSleep);
     gAsleep[SHENG_SLEEP_LID_GPIO] = sheng_power_lid_sleep_cfg(gSaved[SHENG_SLEEP_LID_GPIO], lidArmedCfg,
                                                               SHENG_SLEEP_INTR_ENABLE, sheng_power_read_settings());
+    gSleepLidWakeArmed = closedAtSleep ? 1 : 0;
     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gAsleep[i];
     }
     // Preserve pending lid-open status when a generation-bound wake intent arrived during WillSleep;
     // otherwise clear latched edge status so only motion while asleep raises the summary.
     if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+    // Disabling a pin does not clear its raw latched status, and every AP pin shares the TLMM summary. Clear every AP pin so a
+    // stale status cannot raise SPI 208 the moment the wait starts.
+    clearApStatuses();
     barrier();
     if (qcom_pmgr_platform_sleep_enter) qcom_pmgr_platform_sleep_enter();
     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
@@ -183,8 +194,28 @@ void prepare() {
 
 int shouldWake(uint32_t intid) {
     if (intid == SHENG_SLEEP_LID_INTID) {
-        if (sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) && !lidClosed()) {gSource = ShengWakeLid; return 1;}
+        const uint32_t lidStatus = *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) & 1u;
+        if (!lidStatus) {
+            // The shared summary was raised by another TLMM pin; clear its latched status and keep waiting.
+            clearApStatuses();
+            barrier();
+            return 0;
+        }
+        if (!lidClosed()) {
+            if (sheng_sleep_lid_wake_allowed(sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL) ? 1 : 0, 0,
+                                             gSleepLidWakeArmed ? 1 : 0)) {
+                gSource = ShengWakeLid;
+                return 1;
+            }
+            *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+            clearApStatuses();
+            barrier();
+            return 0;
+        }
+        // Closing the lid during sleep arms the later open as a wake.
+        gSleepLidWakeArmed = 1;
         *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+        clearApStatuses();
         barrier();
         sheng_sleep_stats[4] = sheng_sleep_stats[4] + 1;
         return 0;

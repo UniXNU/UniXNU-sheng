@@ -90,6 +90,25 @@ static void lid_open_before_wait_wakes_at_once(void)
     CHECK(sheng_sleep_lid_wakes(1u) == 1);
 }
 
+static void ap_status_clearing_scope(void)
+{
+    CHECK(sheng_sleep_clear_ap_status(62, (3u << 5) | 1u));
+    CHECK(sheng_sleep_clear_ap_status(79, (3u << 5) | 0u));          // raw status latches even with enable off
+    CHECK(!sheng_sleep_clear_ap_status(SHENG_SLEEP_LID_GPIO, LID_CFG)); // lid handled separately
+    CHECK(!sheng_sleep_clear_ap_status(36, (3u << 5) | 1u));          // reserved secure pins
+    CHECK(!sheng_sleep_clear_ap_status(10, (0u << 5) | 1u));          // another processor's pin
+    CHECK(!sheng_sleep_clear_ap_status(SHENG_SLEEP_GPIO_COUNT, (3u << 5) | 1u));
+}
+
+static void lid_wake_requires_closed_during_sleep(void)
+{
+    CHECK(sheng_sleep_lid_wake_allowed(1, 0, 1));
+    CHECK(!sheng_sleep_lid_wake_allowed(1, 0, 0));   // open at sleep: a shared TLMM summary is not a lid wake
+    CHECK(!sheng_sleep_lid_wake_allowed(0, 0, 1));
+    CHECK(!sheng_sleep_lid_wake_allowed(1, 1, 1));
+    CHECK(!sheng_sleep_lid_wake_allowed(0, 1, 0));
+}
+
 static void power_pressed_wakes(void) {CHECK(sheng_sleep_power_wakes(0x80u, 0) == 1); CHECK(sheng_sleep_power_wakes(0xc0u, 0x40u) == 1);}
 static void power_latched_counts_as_pressed(void) {CHECK(sheng_sleep_power_wakes(0, 0x80u) == 1);}
 static void power_idle_sleeps(void)
@@ -212,6 +231,8 @@ int main(void)
     lid_level_high_when_closed_at_sleep();
     lid_unchanged_when_open_at_sleep();
     lid_open_before_wait_wakes_at_once();
+    ap_status_clearing_scope();
+    lid_wake_requires_closed_during_sleep();
     power_pressed_wakes();
     power_latched_counts_as_pressed();
     power_idle_sleeps();

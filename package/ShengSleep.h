@@ -53,6 +53,22 @@ static inline void sheng_sleep_tlmm_keep(const uint32_t cfg[SHENG_SLEEP_GPIO_COU
 // Clear the lid pin's latched status before every sleep wait.
 static inline int sheng_sleep_clear_lid_status(int closed) {(void)closed; return 1;}
 
+// Every AP-routed pin shares the TLMM summary interrupt (SPI 208), and raw status latches even while a pin's interrupt is disabled.
+// Clear those latched statuses on entering sleep and when a summary arrives without the lid's own status, so a non-lid pin cannot
+// wake the system as a lid-open event. Pins routed to another processor are left alone.
+static inline int sheng_sleep_clear_ap_status(uint32_t gpio, uint32_t cfg)
+{
+    return gpio != SHENG_SLEEP_LID_GPIO && sheng_sleep_pin_usable(gpio) &&
+           SHENG_SLEEP_INTR_TARGET(cfg) == SHENG_SLEEP_TARGET_AP;
+}
+
+// A lid-open edge wakes only when the lid was closed as the sleep began or has been observed closed during this sleep. A lid that
+// was already open cannot be the cause of a wake; any pending summary came from a shared TLMM pin.
+static inline int sheng_sleep_lid_wake_allowed(int wake_on_clamshell, int lid_closed_now, int lid_closed_this_sleep)
+{
+    return wake_on_clamshell && !lid_closed_now && lid_closed_this_sleep;
+}
+
 // The lid pin's INTR_CFG while asleep: level high and enabled when the lid was closed as the sleep began, else unchanged.
 static inline uint32_t sheng_sleep_lid_cfg(uint32_t cfg, int closed_when_sleep_began)
 {
