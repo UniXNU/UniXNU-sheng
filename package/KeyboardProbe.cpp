@@ -882,10 +882,18 @@ bool handleFrame() {
                 bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
                 wn8030_keep_lone_contact = savedLone;
             }
-            bool activeCover = (f.kind != Wn8030Touchpad) || (touchpad[1] != 0);
-            if (!activeCover) {
-                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
-                    if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
+            bool activeCover = false;
+            if (f.kind == Wn8030Touchpad) {
+                activeCover = touchpad[1] != 0;
+                if (!activeCover) {
+                    for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
+                        if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
+                    }
+                }
+            } else {
+                // The cover also sends empty keyboard/consumer reports; only a real key or modifier is user activity.
+                for (uint32_t i = 1; i < f.length; ++i) {
+                    if (f.report[i] != 0) {activeCover = true; break;}
                 }
             }
             if (activeCover) {
