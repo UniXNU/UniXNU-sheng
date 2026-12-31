@@ -968,3 +968,105 @@ size_t qcom_pmgr_format_audit(const QcomPmgrState *st, QcomPmgrMode mode, unsign
                 tmp.gdsc_guard_skips, prc, st->sleep_synth_ok, st->sleep_synth_refused);
     return pos;
 }
+
+static int sleep_plan_lookup(const QcomPmgrTcsPlan *plan, uint32_t addr, uint32_t *data)
+{
+    for (unsigned i = 0u; i < plan->sleep_count; ++i) {
+        if (plan->sleep_addr[i] == addr) {
+            if (data) *data = plan->sleep_data[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int resource_guarded(const QcomPmgrState *st, const QcomPmgrRpmhRes *r)
+{
+    if (r->guard_gdsc < 0) return 0;
+    const int gi = gdsc_index(st, (uint32_t)r->guard_gdsc);
+    return gi >= 0 && st->gdsc[gi].hw_probed && st->gdsc[gi].hw_on;
+}
+
+size_t qcom_pmgr_format_sleep_audit(const QcomPmgrState *st, const QcomPmgrTcsPlan *plan,
+                                    QcomPmgrMode mode, unsigned ncpt, int rc,
+                                    char *out, size_t cap)
+{
+    if (!st || !st->soc || !plan || !out || cap == 0u) return 0u;
+    size_t pos = 0u;
+    out[0] = '\0';
+
+    pmgr_append(out, cap, &pos,
+                "[pmgr last-sleep] mode=%u ncpt=%u rc=%d sleep=%u wake=%u\n",
+                (unsigned)mode, ncpt ? ncpt : 16u, rc,
+                plan->sleep_count, plan->wake_count);
+
+    /* Every board VRM rail: did the programmed SLEEP TCS actually turn it off? */
+    for (uint32_t i = 0u; i < st->rpmh_count; ++i) {
+        const QcomPmgrRpmhRes *r = &st->rpmh[i];
+        if (!r->bound || r->kind != QCOM_PMGR_RPMH_VRM) continue;
+        uint32_t ax = 0u, ay = 0u, data = 0u;
+        int all_allow = 1;
+        const int active = qcom_pmgr_rpmh_aggregate(st, (int)i, &ax, &ay, NULL, &all_allow);
+        const int guarded = resource_guarded(st, r);
+        const int in_plan = sleep_plan_lookup(plan, r->address + 4u, &data);
+        const char *state;
+        if (!active) state = "off(no-vote)";
+        else if (guarded) state = "KEEP(guard)";
+        else if (!all_allow) state = "KEEP(blocked)";
+        else if (in_plan && data == 0u) state = "OFF(sleep-tcs=0)";
+        else if (in_plan) state = "SLEEP(data!=0)";
+        else state = "KEEP(no-tcs)";
+        pmgr_append(out, cap, &pos, "[pmgr sleep rail] %-8s %-17s act=%u/%u", r->name, state, ax, ay);
+        if (active && !all_allow) {
+            int first = 1;
+            for (unsigned c = 0u; c < QCOM_PMGR_RPMH_MAX_CLIENTS; ++c) {
+                if (!r->votes[c].active || r->votes[c].allow_sleep_drop) continue;
+                pmgr_append(out, cap, &pos, "%s%s*", first ? " blocked=" : ",", qcom_pmgr_client_name(st, r->votes[c].client_id));
+                first = 0;
+            }
+        }
+        if (guarded) {
+            const int gi = gdsc_index(st, (uint32_t)r->guard_gdsc);
+            if (gi >= 0) pmgr_append(out, cap, &pos, " guard=%s", st->soc->gdscs[gi].name);
+        }
+        pmgr_append(out, cap, &pos, "\n");
+    }
+
+    /* Non-VRM resources that are not fully dropped by the sleep plan. */
+    pmgr_append(out, cap, &pos, "[pmgr sleep skip]");
+    int any = 0;
+    for (uint32_t i = 0u; i < st->rpmh_count; ++i) {
+        const QcomPmgrRpmhRes *r = &st->rpmh[i];
+        if (!r->bound || r->kind == QCOM_PMGR_RPMH_VRM || !(r->flags & QCOM_PMGR_RPMH_F_SLEEP_DROP)) continue;
+        uint32_t ax = 0u, ay = 0u, data = 0u;
+        int all_allow = 1;
+        const int active = qcom_pmgr_rpmh_aggregate(st, (int)i, &ax, &ay, NULL, &all_allow);
+        const int guarded = resource_guarded(st, r);
+        const int in_plan = sleep_plan_lookup(plan, r->address, &data);
+        const int floor = r->kind == QCOM_PMGR_RPMH_BCM && (r->sleep_floor_x || r->sleep_floor_y);
+        if (guarded) {
+            const int gi = gdsc_index(st, (uint32_t)r->guard_gdsc);
+            pmgr_append(out, cap, &pos, " %s=guard(%s)", r->name, gi >= 0 ? st->soc->gdscs[gi].name : "?");
+            any = 1;
+        } else if (active && !all_allow) {
+            pmgr_append(out, cap, &pos, " %s=blocked(", r->name);
+            int first = 1;
+            for (unsigned c = 0u; c < QCOM_PMGR_RPMH_MAX_CLIENTS; ++c) {
+                if (!r->votes[c].active || r->votes[c].allow_sleep_drop) continue;
+                pmgr_append(out, cap, &pos, "%s%s*", first ? "" : ",", qcom_pmgr_client_name(st, r->votes[c].client_id));
+                first = 0;
+            }
+            pmgr_append(out, cap, &pos, ")");
+            any = 1;
+        } else if (!in_plan) {
+            pmgr_append(out, cap, &pos, " %s=no-tcs", r->name);
+            any = 1;
+        } else if (floor) {
+            pmgr_append(out, cap, &pos, " %s=floor(%u/%u)", r->name, r->sleep_floor_x, r->sleep_floor_y);
+            any = 1;
+        }
+    }
+    if (!any) pmgr_append(out, cap, &pos, " none");
+    pmgr_append(out, cap, &pos, "\n");
+    return pos;
+}

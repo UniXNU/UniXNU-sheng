@@ -339,6 +339,32 @@ int powerRails(bool shared, bool pcie, bool on = true) {
         }
         native_wifi_pmic[22] = enabledMask | (apid < 0 ? 0 : 1u << (8 + i)) | waited << 16;
     }
+    if (!on && shared) {
+        // Read back the PMIC enable bit (0x46 bit 7) after the active TCS disable:
+        // the five rails with a known PPID must report disabled; ldob15's PPID is unknown.
+        int apids[sizeof kRails / sizeof kRails[0]];
+        uint32_t offEnabled = 0, offKnown = 0;
+        unsigned offWaited = 0;
+        for (unsigned i = 0; i < sizeof kRails / sizeof kRails[0]; ++i) {
+            apids[i] = -1;
+            if (!kRails[i].ppid) continue;
+            int owner = -1;
+            const int apid = pmicApid(gPmic, kRails[i].ppid, &owner);
+            if (apid >= 0) {apids[i] = apid; offKnown |= 1u << i;}
+        }
+        for (; offWaited < 50u; ++offWaited) {
+            offEnabled = 0;
+            for (unsigned i = 0; i < sizeof kRails / sizeof kRails[0]; ++i) {
+                if (apids[i] < 0) continue;
+                uint8_t en = 0;
+                if (!br_read8(gPmic.obs.va, &gPmic.arb, apids[i], 0x46, &en) && (en & 0x80)) offEnabled |= 1u << i;
+            }
+            if (!(offEnabled & offKnown)) break;
+            IOSleep(1);
+        }
+        native_wifi_logf(4, "wifi: WCN rails off vote=0x%02x pmic_en=0x%02x known=0x%02x waited=%u",
+                         result, offEnabled, offKnown, offWaited);
+    }
     if (pcie) {
         if (on) {
             uint32_t vote = 0u;

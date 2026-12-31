@@ -59,6 +59,7 @@ struct PmgrRuntime {
     uint32_t lastSleepCmds;
     uint32_t lastWakeCmds;
     int32_t  lastSleepRc;
+    char     lastSleepAudit[2048];
 };
 
 PmgrRuntime gPmgr;
@@ -306,6 +307,8 @@ int programSleepTcsLocked(bool clearOnly, QcomPmgrMode mode) {
     gPmgr.sleepProgs++;
     gPmgr.lastSleepCmds = plan.sleep_count;
     gPmgr.lastWakeCmds  = plan.wake_count;
+    (void)qcom_pmgr_format_sleep_audit(&gPmgr.state, &plan, mode, gPmgr.ncpt, 0,
+                                       gPmgr.lastSleepAudit, sizeof gPmgr.lastSleepAudit);
     return 0;
 }
 
@@ -619,6 +622,7 @@ extern "C" size_t qcom_pmgr_audit_format(char *out, size_t cap) {
     (void)qcom_pmgr_gdsc_probe_all(&gPmgr.state, &kHwIo);
     const QcomPmgrMode mode = static_cast<QcomPmgrMode>(__atomic_load_n(&gPmgr.mode, __ATOMIC_ACQUIRE));
     size_t pos = qcom_pmgr_format_audit(&gPmgr.state, mode, gPmgr.ncpt, out, cap);
+    if (gPmgr.lastSleepAudit[0]) fmtAppend(out, cap, pos, "%s", gPmgr.lastSleepAudit);
     fmtAppend(out, cap, pos,
               "[pmgr rt] active=%u(to=%u) prog=%u clr=%u busy=%u last=%u/%u rc=%d aoss_mol=%u(rc=%d) sync_arcs=%u(%u) smp2p=%d(rc=%d)\n",
               gPmgr.activeTxns, gPmgr.activeTimeouts,

@@ -442,6 +442,16 @@ static int test_rpmh_vcd_vrm_and_guards(void)
     char buf[4096];
     const size_t len = qcom_pmgr_format_audit(&st, QCOM_PMGR_MODE_S3, 16u, buf, sizeof buf);
     CHECK(len > 0u && strstr(buf, "[pmgr sm8550/sheng]") != NULL && strstr(buf, "SN0") != NULL);
+
+    /* Sleep-vote audit formatter: reports VRM sleep-TCS outcome and skipped BCM/ARC entries. */
+    QcomPmgrTcsPlan sleep_plan;
+    CHECK(qcom_pmgr_build_sleep_tcs(&st, QCOM_PMGR_MODE_S3, 16u, &sleep_plan) == QcomPmgrOk);
+    char sleep_buf[4096];
+    const size_t sleep_len = qcom_pmgr_format_sleep_audit(
+        &st, &sleep_plan, QCOM_PMGR_MODE_S3, 16u, 0, sleep_buf, sizeof sleep_buf);
+    CHECK(sleep_len > 0u && strstr(sleep_buf, "[pmgr last-sleep]") != NULL &&
+          strstr(sleep_buf, "[pmgr sleep rail]") != NULL &&
+          strstr(sleep_buf, "[pmgr sleep skip]") != NULL);
     return 0;
 }
 

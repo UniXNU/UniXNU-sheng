@@ -303,9 +303,12 @@ unsigned qcom_pmgr_emit_sleep_tcs(const QcomPmgrSocDesc *soc, const QcomRscLayou
                                   unsigned ncpt, const QcomPmgrTcsPlan *plan,
                                   QcomRpmhWrite *writes, unsigned capacity);
 
-/* ---- Audit formatter ---- */
+/* ---- Audit formatters ---- */
 size_t qcom_pmgr_format_audit(const QcomPmgrState *st, QcomPmgrMode mode, unsigned ncpt,
                               char *out, size_t cap);
+size_t qcom_pmgr_format_sleep_audit(const QcomPmgrState *st, const QcomPmgrTcsPlan *plan,
+                                    QcomPmgrMode mode, unsigned ncpt, int rc,
+                                    char *out, size_t cap);
 
 #ifdef __cplusplus
 }
