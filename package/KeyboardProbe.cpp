@@ -1043,6 +1043,19 @@ void serve() {
             const bool sleeping = &sheng_system_sleeping &&
                                   __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
             if (sleeping) {
+                // Opening the lid wakes the platform into DarkWake before IOKit clears sheng_system_sleeping.
+                // Report the hall change now so the power manager can promote it to a full wake; the
+                // controller itself is recovered once the system is awake.
+                const uint32_t hall = __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE);
+                if (hall != kb->hallSeen) {
+                    const bool wasLid = kb->lid;
+                    kb->hallSeen = hall;
+                    kb->lid = !level(PinLid);
+                    kb->tablet = !level(PinTablet);
+                    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~0xff) | (int32_t)(hall << 8);
+                    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);
+                    publishLid(kb->lid, kb->lid != wasLid);
+                }
                 assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(1000));
                 const bool stillSleeping = &sheng_system_sleeping &&
                                            __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
