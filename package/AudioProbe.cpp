@@ -214,7 +214,7 @@ struct Audio {
     bool outputFault, inputFault, outputBlocked, inputBlocked;
     bool legacyGraphs, stockGraphs;
     bool priming, stockDapEnabled, outputMapUncertain, inputMapUncertain;
-    bool micHardwareReady;
+    bool micHardwareReady, micSuspended;
     uint32_t micGraphMask, inputRecoveryAttempts;
     Cs35HaloRuntime *ampRuntime;
     ShengFbEqState legacyEq;
@@ -1200,6 +1200,8 @@ bool askCapture(uint64_t n) {
 }
 
 void stopInput();
+void micSuspend();
+bool micResume();
 void startInput() {
     if (gAudio.capturing || !gAudio.micReady || gAudio.inputBlocked || !gAudio.up || nowMs() < gAudio.inputRetry) return;
     uint8_t b[GPR_MAX_PACKET];
@@ -1360,10 +1362,12 @@ void serve(uint32_t ms) {
                 gAudio.stopAsked = 0;
                 if (gAudio.running) stopOutput();
                 if (gAudio.capturing) stopInput();
+                micSuspend();
                 __atomic_store_n(&gAudio.sleepAcked, __atomic_load_n(&gAudio.sleepSeq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
             } else {
                 if (gAudio.wasSleeping) {
                     gAudio.wasSleeping = false;
+                    micResume();
                     gAudio.outputRetry = 0;
                     gAudio.inputRetry = 0;
                 }
@@ -1610,6 +1614,7 @@ bool micPrm() {
 // SoundWire command FIFO of the TX master (v2.0 layout).
 struct Swr {Region r; uint8_t id;};
 Swr gSwr;
+Region gMicTx;
 uint32_t swrPack(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {return reg | (uint32_t)id << 16 | (uint32_t)dev << 20 | (uint32_t)data << 24;}
 uint8_t nextId() {gSwr.id = gSwr.id < 14 ? gSwr.id + 1 : 0; return gSwr.id;}
 bool swrWrite(uint8_t dev, uint16_t reg, uint8_t value) {
@@ -1714,7 +1719,7 @@ bool recoverStockInput() {
     IOLog("[audio-stock] capture-recovered=%u map=separate\n", gAudio.inputRecoveryAttempts);
     return true;
 }
-bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
+bool micCodecConfig(uint8_t dev, uintptr_t tx, uintptr_t m) {
     capStage(1);
     // Codec start (the codec driver's io_init), with the hardware's 1 ms and 10 ms waits.
     bool ok = swrUpdate(dev, 0x3103, 0x0e, 0x0e) && swrUpdate(dev, 0x3103, 0x80, 0x80);
@@ -1765,6 +1770,11 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     wr32(tx, 0x400, (rd32(tx, 0x400) & ~0x3fu) | 4 | 0x10);
     wr32(tx, 0x400, rd32(tx, 0x400) | 0x20);
     capStage(5);
+    return true;
+}
+
+bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
+    if (!micCodecConfig(dev, tx, m)) return false;
     // The DSP's capture graphs.
     uint8_t b[GPR_MAX_PACKET];
     if (!openMicGraphs()) return false;
@@ -1830,7 +1840,7 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     return gAudio.micReady;
 }
 
-bool micBringUp() {
+bool micInitHardware(uint8_t &outDev, uintptr_t &outTx, uintptr_t &outM) {
     const uint64_t t0 = nowMs();
     micStage(1);
     if (!micRail()) {micFail(1); return false;}
@@ -1857,8 +1867,8 @@ bool micBringUp() {
     wr32(slew.va, (uint32_t)(kLpassSlew & 0xfff), sv);
     micStage(5);
     // VA macro frame sync generator (the TX macro's fsgen), then the TX macro MCLK and its SoundWire clock with a reset pulse.
-    Region va, tx;
-    if (!mapRegion(kVaMacro, 0x1000, va) || !mapRegion(kTxMacro, 0x1000, tx)) {micFail(5); return false;}
+    Region va;
+    if (!mapRegion(kVaMacro, 0x1000, va) || !mapRegion(kTxMacro, 0x1000, gMicTx)) {micFail(5); return false;}
     wr32(va.va, 0x0, rd32(va.va, 0x0) | 1);
     wr32(va.va, 0x4, rd32(va.va, 0x4) | 3);
     wr32(va.va, 0x4, (rd32(va.va, 0x4) & ~2u) | 1);
@@ -1869,13 +1879,13 @@ bool micBringUp() {
     wr32(va.va, 0x8, rd32(va.va, 0x8) | 2);
     wr32(va.va, 0x8, rd32(va.va, 0x8) | 1);
     wr32(va.va, 0x8, rd32(va.va, 0x8) & ~2u);
-    wr32(tx.va, 0x90, rd32(tx.va, 0x90) | 1);
-    wr32(tx.va, 0x0, rd32(tx.va, 0x0) | 1);
-    wr32(tx.va, 0x4, rd32(tx.va, 0x4) | 1);
-    wr32(tx.va, 0x8, rd32(tx.va, 0x8) | 2);
-    wr32(tx.va, 0x8, rd32(tx.va, 0x8) | 1);
-    wr32(tx.va, 0x8, rd32(tx.va, 0x8) & ~2u);
-    native_mic_stats[10] = (int32_t)rd32(tx.va, 0x0);
+    wr32(gMicTx.va, 0x90, rd32(gMicTx.va, 0x90) | 1);
+    wr32(gMicTx.va, 0x0, rd32(gMicTx.va, 0x0) | 1);
+    wr32(gMicTx.va, 0x4, rd32(gMicTx.va, 0x4) | 1);
+    wr32(gMicTx.va, 0x8, rd32(gMicTx.va, 0x8) | 2);
+    wr32(gMicTx.va, 0x8, rd32(gMicTx.va, 0x8) | 1);
+    wr32(gMicTx.va, 0x8, rd32(gMicTx.va, 0x8) & ~2u);
+    native_mic_stats[10] = (int32_t)rd32(gMicTx.va, 0x0);
     native_mic_stats[11] = (int32_t)rd32(va.va, 0x0);
     micStage(6);
     // The TX SoundWire master as the bus driver starts it: 50 rows x 16 columns, auto enumeration, no-ping limit, CPU execution
@@ -1901,7 +1911,7 @@ bool micBringUp() {
     {
         const uint32_t txr[4] = {0x0, 0x4, 0x8, 0x90}, var[3] = {0x0, 0x8, 0x80}, mr[7] = {0x4, 0x18, 0x1044, 0x104c, 0x5060, 0x5064, 0x5000};
         unsigned k = 0;
-        for (uint32_t r : txr) native_mic_regs[k++] = rd32(tx.va, r);
+        for (uint32_t r : txr) native_mic_regs[k++] = rd32(gMicTx.va, r);
         for (uint32_t r : var) native_mic_regs[k++] = rd32(va.va, r);
         for (uint32_t r : mr) native_mic_regs[k++] = rd32(m, r);
         native_mic_regs[k++] = rd32(lpi.va, 0);
@@ -1926,7 +1936,52 @@ bool micBringUp() {
     if (swrRead((uint8_t)dev, 0x50, &id0) && swrRead((uint8_t)dev, 0x51, &id1)) native_mic_stats[9] = id0 | id1 << 8;   // SCP_DevId_0/1
     native_mic_stats[15] = (int32_t)(nowMs() - t0);
     micStage(9);
-    micStream((uint8_t)dev, tx.va, m);
+    outDev = (uint8_t)dev; outTx = gMicTx.va; outM = m;
+    return true;
+}
+
+bool micBringUp() {
+    uint8_t dev = 0; uintptr_t tx = 0, m = 0;
+    if (!micInitHardware(dev, tx, m)) return false;
+    micStream(dev, tx, m);
+    return true;
+}
+
+void micSuspend() {
+    if (!gAudio.micHardwareReady) return;
+    if (gMicTx.va) wr32(gMicTx.va, 0x400, (rd32(gMicTx.va, 0x400) & ~0x20u) | 0x10u);
+    if (gSwr.r.va) wr32(gSwr.r.va, 0x008, 1);
+    Region reset;
+    if (mapRegion(kTlmm + tb_tlmm_ctl(kWcdResetPin), 0x1000, reset)) wr32(reset.va, 4, 0);
+    gAudio.micHardwareReady = false;
+    gAudio.micReady = false;
+    gAudio.micSuspended = true;
+    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputReady, __ATOMIC_ACQ_REL);
+    IOLog("[audio] mic suspended\n");
+}
+
+bool micResume() {
+    if (!gAudio.micSuspended) return true;
+    uint8_t dev = 0;
+    uintptr_t tx = 0, m = 0;
+    if (!micInitHardware(dev, tx, m)) {
+        IOLog("[audio] mic resume init failed at stage %d\n", native_mic_stats[0]);
+        gAudio.inputBlocked = true;
+        return false;
+    }
+    if (!micCodecConfig(dev, tx, m)) {
+        IOLog("[audio] mic resume codec failed at stage %d\n", native_mic_stats[0]);
+        gAudio.inputBlocked = true;
+        return false;
+    }
+    IOSleep(300);
+    wr32(tx, 0x400, rd32(tx, 0x400) & ~0x10u);
+    gAudio.micSuspended = false;
+    gAudio.micHardwareReady = true;
+    gAudio.micReady = true;
+    gAudio.inputBlocked = false;
+    __atomic_or_fetch(&gAudio.ctl->state, ShengAudioInputReady, __ATOMIC_ACQ_REL);
+    IOLog("[audio] mic resumed\n");
     return true;
 }
 
