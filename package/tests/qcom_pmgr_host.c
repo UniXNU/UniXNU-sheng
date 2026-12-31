@@ -272,24 +272,22 @@ static int test_atomic_sleep_clock_order(void)
 
     const uint32_t gated = qcom_pmgr_atomic_sleep_enter(&st, &io);
     CHECK(gated != 0u);
-    CHECK(hw.log_count == 4u);
-    /* Enter: CBCRs gated BEFORE TCSR_CC CLKREFs */
+    CHECK(hw.log_count == 2u);
+    /* Enter: CBCRs gated BEFORE TCSR_CC CLKREFs; UFS clocks stay running. */
     CHECK(hw.log[0].dom == SM8550_PMGR_DOM_GCC && hw.log[0].val == 0u);
-    CHECK(hw.log[1].dom == SM8550_PMGR_DOM_GCC && hw.log[1].val == 0u);
-    CHECK(hw.log[2].dom == SM8550_PMGR_DOM_TCSR_CC && hw.log[2].val == 0u);
-    CHECK(hw.log[3].dom == SM8550_PMGR_DOM_TCSR_CC && hw.log[3].val == 0u);
+    CHECK(hw.log[1].dom == SM8550_PMGR_DOM_TCSR_CC && hw.log[1].val == 0u);
+    CHECK(mock_get(&hw, SM8550_PMGR_DOM_GCC, 0x77018u) == 1u);
+    CHECK(mock_get(&hw, SM8550_PMGR_DOM_TCSR_CC, 0x110u) == 1u);
 
     hw.log_count = 0u;
     hw.delay_total_us = 0u;
     const uint32_t restored = qcom_pmgr_atomic_sleep_exit(&st, &io);
     CHECK(restored == gated);
-    CHECK(hw.log_count == 4u);
+    CHECK(hw.log_count == 2u);
     /* Exit: TCSR_CC CLKREFs restored BEFORE settle delay (100 us), then CBCRs */
     CHECK(hw.log[0].dom == SM8550_PMGR_DOM_TCSR_CC && hw.log[0].val == 1u);
-    CHECK(hw.log[1].dom == SM8550_PMGR_DOM_TCSR_CC && hw.log[1].val == 1u);
-    CHECK(hw.delay_total_us == 100u && hw.delay_at_log_idx == 2u);
-    CHECK(hw.log[2].dom == SM8550_PMGR_DOM_GCC && hw.log[2].val == 1u);
-    CHECK(hw.log[3].dom == SM8550_PMGR_DOM_GCC && hw.log[3].val == 1u);
+    CHECK(hw.delay_total_us == 100u && hw.delay_at_log_idx == 1u);
+    CHECK(hw.log[1].dom == SM8550_PMGR_DOM_GCC && hw.log[1].val == 1u);
     return 0;
 }
 

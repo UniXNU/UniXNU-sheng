@@ -47,8 +47,10 @@ static const QcomPmgrGdscDesc kSm8550Gdscs[SM8550_PMGR_GDSC_COUNT] = {
      QCOM_PMGR_GDSC_F_POLL_CFG_GDSCR | QCOM_PMGR_GDSC_F_RETAIN_FF},
 };
 
-/* 18 clocks gated atomically on CPU0 around cluster PSCI CPU_SUSPEND:
- * 5 USB30_PRIM CBCRs, 9 UFS_PHY CBCRs, and 4 TCSR_CC BI_TCXO clkrefs. */
+/* Clocks gated atomically on CPU0 around cluster PSCI CPU_SUSPEND:
+ * 5 USB30_PRIM CBCRs and 3 TCSR_CC BI_TCXO clkrefs.  UFS clocks stay
+ * running: gating them across platform sleep left the controller with
+ * multi-millisecond completion waits after wake. */
 static const QcomPmgrSleepClkDesc kSm8550SleepClks[] = {
     {"usb30_0",         SM8550_PMGR_DOM_GCC,     0x39088u, 0u,   0u},
     {"usb30_master",    SM8550_PMGR_DOM_GCC,     0x39018u, 0u,   0u},
@@ -56,19 +58,8 @@ static const QcomPmgrSleepClkDesc kSm8550SleepClks[] = {
     {"usb30_sleep",     SM8550_PMGR_DOM_GCC,     0x39024u, 0u,   0u},
     {"usb30_mock_utmi", SM8550_PMGR_DOM_GCC,     0x39028u, 0u,   0u},
 
-    {"ufs_axi",         SM8550_PMGR_DOM_GCC,     0x77018u, 0u,   0u},
-    {"ufs_ahb",         SM8550_PMGR_DOM_GCC,     0x77024u, 0u,   0u},
-    {"ufs_tx0",         SM8550_PMGR_DOM_GCC,     0x77028u, 0u,   0u},
-    {"ufs_rx0",         SM8550_PMGR_DOM_GCC,     0x7702cu, 0u,   0u},
-    {"ufs_unipro",      SM8550_PMGR_DOM_GCC,     0x77068u, 0u,   0u},
-    {"ufs_ice",         SM8550_PMGR_DOM_GCC,     0x77074u, 0u,   0u},
-    {"ufs_aux",         SM8550_PMGR_DOM_GCC,     0x770b0u, 0u,   0u},
-    {"ufs_rx1",         SM8550_PMGR_DOM_GCC,     0x770ccu, 0u,   0u},
-    {"ufs_aggr",        SM8550_PMGR_DOM_GCC,     0x770e4u, 0u,   0u},
-
     {"tcsr_pcie0_ref",  SM8550_PMGR_DOM_TCSR_CC, 0x100u,   1u, 100u},
     {"tcsr_usb3_ref",   SM8550_PMGR_DOM_TCSR_CC, 0x108u,   1u, 100u},
-    {"tcsr_ufs_ref",    SM8550_PMGR_DOM_TCSR_CC, 0x110u,   1u, 100u},
     {"tcsr_usb2_ref",   SM8550_PMGR_DOM_TCSR_CC, 0x118u,   1u, 100u},
 };
 
