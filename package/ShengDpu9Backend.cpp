@@ -28,6 +28,8 @@
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#define SHENG_DPU9_SCHED_DECLS_ONLY 1
+#include "display/ShengDpu9Sched.h"
 #if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
 #include "display/ShengDpu9Motion.h"
 #endif
@@ -1227,7 +1229,7 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
 
 struct CursorMotion {
     unsigned layer = native_dpu::kMaxLayers;
-    bool desktopFlip = false;
+    uint32_t contentFlipMask = 0u;
     bool splitCrop = false;
     bool valid() const { return layer < native_dpu::kMaxLayers; }
 };
@@ -1327,26 +1329,26 @@ static CursorMotion cursorPositionUpdate(
         !sameMotionRoute(st, fl, plan)) return {};
 
 #if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR) && defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
-    const bool dedicated = idx == 3u && plan.activeMask == 0x9u && st.topo.mixers == 2u &&
+    const bool dedicated = idx == 3u && (plan.activeMask & (1u << 3u)) != 0u && st.topo.mixers == 2u &&
                            fl.geom[idx].dw <= 256u && fl.geom[idx].dh <= 256u;
 #else
     constexpr bool dedicated = false;
 #endif
     // Layout equality deliberately excludes source addresses and mapping generations.
-    // A drag can rotate the desktop buffer at the same time as the pointer moves.
-    // Only the dedicated 0+3 layout may change its full-panel RGB base here.
-    // Rebinding the same IOVA or changing the cursor image stays on the full path.
-    bool rotate = false;
+    // Any active content slot (desktop, video, or overlay/underlay) or the dedicated
+    // non-UBWC non-video cursor slot itself (same-size/format image change) may rotate
+    // IOVA concurrently with a dedicated cursor move while keeping identical layout/pipes.
+    // Rebinding the same IOVA stays on the full path.
+    uint32_t contentFlipMask = 0u;
     for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l) {
         if (!fl.active[l]) continue;
         const auto &key = layers[l].surface, &old = st.lastSurface[l];
         if (!key.first || !key.mappingSerial || layers[l].mrEligible != st.lastMrEligible[l]) return {};
         if (sameBacking(key, old)) continue;
-        const auto &g = fl.geom[l];
-        if (dedicated && l == 0u && old.first && old.mappingSerial && old.iova && key.iova != old.iova &&
-            !fl.video[l].enabled() && !g.scaled() && !g.sx && !g.sy && !g.dx && !g.dy &&
-            g.dw == st.topo.width && g.dh == st.topo.height) {
-            rotate = true;
+        if (dedicated && old.first && old.mappingSerial && old.iova &&
+            key.iova && key.iova != old.iova &&
+            (l != idx || (!fl.ubwc[idx].active && !fl.video[idx].enabled()))) {
+            contentFlipMask |= (1u << l);
             continue;
         }
         return {};
@@ -1371,7 +1373,7 @@ static CursorMotion cursorPositionUpdate(
     if (!slices || covered != g.dw) return {};
     const bool split = (slices & (slices - 1u)) != 0;
     if (split && (!dedicated || slices != 3u)) return {};
-    return {idx, rotate, split && g.dx != st.lastLayout.geom[idx].dx};
+    return {idx, contentFlipMask, split && g.dx != st.lastLayout.geom[idx].dx};
 }
 #endif
 
@@ -2177,26 +2179,74 @@ static bool dpu9CanScanout(void *ctx, const native_dpu::LayerDesc *layers, uint3
     return ok;
 }
 
-static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers,
-                                      uint32_t layerCount, uint32_t backgroundArgb,
-                                      bool fastFlip, uint64_t *outLatchHint) {
+// [swap dpu] v1. Counters survive display stop/start. Each present has one
+// outcome, and only a successful full program may also count as a fallback.
+enum PresentField : unsigned {
+    DpuAttempts, DpuFlip, DpuCursor, DpuCombined, DpuVideo, DpuFull, DpuFallback,
+    DpuRejectFlush, DpuRejectDma45, DpuRejectStopped, DpuRejectMmio, DpuRejectPlan, DpuRejectOther,
+    DpuWaitNs, DpuHoldNs, DpuFullNs,
+    DpuWaitHist, DpuHoldHist = DpuWaitHist + 9, DpuFullHist = DpuHoldHist + 9,
+    DpuWords = DpuFullHist + 9
+};
+static_assert(DpuWords == 43, "Unexpected swap dpu v1 size");
+static uint64_t gPresentStats[DpuWords];
+static uint64_t gDpu9OwnerRejects;
+
+static void countPresent(PresentField outcome) {
+    __atomic_fetch_add(&gPresentStats[DpuAttempts], 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gPresentStats[outcome], 1ull, __ATOMIC_RELAXED);
+}
+
+static void recordPresentTime(PresentField total, PresentField hist, uint64_t ticks) {
+    static constexpr unsigned upperNs[] = {100000, 250000, 500000, 1000000, 2000000, 4000000, 8000000, 16000000};
+    uint64_t ns;
+    absolutetime_to_nanoseconds(ticks, &ns);
+    unsigned bin = 0;
+    while (bin < sizeof(upperNs) / sizeof(upperNs[0]) && ns > upperNs[bin]) ++bin;
+    __atomic_fetch_add(&gPresentStats[total], ns, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gPresentStats[hist + bin], 1ull, __ATOMIC_RELAXED);
+}
+
+static ShengPresentResult dpu9PresentImpl(void *ctx, const native_dpu::LayerDesc *layers,
+                                          uint32_t layerCount, uint32_t backgroundArgb,
+                                          bool fastFlip, uint64_t *outLatchHint,
+                                          ShengClaimOwnerFn claimOwner, void *claimCookie) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st || layerCount > native_dpu::kMaxLayers || (layerCount && !layers)) return false;
+    if (!st || layerCount > native_dpu::kMaxLayers || (layerCount && !layers)) {
+        countPresent(DpuRejectOther);
+        return ShengPresentResult::Failed;
+    }
     bool wake = false;
+    uint64_t fullTicks = 0;
+    // The MMIO callbacks can be replaced or torn down while waiting for hwLock.
+    const uint64_t waiting = mach_absolute_time();
     hwLock();
-    if (!st->started) { hwUnlock(); return false; }
+    const uint64_t acquired = mach_absolute_time();
+    const auto finish = [&](PresentField outcome) {
+        const uint64_t held = mach_absolute_time() - acquired;
+        hwUnlock();
+        if (wake) notifyGpuScanoutReleased();
+        countPresent(outcome);
+        recordPresentTime(DpuWaitNs, DpuWaitHist, acquired - waiting);
+        recordPresentTime(DpuHoldNs, DpuHoldHist, held);
+        if (outcome == DpuFull) {
+            recordPresentTime(DpuFullNs, DpuFullHist, fullTicks);
+            if (fastFlip) __atomic_fetch_add(&gPresentStats[DpuFallback], 1ull, __ATOMIC_RELAXED);
+        }
+    };
+    if (!st->started) { finish(DpuRejectStopped); return ShengPresentResult::Failed; }
 
     DpuMmioGuard mmio;
-    if (!mmio.entered()) { hwUnlock(); return false; }
+    if (!mmio.entered()) { finish(DpuRejectMmio); return ShengPresentResult::Failed; }
 
     // Never overwrite an unlatched staged or blank flush: if hardware has already latched it,
     // promote/retire it first; if CTL_FLUSH is still pending, refuse the new commit so the
     // previously staged buffer stays protected until hardware latches.
-    if (st->pendingFlushMask || st->dma45DetachPending) {
+    if (st->pendingFlushMask || st->dma45DetachPending || st->video.pending) {
         if (!flushLatched(*st)) {
             mmio.release();
-            hwUnlock();
-            return false;
+            finish(st->dma45DetachPending ? DpuRejectDma45 : DpuRejectFlush);
+            return ShengPresentResult::Failed;
         }
         completeLatchedCommitLocked(*st, wake);
     }
@@ -2211,9 +2261,8 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     // Layout equality says nothing about the new mapping's length.
     if (!validateAndPlan(*st, layers, layerCount, reusePlan ? PlanMode::Reuse : PlanMode::Submit, plan)) {
         mmio.release();
-        hwUnlock();
-        if (wake) notifyGpuScanoutReleased();
-        return false;
+        finish(DpuRejectPlan);
+        return ShengPresentResult::Failed;
     }
 
     uint32_t videoMoves = 0, videoCrops = 0;
@@ -2226,6 +2275,16 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
 #endif
     }
 #endif
+    const bool fast = reusePlan || move.valid() || videoMoves;
+    // Atomic pre-MMIO ownership boundary: claim single-owner swap queue custody
+    // under hwLock before touching LM blend stages, busy keys, or SSPP/CTL MMIO.
+    if (claimOwner && !claimOwner(claimCookie)) {
+        __atomic_fetch_add(&gDpu9OwnerRejects, 1ull, __ATOMIC_RELAXED);
+        mmio.release();
+        finish(DpuRejectOther);
+        return ShengPresentResult::NotClaimedRetry;
+    }
+    const uint64_t programStart = fast ? 0 : mach_absolute_time();
     initLmBlendStages(*st);
 
     // Collect active surface keys for armed scanout-busy tracking.
@@ -2236,6 +2295,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     uint32_t keyCount = 0u;
     unsigned activeLayers = 0u;
     bool nextVideo = false;
+    uint32_t videoMask = 0u;
     bool anyUbwc = false;
     for (unsigned l = 0; l < layerCount && l < native_dpu::kMaxLayers; ++l) {
         if (!layers || !layers[l].active) continue;
@@ -2244,7 +2304,10 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         st->lastMrEligible[l] = layers[l].mrEligible;
 #endif
         ++activeLayers;
-        if (layers[l].video.enabled()) nextVideo = true;
+        if (layers[l].video.enabled()) {
+            nextVideo = true;
+            videoMask |= (1u << l);
+        }
         if (layers[l].ubwc.active) anyUbwc = true;
         const bool hasCompanion = layers[l].surface.anchorPa != 0u && layers[l].surface.first != 0u &&
                                   layers[l].surface.first != layers[l].surface.anchorPa;
@@ -2260,7 +2323,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     st->blankPendingClear = false;
     st->io.barrier(st->io.cookie);
 
-    if (reusePlan || move.valid() || videoMoves) {
+    if (fast) {
         // A position-only update touches just the cursor DMA. If the desktop
         // rotated too, arm both slices and the cursor in the same CTL flush.
         // Keep sampling UBWC errors even on pipes whose addresses did not change.
@@ -2272,25 +2335,29 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         constexpr bool sameFetch = false;
 #endif
         uint32_t flushMask = 0u;
+        bool touchedVig = false;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (a.rect != 0u) continue;
             // Allow a moving movie and freshly decoded pixels in the same
             // commit. All video and desktop addresses precede the shared flush.
-            const bool addressFlip = reusePlan || videoMoves || (move.desktopFlip && a.layer == 0u);
+            const bool addressFlip = reusePlan || videoMoves || ((move.contentFlipMask & (1u << a.layer)) != 0u);
             const bool recrop = (videoCrops & (1u << a.layer)) != 0;
             if (recrop && layers[a.layer].video.enabled()) {
                 programPipeRec0(*st, a, layers[a.layer], false, true);
                 flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+                if (sm8550_dpu9::rm::isVig(a.pipe)) touchedVig = true;
                 continue;
             }
             if (addressFlip) {
                 const bool pipeHasMr = (plan.mrPipeMask & (1u << a.pipe)) != 0u;
                 programPipeAddresses(*st, a, layers[a.layer], pipeHasMr, sameFetch);
+                if (sm8550_dpu9::rm::isVig(a.pipe)) touchedVig = true;
             }
             if (move.layer == a.layer || (videoMoves & (1u << a.layer))) {
                 if (move.splitCrop || recrop) programCursorCrop(*st, a, layers[a.layer].geom);
                 programRec0Position(*st, a);
+                if (sm8550_dpu9::rm::isVig(a.pipe)) touchedVig = true;
             }
             if (layers[a.layer].ubwc.active) {
                 observeAndClearPipeUbwcErrors(*st, a.pipe, true);
@@ -2308,7 +2375,10 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         st->io.wrMdp(st->io.cookie, ctl + sm8550_dpu9::kCtlFlush, flushMask);
         st->io.barrier(st->io.cookie);
         st->pendingFlushMask = flushMask;
-        armVideoLocked(*st, nextVideo);
+        const bool armVideo = (st->video.active != nextVideo) || reusePlan ||
+                              (videoMoves != 0u) || ((move.contentFlipMask & videoMask) != 0u) ||
+                              (nextVideo && touchedVig);
+        if (armVideo) armVideoLocked(*st, nextVideo);
         ++st->fastFlips;
     } else {
         uint32_t extraFlush = 0u;
@@ -2329,6 +2399,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         }
 
         programCtl0Mixers(*st, plan, plan.count == 0u, backgroundArgb, extraFlush, nextVideo);
+        fullTicks = mach_absolute_time() - programStart;
         // A pipe removed by this present still belongs to CTL_0 until routing latches.
         st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & kDma45PipeMask);
         st->usedMrMask = plan.mrPipeMask;
@@ -2343,10 +2414,11 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     if (anyUbwc) ++st->ubwcFlips;
     st->blanked = false;
     ++st->presents;
-    const unsigned motionKind = reusePlan ? 0u :
-                                videoMoves ? 6u :
-                                move.desktopFlip ? 2u :
-                                move.valid() ? 1u : 3u;
+    const PresentField outcome = reusePlan ? DpuFlip : videoMoves ? DpuVideo :
+                                 move.contentFlipMask ? DpuCombined : move.valid() ? DpuCursor : DpuFull;
+    // The legacy motion array has split-crop and fallback at indices 4 and 5.
+    static constexpr unsigned legacyMotion[] = {0, 1, 2, 6, 3};
+    const unsigned motionKind = legacyMotion[outcome - DpuFlip];
     __atomic_fetch_add(&native_dpu9_motion_stats[motionKind], 1u, __ATOMIC_RELAXED);
     if (move.splitCrop || videoCrops)
         __atomic_fetch_add(&native_dpu9_motion_stats[4], 1u, __ATOMIC_RELAXED);
@@ -2357,9 +2429,16 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     if (outLatchHint && st->io.nowAbs) *outLatchHint = st->io.nowAbs(st->io.cookie);
     syncUbwcDiag();
     mmio.release();
-    hwUnlock();
-    if (wake) notifyGpuScanoutReleased();
-    return true;
+    finish(outcome);
+    return ShengPresentResult::Submitted;
+}
+
+static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *layers,
+                                      uint32_t layerCount, uint32_t backgroundArgb,
+                                      bool fastFlip, uint64_t *outLatchHint) {
+    return dpu9PresentImpl(ctx, layers, layerCount, backgroundArgb, fastFlip,
+                           outLatchHint,
+                           nullptr, nullptr) == ShengPresentResult::Submitted;
 }
 
 static bool dpu9Present(void *ctx, const native_dpu::LayerDesc *layers,
@@ -2620,6 +2699,37 @@ const NativeDpuBackendOps gShengDpu9Ops = {
 };
 
 } // namespace
+
+extern "C" ShengPresentResult sheng_dpu9_present_checked(
+    const NativeDpuBackendOps *ops, const native_dpu::LayerDesc *layers,
+    uint32_t layerCount, uint32_t backgroundArgb, bool fastFlip,
+    uint64_t *outLatchHint, ShengClaimOwnerFn claimOwner, void *claimCookie) {
+    if (!ops || ops != &gShengDpu9Ops || ops->context != &gDpu9) return ShengPresentResult::Unsupported;
+    if (!claimOwner) {
+        countPresent(DpuRejectOther);
+        return ShengPresentResult::Failed;
+    }
+    return dpu9PresentImpl(ops->context, layers, layerCount, backgroundArgb,
+                           fastFlip, outLatchHint,
+                           claimOwner, claimCookie);
+}
+
+extern "C" unsigned sheng_dpu_owner_rejects_v1(uint64_t *value) {
+    if (!value) return 0u;
+    *value = __atomic_load_n(&gDpu9OwnerRejects, __ATOMIC_RELAXED);
+    return 1u;
+}
+
+extern "C" unsigned sheng_dpu_snapshot_v1(uint64_t *values, unsigned count) {
+    if (!values || count != DpuWords) return 0;
+    for (unsigned i = 0; i < count; ++i)
+        values[i] = __atomic_load_n(&gPresentStats[i], __ATOMIC_RELAXED);
+    // Convert only the snapshot so sub-microsecond samples add up across reads.
+    values[DpuWaitNs] /= 1000u;
+    values[DpuHoldNs] /= 1000u;
+    values[DpuFullNs] /= 1000u;
+    return 1;
+}
 
 #if defined(NATIVE_DPU_HAS_WAKE_COUNTERS)
 extern "C" uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops) {

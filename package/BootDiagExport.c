@@ -1726,6 +1726,110 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
 static const char d_disp_diag[] BDE_DC = "Live GopFramebuffer and Adreno740 telemetry snapshot";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_disp_diag, "A",
             d_disp_diag);
+// The storage build generates zero-returning defaults from the matching BootLog.c
+// declarations. An available provider may legitimately have zero events.
+extern unsigned sheng_swap_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_dpu_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_swap_sched_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+extern unsigned sheng_dpu_owner_rejects_v1(uint64_t *) __attribute__((weak_import));
+extern unsigned sheng_swap_class_snapshot_v1(uint64_t *, unsigned) __attribute__((weak_import));
+
+enum {
+  TimingFront = 37,
+  TimingDpu = 43,
+  TimingSchedRaw = 20,
+  TimingSched = 21,
+  TimingClass = 16,
+  TimingBuckets = 9,
+  TimingCapacity = 5120
+};
+
+// Scalar counters precede histograms. Each histogram has disjoint buckets ending
+// at 100, 250, 500, 1000, 2000, 4000, 8000, 16000 us inclusive, then overflow.
+// Concurrent readers have private buffers. Writers may advance between counters.
+static int timing_row(char *text, size_t cap, size_t *used, const char *tag, const char *names,
+                      const uint64_t *values, unsigned count, unsigned histograms, unsigned available) {
+  size_t pos = *used;
+  const unsigned scalars = count - histograms * TimingBuckets;
+  int n = snprintf(text + pos, cap - pos, "[%s] v=1 available=%u", tag, available);
+  if (n < 0 || (size_t)n >= cap - pos) return EOVERFLOW;
+  pos += (size_t)n;
+  if (available) {
+    for (unsigned i = 0; i < count;) {
+      const unsigned width = i < scalars ? 1 : TimingBuckets;
+      const size_t length = strlen(names);
+      if (!length || length + 2 >= cap - pos) return EOVERFLOW;
+      text[pos++] = ' ';
+      memcpy(text + pos, names, length);
+      pos += length;
+      names += length + 1;
+      for (unsigned j = 0; j < width; ++j) {
+        n = snprintf(text + pos, cap - pos, "%c%llu", j ? '/' : '=', (unsigned long long)values[i++]);
+        if (n < 0 || (size_t)n >= cap - pos) return EOVERFLOW;
+        pos += (size_t)n;
+      }
+    }
+    if (*names) return EINVAL;
+  }
+  if (cap - pos < 2) return EOVERFLOW;
+  text[pos++] = '\n';
+  text[pos] = 0;
+  *used = pos;
+  return 0;
+}
+
+static int timing_report(char *text, size_t cap, size_t *used) {
+  static const char front[] BDE_DC =
+      "waits\0head_change\0cursor_preempt\0other_preempt\0disappeared\0abandoned\0abandoned_us\0rewait\0before_wait\0"
+      "adjacent\0budget_expired\0combined\0deferred\0desktop_ok\0cursor_ok\0other_ok\0desktop_fail\0cursor_fail\0other_fail\0"
+      "desktop_validate_submit_us\0desktop_submit_latch_us\0desktop_validate_latch_us\0"
+      "cursor_validate_submit_us\0cursor_submit_latch_us\0cursor_validate_latch_us\0"
+      "other_validate_submit_us\0other_submit_latch_us\0other_validate_latch_us\0cursor_hist\0";
+  static const char dpu[] BDE_DC =
+      "attempts\0flip\0cursor\0combined\0video\0full\0fallback\0reject_flush\0reject_dma45\0reject_stopped\0reject_mmio\0"
+      "reject_plan\0reject_other\0lock_wait_us\0lock_hold_us\0full_us\0lock_wait_hist\0lock_hold_hist\0full_hist\0";
+  static const char sched[] BDE_DC =
+      "desktop_promoted\0cursor_yielded\0fence_protected\0fence_budget_expired\0"
+      "cursor_captured\0cursor_superseded\0cursor_drained\0drain_throttled\0"
+      "owner_reject\0blank_reject\0plan_capacity_degraded\0reentry_deferred\0"
+      "ubwc_desktop_promoted\0eligible_wait_us\0eligible_wait_n\0"
+      "blocked_by_latch_us\0blocked_by_cursor_us\0max_queue_depth\0"
+      "drain_pin_deferred\0barrier_breaks\0dpu_owner_rejects\0";
+  static const char swap_class[] BDE_DC =
+      "content\0bg_same\0bg_change\0off_noop\0off_real\0timed\0bypass\0bypass_max_us\0"
+      "rej_order\0rej_blank\0rej_future\0rej_other\0rej_hide\0fold_miss_image\0fold_miss_fence\0fold_miss_order\0";
+  uint64_t values[TimingDpu];
+  _Static_assert(TimingDpu >= TimingFront && TimingDpu >= TimingSched && TimingDpu >= TimingClass,
+                 "timing snapshot capacity");
+  *used = 0;
+  unsigned ready = sheng_swap_snapshot_v1 && sheng_swap_snapshot_v1(values, TimingFront) == 1;
+  int error = timing_row(text, cap, used, "swap front", front, values, TimingFront, 1, ready);
+  if (error) return error;
+  ready = sheng_dpu_snapshot_v1 && sheng_dpu_snapshot_v1(values, TimingDpu) == 1;
+  error = timing_row(text, cap, used, "swap dpu", dpu, values, TimingDpu, 3, ready);
+  if (error) return error;
+  ready = sheng_swap_sched_snapshot_v1 && sheng_swap_sched_snapshot_v1(values, TimingSchedRaw) == 1 &&
+          sheng_dpu_owner_rejects_v1 && sheng_dpu_owner_rejects_v1(&values[TimingSchedRaw]) == 1;
+  error = timing_row(text, cap, used, "swap sched", sched, values, TimingSched, 0, ready);
+  if (error) return error;
+  ready = sheng_swap_class_snapshot_v1 && sheng_swap_class_snapshot_v1(values, TimingClass) == 1;
+  return timing_row(text, cap, used, "swap class", swap_class, values, TimingClass, 0, ready);
+}
+
+static int unixnu_swap_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char *text = IOMallocData(TimingCapacity);
+  if (!text) return ENOMEM;
+  size_t used;
+  int error = timing_report(text, TimingCapacity, &used);
+  if (!error) error = SYSCTL_OUT(req, text, used);
+  IOFreeData(text, TimingCapacity);
+  return error;
+}
+static const char d_swap_diag[] BDE_DC = "Display queue and DPU submission counters, cumulative microseconds";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_swap_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_swap_diag, "A",
+            d_swap_diag);
+
 static uint8_t *shot_data[DiagShots];
 static uint32_t shot_time[DiagShots], shot_index[DiagShots], shot_w, shot_h, shot_taken, shot_first, shot_first_read, shots_kept;
 static void shot_tick(unsigned now) {

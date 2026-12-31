@@ -2,10 +2,22 @@
 // Host ASan/UBSan test for package/ShengDpu9Backend.cpp (ABI v2 multi-layer + mainline lifetime guards)
 // against GopFramebuffer NativeDpuBackend.h and UniXNU-sm8550-common Sm8550Dpu9*.h.
 #define SHENG_DPU9_HOST_TEST 1
+#include <array>
 #include <cassert>
+#include <cstdint>
 #include <memory>
+
+// The presentation clock is available even before start and outside hwLock.
+// Advance at hardware boundaries, independently of the number of clock reads.
+static constexpr uint64_t kTicksPerUs = 24;
+static uint64_t presentTicks, lockDelayTicks, flushDelayTicks;
+static uint64_t mach_absolute_time() { return presentTicks; }
 struct IOLock { bool held; };
 static IOLock locks[2]{};
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *ns) {
+    assert(!locks[1].held);
+    *ns = ticks * 1000u / kTicksPerUs;
+}
 static unsigned allocCalls, failAlloc, frees, registrations;
 static IOLock *IOLockAlloc() {
     const unsigned index = allocCalls++;
@@ -13,8 +25,16 @@ static IOLock *IOLockAlloc() {
     return index == failAlloc ? nullptr : &locks[index];
 }
 static void IOLockFree(IOLock *lock) { assert(lock == &locks[0] && !lock->held); ++frees; }
-static void IOLockLock(IOLock *lock) { assert(lock && !lock->held); lock->held = true; }
-static void IOLockUnlock(IOLock *lock) { assert(lock && lock->held); lock->held = false; }
+static void IOLockLock(IOLock *lock) {
+    assert(lock && !lock->held);
+    if (lock == &locks[1]) presentTicks += lockDelayTicks;
+    lock->held = true;
+}
+static void IOLockUnlock(IOLock *lock) {
+    assert(lock && lock->held);
+    lock->held = false;
+    presentTicks += kTicksPerUs;
+}
 #include "../ShengDpu9Backend.cpp"
 
 static bool gHostDpActive = false;
@@ -38,6 +58,7 @@ extern "C" bool sheng_display_standby_clocks_gated(void) {
 }
 
 extern "C" bool sheng_display_standby_mmio_enter(void) {
+    presentTicks += kTicksPerUs;
     if (!gHostMmioAllow) {
         ++gHostMmioDenied;
         return false;
@@ -48,6 +69,7 @@ extern "C" bool sheng_display_standby_mmio_enter(void) {
 }
 
 extern "C" void sheng_display_standby_mmio_exit(void) {
+    presentTicks += 2 * kTicksPerUs;
     assert(gHostMmioActive > 0u);
     --gHostMmioActive;
     ++gHostMmioExits;
@@ -165,6 +187,7 @@ void mWrMdp(void *c, uint32_t o, uint32_t v) {
     if (m->mdpWrites < 2u) m->firstWrites[m->mdpWrites] = o;
     ++m->mdpWrites;
     if (o == kCtlFlushOff) {
+        presentTicks += flushDelayTicks;
         if (v != 0u && m->expectBusyOnFlush != 0u) {
             assert(gDpu9.busy.isBusy(m->expectBusyOnFlush));
             m->flushSawBusy = true;
@@ -216,6 +239,67 @@ void     mCancelDeferred(void *c) {
 }
 
 } // namespace
+
+using DpuSnapshot = std::array<uint64_t, 43>;
+
+static DpuSnapshot dpuSnapshot() {
+    DpuSnapshot s;
+    s.fill(UINT64_MAX);
+    assert(sheng_dpu_snapshot_v1(s.data(), s.size()) == 1);
+    assert(s[0] == s[1] + s[2] + s[3] + s[4] + s[5] + s[7] + s[8] + s[9] + s[10] + s[11] + s[12]);
+    assert(s[6] <= s[5]);
+    return s;
+}
+
+static void expectPresent(const DpuSnapshot &before, unsigned outcome, bool fallback = false) {
+    const auto after = dpuSnapshot();
+    for (unsigned i = 0; i <= 12; ++i)
+        assert(after[i] == before[i] + (i == 0 || i == outcome || (fallback && i == 6)));
+}
+
+static void testPresentTiming(const NativeDpuBackendOps *ops, MockRegs &mock) {
+    auto expected = dpuSnapshot();
+    uint64_t waitNs = expected[13] * 1000, holdNs = expected[14] * 1000, fullNs = expected[15] * 1000;
+    const auto sample = [&](bool fast, unsigned waitBin, unsigned holdBin, unsigned fullBin) {
+        assert(ops->presentWithBackground(ops->context, nullptr, 0, 0, fast, nullptr));
+        ++expected[0];
+        ++expected[5];
+        if (fast) ++expected[6];
+        waitNs += lockDelayTicks * 1000 / kTicksPerUs;
+        fullNs += flushDelayTicks * 1000 / kTicksPerUs;
+        holdNs += flushDelayTicks * 1000 / kTicksPerUs + 3000; // enter and exit, excluding unlock
+        expected[13] = waitNs / 1000;
+        expected[14] = holdNs / 1000;
+        expected[15] = fullNs / 1000;
+        ++expected[16 + waitBin];
+        ++expected[25 + holdBin];
+        ++expected[34 + fullBin];
+        assert(dpuSnapshot() == expected);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, nullptr));
+    };
+
+    // Two 500 ns costs must sum to one exported microsecond across reads,
+    // including when the second full program is a successful fallback.
+    lockDelayTicks = flushDelayTicks = kTicksPerUs / 2;
+    sample(false, 0, 0, 0);
+    sample(true, 0, 0, 0);
+
+    // Exact inclusive limit, then one 24 MHz tick beyond. Shift the flush
+    // earlier by the MMIO guard cost to hit each hold boundary separately.
+    constexpr unsigned upper[] = {100, 250, 500, 1000, 2000, 4000, 8000, 16000};
+    for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned extra : {0u, 1u}) {
+            lockDelayTicks = upper[7 - i] * kTicksPerUs + extra;
+            flushDelayTicks = upper[i] * kTicksPerUs + extra;
+            sample(extra != 0, 7 - i + extra, i + 1, i + extra);
+            flushDelayTicks -= 3 * kTicksPerUs;
+            sample(extra == 0, 7 - i + extra, i + extra, i);
+        }
+    }
+    lockDelayTicks = flushDelayTicks = 0;
+    assert(dpuSnapshot() == expected);
+}
 
 struct TestRegion {
     static inline unsigned calls, failAt, live;
@@ -394,6 +478,13 @@ static void testCursorPosition(const NativeDpuBackendOps *ops, MockRegs &mock,
 #endif
 
 int main() {
+    DpuSnapshot invalid;
+    invalid.fill(UINT64_MAX);
+    assert(!sheng_dpu_snapshot_v1(nullptr, 43));
+    assert(!sheng_dpu_snapshot_v1(invalid.data(), 42));
+    assert(!sheng_dpu_snapshot_v1(invalid.data(), 44));
+    for (auto word : invalid) assert(word == UINT64_MAX);
+    assert(dpuSnapshot() == DpuSnapshot{});
     testMappingFailure();
     for (failAlloc = 0; failAlloc < 2; ++failAlloc) {
         allocCalls = 0;
@@ -452,6 +543,22 @@ int main() {
     assert(ops->internalSlotMask == 0x0f0fu);
     assert((ops->capabilities & native_dpu::kCapDefaultMultiLayer) != 0u);
     assert((ops->capabilities & native_dpu::kCapUbwcCompanion) != 0u);
+
+    // Invalid arguments never lock. A stopped display still incurs a lock wait.
+    DpuSnapshot initial{};
+    assert(!ops->present(nullptr, nullptr, 0, false, nullptr));
+    ++initial[0];
+    ++initial[12];
+    assert(dpuSnapshot() == initial);
+    lockDelayTicks = 251 * kTicksPerUs;
+    assert(!ops->present(ops->context, nullptr, 0, false, nullptr));
+    lockDelayTicks = 0;
+    ++initial[0];
+    ++initial[9];
+    initial[13] = 251;
+    ++initial[18];
+    ++initial[25];
+    assert(dpuSnapshot() == initial);
 
     assert(ops->start(ops->context, 3048u, 2032u, 120u));
     assert(gDpu9.topo.mixers == 2u && gDpu9.topo.sliceWidth() == 1524u);
@@ -655,13 +762,33 @@ int main() {
     assert(!ops->pollLatched(ops->context, &confirm));
     // Unlatched commit must NOT be overwritten by a subsequent present while CTL_FLUSH is still pending.
     layers[0].surface.first = 0x905000000ull;
+    const auto pending = gDpu9.pendingFlushMask;
+    const auto reads = mock.ctlFlushReads, writes = mock.mdpWrites;
+    const auto stagedHint = hint;
+    auto rejected = dpuSnapshot();
     assert(!ops->presentWithBackground(ops->context, layers, 2u, 0xff112233u, true, &hint));
+    ++rejected[0];
+    ++rejected[7];
+    rejected[14] += 3;
+    ++rejected[16];
+    ++rejected[25];
+    assert(dpuSnapshot() == rejected);
+    assert(mock.ctlFlushReads == reads + 1 && mock.mdpWrites == writes && hint == stagedHint);
+    assert(pending && gDpu9.pendingFlushMask == pending && mock.mdp[kCtlFlushOff] == pending);
     assert(ops->scanoutBusy(ops->context, oldKey0));
     assert(ops->scanoutBusy(ops->context, newKey0));
     assert(!ops->scanoutBusy(ops->context, 0x905000000ull));
     layers[0].surface.first = newKey0;
     mock.nowNs += 1000u;
     mock.hwLatchClearAll();
+    // An already latched frame must retire even if the next mapping fails
+    // validation. The waiter wakes once, and the original ack remains due.
+    --layers[0].surface.pages;
+    assert(!ops->presentWithBackground(ops->context, layers, 2u, 0xff112233u, true, &hint));
+    ++layers[0].surface.pages;
+    expectPresent(rejected, 11);
+    assert(!gDpu9.pendingFlushMask && gDpu9.pendingLatchAcks == 1 && gGpuWakes == 3u);
+    assert(mock.mdpWrites == writes && hint == stagedHint);
     assert(ops->pollLatched(ops->context, &confirm));
     assert(!ops->scanoutBusy(ops->context, oldKey0));
     assert(ops->scanoutBusy(ops->context, newKey0));
@@ -848,7 +975,9 @@ int main() {
         mock.hwLatchClear(kCtlFlushCtl);
         assert(!sheng_dpu9_release_dma45()); // LM1 alone still owns the route
         assert(!ops->pollLatched(ops->context, nullptr));
+        const auto routingOnly = dpuSnapshot();
         assert(!ops->present(ops->context, layers, 1u, false, nullptr));
+        expectPresent(routingOnly, 8);
         assert(!ops->blank(ops->context, true));
         assert(gDpu9.usedPipeMask == mrPlan.pipeMask && gDpu9.dma45DetachPending);
         mock.duringSleep = [](MockRegs &m) { ++gDpu9.lifecycleEpoch; m.hwLatchClearAll(); };
@@ -880,6 +1009,10 @@ int main() {
         const auto one = native_dpu9_layer_stats[1][1];
         gDpu9.usedPipeMask |= kDma45PipeMask;
         assert(!sheng_dpu9_release_dma45());
+        assert(gDpu9.dma45DetachPending && gDpu9.pendingFlushMask);
+        const auto bothPending = dpuSnapshot();
+        assert(!ops->present(ops->context, layers, 1u, true, nullptr));
+        expectPresent(bothPending, 8);
         mock.hwLatchClear(dma45Bits | kCtlNonSsppBits);
         assert(sheng_dpu9_release_dma45());
         assert(!ops->pollLatched(ops->context, nullptr));
@@ -1376,7 +1509,9 @@ int main() {
     // Touch hides only the cursor. Keep both desktop pipes and the panel on.
     cursor.active = false;
     const uint32_t oneBefore = native_dpu9_layer_stats[1][1];
+    const auto hide = dpuSnapshot();
     assert(ops->present(ops->context, desktop, 4u, true, nullptr));
+    expectPresent(hide, 5, true);
     latch();
     assert(!gDpu9.blanked && gDpu9.lastPlan.activeMask == 1u && gDpu9.lastPlan.pipeMask == 3u);
     assert(native_dpu9_layer_stats[1][1] == oneBefore + 1u);
@@ -1677,8 +1812,12 @@ int main() {
         gHostMmioAllow = false;
         const uint32_t accGated = gHostMmioAccesses;
         const uint32_t presentsBefore = gDpu9.presents;
+        auto denied = dpuSnapshot();
         assert(!ops->present(ops->context, &layers[0], 1u, true, &hint));
+        expectPresent(denied, 10);
+        denied = dpuSnapshot();
         assert(!ops->presentWithBackground(ops->context, &layers[0], 1u, 0xff000000u, false, &hint));
+        expectPresent(denied, 10);
         assert(gDpu9.presents == presentsBefore);
         assert(!ops->blank(ops->context, true) && !gDpu9.blanked);
         assert(ops->frameCounter(ops->context) == 0u);
@@ -1954,6 +2093,82 @@ int main() {
         ops->stop(ops->context);
         assert(gHostMmioActive == 0u && gHostMmioEnters == gHostMmioExits && gHostMmioDenied > 0u);
     }
+
+    assert(ops->start(ops->context, 3048u, 2032u, 120u));
+    testPresentTiming(ops, mock);
+    // 9. Pre-MMIO checked ownership boundary (sheng_dpu9_present_checked):
+    //    - Foreign/copied ops returns Unsupported without calling claimOwner or incrementing attempts.
+    //    - Null claimOwner returns Failed (reject_other) without calling hardware.
+    //    - Claim rejection after prior-frame completeLatchedCommitLocked executes 0 new MMIO writes,
+    //      preserves pendingLatchAcks, fires EXACTLY ONE off-lock GPU wake, counts DpuRejectOther + ownerRejects.
+    //    - Claim acceptance commits cleanly and returns Submitted.
+    {
+        uint64_t snapBefore[DpuWords] = {};
+        assert(sheng_dpu_snapshot_v1(snapBefore, DpuWords) == 1u);
+        uint64_t ownerRejBefore = 0u, ownerRejNow = 0u;
+        assert(sheng_dpu_owner_rejects_v1(nullptr) == 0u);
+        assert(sheng_dpu_owner_rejects_v1(&ownerRejBefore) == 1u);
+        NativeDpuBackendOps copiedOps = *ops;
+        unsigned claimCalls = 0u;
+        auto countClaim = [](void *c) -> bool { ++*static_cast<unsigned *>(c); return true; };
+        // Copied ops table (even with real context) must return Unsupported.
+        assert(sheng_dpu9_present_checked(&copiedOps, &layers[0], 1u, 0u, false, nullptr, countClaim, &claimCalls) ==
+               ShengPresentResult::Unsupported);
+        NativeDpuBackendOps foreign = *ops;
+        int dummyCtx = 0;
+        foreign.context = &dummyCtx;
+        assert(sheng_dpu9_present_checked(&foreign, &layers[0], 1u, 0u, false, nullptr, countClaim, &claimCalls) ==
+               ShengPresentResult::Unsupported);
+        assert(claimCalls == 0u && sheng_dpu_owner_rejects_v1(&ownerRejNow) == 1u && ownerRejNow == ownerRejBefore);
+        // Null claimOwner must be refused as Failed (counts DpuRejectOther, does not increment ownerRejects).
+        assert(sheng_dpu9_present_checked(ops, &layers[0], 1u, 0u, false, nullptr, nullptr, nullptr) ==
+               ShengPresentResult::Failed);
+        assert(sheng_dpu_owner_rejects_v1(&ownerRejNow) == 1u && ownerRejNow == ownerRejBefore);
+
+        // Seed two distinct busy companion frames so promoting frame B over frame A triggers an off-lock GPU wake.
+        native_dpu::LayerDesc busyA = layers[0];
+        busyA.surface = {0x910000000ull, 0x910800000ull, 0x911000000ull, busyA.iova, 6049u, 11u, 0x991000000ull};
+        native_dpu::LayerDesc busyB = layers[0];
+        busyB.surface = {0x920000000ull, 0x920800000ull, 0x921000000ull, busyB.iova, 6049u, 12u, 0x992000000ull};
+        assert(sheng_dpu9_present_checked(ops, &busyA, 1u, 0u, false, nullptr, countClaim, &claimCalls) ==
+               ShengPresentResult::Submitted);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(gDpu9.busy.isBusy(busyA.surface.first)); // busyA is now shown!
+
+        // Submit frame B (armed) and let hardware clear CTL_FLUSH WITHOUT calling pollLatched yet.
+        assert(sheng_dpu9_present_checked(ops, &busyB, 1u, 0u, true, nullptr, countClaim, &claimCalls) ==
+               ShengPresentResult::Submitted);
+        assert(claimCalls == 2u && gDpu9.pendingLatchAcks == 1u);
+        mock.hwLatchClearAll();
+
+        // Now submit frame C with claimOwner returning false!
+        // completeLatchedCommitLocked promotes busyB over busyA -> releases busyA -> fires EXACTLY ONE off-lock GPU wake,
+        // then claimOwner=false MUST abort BEFORE initLmBlendStages / SSPP / CTL MMIO!
+        auto rejectClaim = [](void *c) -> bool { ++*static_cast<unsigned *>(c); return false; };
+        const uint32_t mdpWritesBefore = mock.mdpWrites;
+        const uint32_t presentsBefore = gDpu9.presents;
+        const uint32_t acksBefore = gDpu9.pendingLatchAcks;
+        const unsigned wakesBefore = gGpuWakes;
+        assert(sheng_dpu9_present_checked(ops, &busyA, 1u, 0u, true, nullptr, rejectClaim, &claimCalls) ==
+               ShengPresentResult::NotClaimedRetry);
+        assert(claimCalls == 3u);
+        assert(mock.mdpWrites == mdpWritesBefore); // ZERO new MMIO writes!
+        assert(gDpu9.presents == presentsBefore);
+        assert(gDpu9.pendingLatchAcks == acksBefore); // previous frame's latch ack preserved!
+        assert(gGpuWakes == wakesBefore + 1u); // EXACTLY ONE off-lock GPU wake!
+        assert(!gDpu9.busy.isBusy(busyA.surface.first) && gDpu9.busy.isBusy(busyB.surface.first));
+        assert(sheng_dpu_owner_rejects_v1(&ownerRejNow) == 1u && ownerRejNow == ownerRejBefore + 1u);
+        uint64_t snapAfter[DpuWords] = {};
+        assert(sheng_dpu_snapshot_v1(snapAfter, DpuWords) == 1u);
+        assert(snapAfter[DpuRejectOther] == snapBefore[DpuRejectOther] + 2u); // 1 null-claim + 1 owner-reject
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(gDpu9.pendingLatchAcks == 0u);
+        std::puts("PASS sheng_dpu9_present_checked: Unsupported, null-claim Failed, pre-MMIO owner reject (0 MMIO, +1 off-lock GPU wake, ack preserved), Submitted");
+    }
+    mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
+    ops->stop(ops->context);
+    std::puts("PASS swap dpu v1, 6 rejection classes, DMA45 priority, latch wake, 32 boundary samples and 500 ns totals");
 
     std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation, DISP_CC MMIO enter/exit gating)\n");
     return 0;

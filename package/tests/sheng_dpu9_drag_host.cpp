@@ -68,7 +68,9 @@ int main() {
     };
     auto mustFull = [&](bool fast = true) {
         unsigned before = gDpu9.fullPrograms;
+        const auto snap = dpuSnapshot();
         present(fast);
+        expectPresent(snap, 5, fast);
         assert(gDpu9.fullPrograms == before + 1 && (gDpu9.pendingFlushMask & kCtlNonSsppBits));
         latch();
     };
@@ -88,7 +90,9 @@ int main() {
             cur.geom.dx = 32 + i % 120 * 10 + (i > 120 ? 1568 : 0);
             cur.geom.dy = 2 + i;
             unsigned before = gDpu9.fastFlips;
+            const auto snap = dpuSnapshot();
             candidate += present(true);
+            expectPresent(snap, 3);
             if (gDpu9.fastFlips != before) {
                 ++fast;
                 uint32_t expected = 0;
@@ -128,14 +132,18 @@ int main() {
         unsigned flipWrites = 0, moveWrites = 0;
         for (unsigned i = 1; i <= 120; ++i) {
             desk = desktopFrame(i % 3, ubwc);
+            const auto swap = dpuSnapshot();
             flipWrites += present(true);
+            expectPresent(swap, 1);
             latch();
             auto expected = m.mdp;
             present(false);
             latch();
             assert(m.mdp == expected);
             ++cur.geom.dy;
+            const auto move = dpuSnapshot();
             moveWrites += present(true);
+            expectPresent(move, 2);
             latch();
             expected = m.mdp;
             present(false);
@@ -250,7 +258,9 @@ int main() {
                 layer[2] = movie(ten, n % 2, x + (region == 2 ? 0 : 2 * n), 130 + 2 * n);
                 cur.geom.dx = 166 + n * 2;
                 cur.geom.dy = 52 + n;
+                const auto snap = dpuSnapshot();
                 writes += present(true);
+                expectPresent(snap, 4);
                 assert(!(gDpu9.pendingFlushMask & kCtlNonSsppBits));
                 videoLatch(n % 2);
                 auto expected = m.mdp;
@@ -353,6 +363,222 @@ int main() {
     assert(stats[6] == translated + 1);
     assert(stats[0] + stats[1] + stats[2] + stats[6] == gDpu9.fastFlips &&
            stats[3] == gDpu9.fullPrograms && stats[3] + gDpu9.fastFlips == gDpu9.presents);
+    const auto snap = dpuSnapshot();
+    assert(snap[1] == stats[0] && snap[2] == stats[1] && snap[3] == stats[2] && snap[4] == stats[6]);
+    assert(snap[5] == gDpu9.fullPrograms && snap[6] == stats[5]);
+    assert(snap[7] == 4 * 240 && snap[11] == 8 && snap[0] == gDpu9.presents + snap[7] + snap[11]);
+    // Every attempt took the lock. Only successful full programs produced
+    // a full sample, including a zero-duration program on the test clock.
+    assert(snap[16] == snap[0] && snap[25] == snap[0] && snap[34] == snap[5]);
+    for (unsigned i = 1; i < 9; ++i) assert(!snap[16+i] && !snap[25+i] && !snap[34+i]);
+    std::printf("PASS swap dpu v1 attempts=%llu full=%llu fallback=%llu rejected=%llu\n",
+                (unsigned long long)snap[0], (unsigned long long)snap[5],
+                (unsigned long long)snap[6], (unsigned long long)(snap[7] + snap[11]));
     std::puts("PASS video drag, dual-link waits, two pitches, QSEED crop changes and rejected remaps");
+
+    // 3-layer (0xd), 4-layer (0xf), and underlay 3-layer (0xe) cursor isolation:
+    // - pure cursor move (in-slice & x=1524 split-crop) takes DpuCursor, flushes ONLY cursor pipes,
+    //   does NOT arm VideoArmed / st.video.pending, and matches a forced full present register-for-register.
+    // - concurrent RGB desktop flip + cursor move takes DpuCombined without arming VideoArmed.
+    // - concurrent NV12 video IOVA flip + cursor move takes DpuCombined, updates SRC0+SRC1, and DOES arm VideoArmed.
+    {
+        gHostDpActive = false;
+        layers = 4;
+        auto pipeMaskFor = [&](uint32_t layerMask) {
+            uint32_t mask = 0u;
+            for (unsigned i = 0; i < gDpu9.lastPlan.count; ++i) {
+                const auto &a = gDpu9.lastPlan.items[i];
+                if (layerMask & (1u << a.layer)) mask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+            }
+            return mask;
+        };
+        auto checkPureCursor = [&](uint32_t expectedActive, uint32_t dx, uint32_t dy, bool expectSplit) {
+            const auto armed0 = native_dpu9_video_stats[VideoArmed];
+            const auto full0 = gDpu9.fullPrograms;
+            const auto fast0 = gDpu9.fastFlips;
+            const auto crop0 = stats[4];
+            cur.geom.dx = dx;
+            cur.geom.dy = dy;
+            present(true);
+            assert(gDpu9.lastPlan.activeMask == expectedActive);
+            assert(gDpu9.fullPrograms == full0 && gDpu9.fastFlips == fast0 + 1u);
+            assert(stats[4] == crop0 + (expectSplit ? 1u : 0u));
+            assert(gDpu9.pendingFlushMask == pipeMaskFor(1u << 3u));
+            assert(!gDpu9.video.pending && gDpu9.video.active);
+            assert(native_dpu9_video_stats[VideoArmed] == armed0);
+            // Latches immediately on CTL_FLUSH without waiting for INTF_1/INTF_2.
+            latch();
+            auto expected = m.mdp;
+            present(false);
+            expected[kCtlFlushOff] = m.mdp[kCtlFlushOff];
+            assert(m.mdp == expected);
+            videoLatch(true);
+        };
+
+        // Case A: 3-layer (slot 0 desktop + slot 2 NV12 video + slot 3 cursor, activeMask == 0xd)
+        layer[0] = desktopFrame(0, false);
+        layer[1] = {};
+        layer[2] = movie(false, 0, 200, 140);
+        layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+        layer[3] = pointerFrame(1460, 100); // straddles x=1524 (1460..1588)
+        videoFull(false);
+        assert(gDpu9.lastPlan.activeMask == 0xdu);
+        checkPureCursor(0xdu, 1472, 108, true); // split-crop in 3-layer!
+        checkPureCursor(0xdu, 1472, 124, false); // y-only move while straddling split
+
+        // Concurrent desktop flip + cursor move in 3-layer: DpuCombined, NO VideoArmed!
+        {
+            const auto armed0 = native_dpu9_video_stats[VideoArmed];
+            const auto comb0 = stats[2];
+            layer[0] = desktopFrame(1, false);
+            cur.geom.dx = 1480; cur.geom.dy = 132;
+            present(true);
+            assert(stats[2] == comb0 + 1u);
+            assert(gDpu9.pendingFlushMask == pipeMaskFor((1u << 0u) | (1u << 3u)));
+            assert(!gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armed0);
+            latch();
+        }
+
+        // Concurrent NV12 video IOVA flip + cursor move in 3-layer: DpuCombined, DOES arm VideoArmed!
+        {
+            const auto armed0 = native_dpu9_video_stats[VideoArmed];
+            const auto comb0 = stats[2];
+            layer[2] = movie(false, 1, 200, 140);
+            layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+            cur.geom.dx = 1488; cur.geom.dy = 140;
+            present(true);
+            assert(stats[2] == comb0 + 1u);
+            assert(gDpu9.pendingFlushMask == pipeMaskFor((1u << 2u) | (1u << 3u)));
+            assert(gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armed0 + 1u);
+            for (unsigned i = 0; i < gDpu9.lastPlan.count; ++i) {
+                const auto &a = gDpu9.lastPlan.items[i];
+                if (a.layer != 2u) continue;
+                const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+                assert(m.mdp.at(base + sm8550_dpu9::kSsppSrc0Addr) == layer[2].iova + layer[2].video.yBase);
+                assert(m.mdp.at(base + sm8550_dpu9::kSsppSrc1Addr) == layer[2].iova + layer[2].video.uvBase);
+            }
+            videoLatch(true);
+        }
+
+        // Case B: 4-layer (slot 0 desktop + slot 1 NV12 + slot 2 NV12 + slot 3 cursor, activeMask == 0xf)
+        layer[0] = desktopFrame(0, false);
+        layer[1] = movie(false, 0, 100, 100);
+        layer[1].geom.dw = 960; layer[1].geom.dh = 540;
+        layer[2] = movie(false, 1, 1800, 100);
+        layer[2].iova = 0x26000000u;
+        layer[2].surface = {0x980000000ull, 0x980100000ull, 0x980200000ull,
+                            layer[2].iova, 763u, 11u, 0x980000000ull};
+        layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+        layer[3] = pointerFrame(1460, 200);
+        videoFull(false);
+        assert(gDpu9.lastPlan.activeMask == 0xfu);
+        checkPureCursor(0xfu, 1468, 212, true); // split-crop in 4-layer!
+
+        // Case B2: 4-layer with scaled RGB on slot 1 (assigned to VIG) + active NV12 on slot 2:
+        // rotating slot 1 IOVA concurrently with cursor writes VIG pipes and MUST arm VideoArmed!
+        {
+            layer[0] = desktopFrame(0, false);
+            layer[1] = desktopFrame(1, false);
+            layer[1].stride = 1280u * 4u;
+            layer[1].geom = {0, 0, 1280, 720, 930, 100, 960, 540};
+            layer[1].surface.pages = 900u;
+            layer[2] = movie(false, 0, 1800, 700);
+            layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+            layer[3] = pointerFrame(1460, 200);
+            videoFull(false);
+            const auto armed0 = native_dpu9_video_stats[VideoArmed];
+            layer[1].iova = 0x1c000000u;
+            layer[1].surface.iova = layer[1].iova;
+            layer[1].surface.first = 0x990000000ull;
+            layer[1].surface.anchorPa = 0x990000000ull;
+            cur.geom.dx = 1472;
+            present(true);
+            assert(gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armed0 + 1u);
+            videoLatch(true);
+        }
+
+        // Case C: Underlay 3-layer (slot 0 inactive, slot 1 RGB + slot 2 NV12 + slot 3 cursor, activeMask == 0xe)
+        layer[0] = {};
+        layer[1] = desktopFrame(0, false);
+        layer[2] = movie(false, 0, 1000, 140);
+        layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+        layer[3] = pointerFrame(1460, 300);
+        videoFull(false);
+        assert(gDpu9.lastPlan.activeMask == 0xeu);
+        checkPureCursor(0xeu, 1476, 308, true); // split-crop in underlay 3-layer!
+
+        // Case D: Same-size cursor image change (new IOVA, same dw x dh) takes DpuCombined fast path
+        // (zero fallback, updates cursor DMA SRC0_ADDR + OUT_XY, does NOT arm VideoArmed), while same-IOVA
+        // remap still stays on DpuFull.
+        {
+            layer[0] = desktopFrame(0, false);
+            layer[1] = {};
+            layer[2] = movie(false, 0, 1800, 100);
+            layer[2].geom.dw = 960; layer[2].geom.dh = 540;
+            layer[3] = pointerFrame(400, 200);
+            videoFull(false);
+
+            // (i) In-slice same-size cursor image change + move -> DpuCombined, fallback unchanged, VideoArmed unchanged.
+            const auto comb0 = stats[2], curStat0 = stats[1], full0 = stats[3], fb0 = stats[5];
+            const auto armed0 = native_dpu9_video_stats[VideoArmed];
+            cur.iova = 0x34000000u;
+            cur.surface.iova = cur.iova;
+            cur.surface.first = 0x9b0000000ull;
+            cur.surface.anchorPa = 0x9b0000000ull;
+            cur.surface.mappingSerial = 21u;
+            cur.geom.dx = 412; cur.geom.dy = 208;
+            present(true);
+            assert(stats[2] == comb0 + 1u && stats[3] == full0 && stats[5] == fb0);
+            assert(gDpu9.pendingFlushMask == pipeMaskFor(1u << 3u));
+            assert(!gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armed0);
+            for (unsigned i = 0; i < gDpu9.lastPlan.count; ++i) {
+                const auto &a = gDpu9.lastPlan.items[i];
+                if (a.layer != 3u) continue;
+                const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+                assert(m.mdp.at(base + sm8550_dpu9::kSsppSrc0Addr) == cur.iova);
+                assert(m.mdp.at(base + sm8550_dpu9::kSsppOutXy) == ((208u << 16) | 412u));
+            }
+            latch();
+
+            // Subsequent pure move on the new cursor image -> DpuCursor (lastSurface[3] was updated!).
+            cur.geom.dx = 420; cur.geom.dy = 210;
+            present(true);
+            assert(stats[1] == curStat0 + 1u && stats[5] == fb0);
+            latch();
+
+            // (ii) Split-crop (x=1524) same-size cursor image change + move -> DpuCombined + split-crop on both halves.
+            cur.geom.dx = 1460; cur.geom.dy = 220;
+            videoFull(false);
+            const auto comb1 = stats[2], sc1 = stats[4], fb1 = stats[5], armed1 = native_dpu9_video_stats[VideoArmed];
+            cur.iova = 0x35000000u;
+            cur.surface.iova = cur.iova;
+            cur.surface.first = 0x9b1000000ull;
+            cur.surface.anchorPa = 0x9b1000000ull;
+            cur.surface.mappingSerial = 22u;
+            cur.geom.dx = 1472; cur.geom.dy = 224;
+            present(true);
+            assert(stats[2] == comb1 + 1u && stats[4] == sc1 + 1u && stats[5] == fb1);
+            assert(gDpu9.pendingFlushMask == pipeMaskFor(1u << 3u));
+            assert(!gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armed1);
+            unsigned curPipes = 0;
+            for (unsigned i = 0; i < gDpu9.lastPlan.count; ++i) {
+                const auto &a = gDpu9.lastPlan.items[i];
+                if (a.layer != 3u) continue;
+                ++curPipes;
+                assert(m.mdp.at(sm8550_dpu9::ssppBase(a.pipe) + sm8550_dpu9::kSsppSrc0Addr) == cur.iova);
+            }
+            assert(curPipes == 2u);
+            latch();
+
+            // (iii) Same-IOVA remap (++mappingSerial, same iova) MUST still stay on DpuFull!
+            const auto full2 = stats[3], fb2 = stats[5];
+            ++cur.surface.mappingSerial;
+            cur.geom.dx = 1476;
+            present(true);
+            assert(stats[3] == full2 + 1u && stats[5] == fb2 + 1u);
+            videoLatch(true);
+        }
+        std::puts("PASS 3-layer, 4-layer, underlay and same-size cursor image change fast-path, split-crop, concurrent content flip and VideoArmed decoupling");
+    }
     return 0;
 }
