@@ -1,0 +1,43 @@
+name: export cached data seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache_key:
+        description: "Exact Actions cache key containing data.dbr"
+        type: string
+        default: "data-seed-v3-ae5ce162888ee3eb-macos-16k-multiboot-192g"
+      work_dir:
+        description: "Relative work directory path saved in the cache"
+        type: string
+        default: "UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        id: seed-cache
+        with:
+          path: |
+            ${{ inputs.work_dir }}/runtime/data.dbr
+            ${{ inputs.work_dir }}/runtime/inputs.json
+          key: ${{ inputs.cache_key }}
+
+      - name: verify restored files
+        run: |
+          ls -lh "${{ inputs.work_dir }}/runtime/"
+          test -f "${{ inputs.work_dir }}/runtime/data.dbr"
+
+      - name: upload data seed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exported-data-seed
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ inputs.work_dir }}/runtime/data.dbr
+            ${{ inputs.work_dir }}/runtime/inputs.json

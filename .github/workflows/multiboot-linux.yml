@@ -1,0 +1,505 @@
+name: multiboot (Linux ubuntu-latest, latest NativeMetal + zero macOS queue)
+
+# Builds persistent multiboot artifacts (HyperOS + macOS + ESP) on GitHub's
+# ubuntu-latest runner using the LATEST commits from:
+#   - this repository (UniXNU-sheng)
+#   - UniXNU/UniXNU (main or custom unixnu_ref)
+#   - UniXNU/uefi-sheng
+# Reuses your signed NativeMetal + Wi-Fi + Bluetooth + Audio runtime addon
+# (kernel.macho.gpuaddon + kernel.macho.trustcache) and cached data.dbr so
+# zero macOS-only tools (hdiutil / Xcode / macos-26 queue) are required.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ram_gb:
+        description: "Tablet RAM SKU in GiB"
+        type: choice
+        options: ["8", "12", "16"]
+        default: "8"
+      page_size:
+        description: "CPU page size (16k/4k hybrid default; 4k optional)"
+        type: choice
+        options: ["16k", "4k"]
+        default: "16k"
+      macos_part_label:
+        description: "GPT partition label holding macOS root + Data (e.g. unixnu)"
+        type: string
+        default: "unixnu"
+      data_cache_key:
+        description: "Existing Actions cache key containing data.dbr"
+        type: string
+        default: "data-seed-v3-ae5ce162888ee3eb-macos-16k-multiboot-192g"
+      menu_timeout:
+        description: "UEFI boot menu timeout in seconds"
+        type: string
+        default: "8"
+      unixnu_ref:
+        description: "UniXNU/UniXNU ref (empty: main)"
+        type: string
+        default: ""
+      unique_chip_id:
+        description: "Optional 8-hex-digit platform seed (empty: secret UNIXNU_UNIQUE_CHIP_ID, else 00000001)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multiboot-linux-${{ github.ref }}-${{ inputs.ram_gb }}-${{ inputs.page_size }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      WORKDIR: ${{ github.workspace }}/unixnu-sheng-build
+      UNIXNU_TOOLCHAIN: /opt/unixnu-linux
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: resolve refs and paths
+        id: refs
+        env:
+          INPUT_UNIXNU_REF: ${{ inputs.unixnu_ref }}
+          PAGE_SIZE: ${{ inputs.page_size }}
+          INPUT_SEED: ${{ inputs.unique_chip_id }}
+          SECRET_SEED: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          UNIXNU_REF="${INPUT_UNIXNU_REF:-main}"
+          CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
+          DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
+          PAGE_BYTES=$([ "$PAGE_SIZE" = "4k" ] && echo "4096" || echo "16384")
+          SEED="${INPUT_SEED:-${SECRET_SEED:-00000001}}"
+          {
+            echo "unixnu_ref=$UNIXNU_REF"
+            echo "cfg_dir=$CFG_DIR"
+            echo "defconfig=$DEFCONFIG"
+            echo "page_bytes=$PAGE_BYTES"
+            echo "seed=$SEED"
+            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/$CFG_DIR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: checkout device repo (this repo)
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: checkout latest UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: recursive
+
+      - name: checkout uefi-sheng
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          submodules: false
+
+      - name: install Linux build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # Avoid slow azure.archive.ubuntu.com throttling on GitHub runners
+          sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends --no-upgrade \
+            build-essential cmake ninja-build pkg-config git patch rsync curl wget ca-certificates \
+            python3 python3-dev python3-pip python3-setuptools gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            llvm llvm-dev clang libclang-dev lld bison flex m4 tcsh bzip2 xz-utils unzip \
+            autopoint automake libtool libssl-dev zlib1g-dev libbz2-dev liblzma-dev libzstd-dev \
+            zstd libbsd-dev uuid-dev libffi-dev libxml2-dev libsqlite3-dev libncurses-dev \
+            device-tree-compiler mtools dosfstools cpio meson glslang-tools lzfse unifdef
+          curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb" -o /tmp/ipsw.deb
+          sudo dpkg -i /tmp/ipsw.deb
+          rm -f /tmp/ipsw.deb
+          ipsw version
+          LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")
+          LLVM_PREFIX=$(dirname "$LLVM_BIN")
+          for t in clang lld-link llvm-lib llvm-rc llvm-objcopy llvm-nm llvm-size llvm-readelf ld.lld; do
+            test -x "$LLVM_BIN/$t" || { echo "missing LLVM tool: $LLVM_BIN/$t" >&2; exit 1; }
+          done
+          echo "USER_LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          echo "USER_LLVM_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "CLANG_BIN=${LLVM_BIN}/" >> "$GITHUB_ENV"
+
+          # Pre-install Linux UEFIExtract into both UniXNU and work_dir/tree so import-sheng-uefi.py uses the Linux x64 binary
+          WORK_TREE="${{ steps.refs.outputs.work_dir }}/tree"
+          mkdir -p UniXNU/build/tools/uefiextract "$WORK_TREE/build/tools/uefiextract"
+          curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 "https://github.com/LongSoft/UEFITool/releases/download/A76/UEFIExtract_NE_A76_x64_linux.zip" -o /tmp/uefiextract.zip
+          unzip -oq /tmp/uefiextract.zip -d /tmp/uefiextract
+          UEFI_BIN=$(find /tmp/uefiextract -type f -iname "uefiextract" | head -n 1)
+          test -f "$UEFI_BIN" || { echo "UEFIExtract binary not found in zip" >&2; exit 1; }
+          install -m 755 "$UEFI_BIN" UniXNU/build/tools/uefiextract/uefiextract
+          install -m 755 "$UEFI_BIN" "$WORK_TREE/build/tools/uefiextract/uefiextract"
+          rm -rf /tmp/uefiextract /tmp/uefiextract.zip
+
+      - name: apply multiboot UEFI, ShengUfs, and Linux AEA patches
+        run: |
+          python3 device/scripts/patch-uefi-multiboot.py \
+            --unixnu UniXNU \
+            --uefi uefi-sheng \
+            --device device \
+            --macos-part "${{ inputs.macos_part_label }}"
+          # Allow UniXNU ipsw.py to decrypt AEA archives on Linux using blacktop/ipsw
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("UniXNU/scripts/unixnu/ipsw.py")
+          src = p.read_text(encoding="utf-8")
+          old = "    if platform.system() != 'Darwin':\n        raise Error(f'{path.name} is AEA encrypted; decrypting it needs macOS /usr/bin/aea')"
+          new = (
+              "    if platform.system() != 'Darwin':\n"
+              "        ipsw = tool('ipsw', 'the ipsw tool decrypts AEA archives on Linux')\n"
+              "        log(f'ipsw: decrypting {path.name} on Linux')\n"
+              "        result = subprocess.run([ipsw, 'fw', 'aea', '--output', str(path.parent), str(path)], capture_output=True, text=True)\n"
+              "        if result.returncode or not out.is_file():\n"
+              "            raise Error(f'ipsw fw aea failed for {path.name}: {result.stderr.strip()[-300:]}')\n"
+              "        source = json.loads(path.with_suffix(path.suffix + '.json').read_text())\n"
+              "        record.write_text(json.dumps({'member': source.get('member'), 'aea_sha256': source.get('sha256'),\n"
+              "                                      'size': out.stat().st_size, 'sha256': sha256_file(out)}, indent=2) + '\\n')\n"
+              "        return out"
+          )
+          if old in src:
+              p.write_text(src.replace(old, new, 1), encoding="utf-8")
+              print("Patched UniXNU/scripts/unixnu/ipsw.py for Linux ipsw fw aea")
+          else:
+              print("ipsw.py already Linux-capable or pattern changed; continuing")
+
+          # Fix linux_env() in UniXNU/scripts/unixnu/kernel.py for arm64e macOS 27.3
+          kp = Path("UniXNU/scripts/unixnu/kernel.py")
+          ksrc = kp.read_text(encoding="utf-8")
+          kold = (
+              "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '17.0',\n"
+              "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
+              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64-apple-ios17.0',\n"
+              "            'CROSS_EXTRA_FLAGS': '-mllvm -disable-atexit-based-global-dtor-lowering',\n"
+              "            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'}"
+          )
+          knew = (
+              "            'UNIXNU_SDKROOT': str(fakeroot), 'UNIXNU_SDK_VERSION': '27.0',\n"
+              "            'UNIXNU_PLATFORM_PATH': str(fakeroot / 'Platforms/iPhoneOS.platform'),\n"
+              "            'CROSS_CLANG': str(toolchain / 'llvm/bin/clang'), 'DARWIN_TRIPLE': 'arm64e-apple-ios27.0',\n"
+              "            'CROSS_EXTRA_FLAGS': '-mcpu=apple-m1 -fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1',\n"
+              "            'CCC_OVERRIDE_OPTIONS': '# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global +-Wno-overriding-option'}"
+          )
+          if kold in ksrc:
+              kp.write_text(ksrc.replace(kold, knew, 1), encoding="utf-8")
+              print("Patched UniXNU/scripts/unixnu/kernel.py linux_env for arm64e macOS 27.3")
+
+          # Strip Apple-private 4th __ptrauth argument ("authenticates-null-values") for upstream LLVM
+          bp = Path("UniXNU/scripts/build-xnu-4k-baseline.sh")
+          bsrc = bp.read_text(encoding="utf-8")
+          bhook = 'make -C .cache/xnu-work installhdrs'
+          bpatch = (
+              "python3 - <<'PTRAUTH_PY'\n"
+              "from pathlib import Path\n"
+              "for f in Path('.cache/xnu-work').rglob('*.h'):\n"
+              "    try:\n"
+              "        t = f.read_text(encoding='utf-8', errors='ignore')\n"
+              "    except OSError:\n"
+              "        continue\n"
+              "    if 'authenticates-null-values' in t:\n"
+              "        f.write_text(t.replace(', \"authenticates-null-values\"', ''), encoding='utf-8')\n"
+              "        print('Patched 4-arg __ptrauth in', f)\n"
+              "PTRAUTH_PY\n"
+              "make -C .cache/xnu-work installhdrs"
+          )
+          if bhook in bsrc and 'authenticates-null-values' not in bsrc:
+              bp.write_text(bsrc.replace(bhook, bpatch, 1), encoding="utf-8")
+              print("Patched build-xnu-4k-baseline.sh to strip 4-arg __ptrauth before installhdrs")
+
+          # GNU patch rejects --fuzz=0 on hand-trimmed hunks that macOS BSD patch accepts
+          for pf in Path("device/drivers").rglob("apply-*.py"):
+              pt = pf.read_text(encoding="utf-8")
+              if '"--fuzz=0", ' in pt:
+                  pf.write_text(pt.replace('"--fuzz=0", ', ''), encoding="utf-8")
+                  print(f"Removed --fuzz=0 from {pf}")
+
+          # Skip build-boot-runtime.py (which needs macOS hdiutil) when all three prebuilt
+          # runtime artifacts (--data-ramdisk, --gpu-addon, --owner-trust-cache) are supplied
+          rp = Path("UniXNU/scripts/unixnu/runtime.py")
+          rps = rp.read_text(encoding="utf-8")
+          r_old = "    if getattr(ctx, '_runtime_prepared', False):\n        return"
+          r_new = (
+              "    if getattr(ctx, '_runtime_prepared', False):\n        return\n"
+              "    if (getattr(ctx.args, 'data_ramdisk', None) and getattr(ctx.args, 'gpu_addon', None)\n"
+              "            and getattr(ctx.args, 'owner_trust_cache', None)):\n"
+              "        seed_path = Path(ctx.args.data_ramdisk).expanduser().resolve()\n"
+              "        bind_seed(ctx, seed_path, kernel_build=kernel_build)\n"
+              "        ctx._runtime_prepared = True\n"
+              "        log('runtime: using caller-supplied data-ramdisk, gpu-addon, and owner-trust-cache')\n"
+              "        return"
+          )
+          assert r_old in rps, "runtime.py prepare pattern not found"
+          rp.write_text(rps.replace(r_old, r_new, 1), encoding="utf-8")
+          print("Patched UniXNU/scripts/unixnu/runtime.py to accept prebuilt runtime inputs on Linux")
+
+          # Build libcc_kext.a for arm64e-apple-ios27.0 and include udivti3/udivmodti4 builtins (needed by AudioProbe.o)
+          px = Path("UniXNU/scripts/linux/prepare-xnu.py")
+          pxs = px.read_text(encoding="utf-8")
+          old_fetch = "'compiler-rt/lib/profile', 'compiler-rt/include/profile')"
+          new_fetch = "'compiler-rt/lib/profile', 'compiler-rt/include/profile', 'compiler-rt/lib/builtins')"
+          assert old_fetch in pxs, "prepare-xnu.py fetch pattern not found"
+          pxs = pxs.replace(old_fetch, new_fetch, 1)
+          old_cc = "'-target', 'arm64-apple-ios17.0', '-arch', 'arm64'"
+          new_cc = "'-target', 'arm64e-apple-ios27.0', '-arch', 'arm64e'"
+          assert old_cc in pxs, "prepare-xnu.py target pattern not found"
+          pxs = pxs.replace(old_cc, new_cc, 1)
+          old_lt = "    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in PROFILE_SOURCES)],"
+          new_lt = (
+              "    BUILTIN_SOURCES = ('udivmodti4', 'udivti3', 'umodti3', 'divti3', 'modti3')\n"
+              "    for name in BUILTIN_SOURCES:\n"
+              "        subprocess.run(['xcrun', 'clang', '-target', 'arm64e-apple-ios27.0', '-arch', 'arm64e', '-isysroot', FAKEROOT,\n"
+              "                        '-mkernel', '-O3', '-fPIC', '-w', '-I', rt / 'lib/builtins',\n"
+              "                        '-I', FAKEROOT / 'System/Library/Frameworks/Kernel.framework/Headers',\n"
+              "                        '-idirafter', src / 'Libc/include',\n"
+              "                        '-c', rt / f'lib/builtins/{name}.c', '-o', objects / f'{name}.o'], check=True)\n"
+              "    subprocess.run(['xcrun', 'libtool', '-static', '-o', out, *(objects / f'{n}.o' for n in (*PROFILE_SOURCES, *BUILTIN_SOURCES))],"
+          )
+          assert old_lt in pxs, "prepare-xnu.py libtool pattern not found"
+          pxs = pxs.replace(old_lt, new_lt, 1)
+          px.write_text(pxs, encoding="utf-8")
+          print("Patched UniXNU/scripts/linux/prepare-xnu.py for arm64e libcc_kext.a + int128 builtins")
+          PY
+
+      - name: restore Linux cross-toolchain cache
+        id: tc-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /opt/unixnu-linux
+            ${{ env.WORKDIR }}/bin
+          key: unixnu-linux-tc-v2-${{ hashFiles('UniXNU/scripts/linux/setup-toolchain.py') }}
+          restore-keys: |
+            unixnu-linux-tc-v2-
+            unixnu-linux-tc-v1-
+
+      - name: build Linux cross-toolchain (only if cache miss)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -x /opt/unixnu-linux/CommandLineTools/usr/bin/ld ]; then
+            sudo mkdir -p /opt/unixnu-linux
+            sudo chown -R "$(id -u):$(id -g)" /opt/unixnu-linux
+            python3 UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux -j 4
+          fi
+          if [ ! -x "$WORKDIR/bin/TianoCompress" ]; then
+            mkdir -p "$WORKDIR/bin" "$WORKDIR/tools"
+            git clone --depth 1 https://github.com/tianocore/edk2.git "$WORKDIR/tools/edk2-tiano"
+            make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/Common" -j4
+            make -C "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/TianoCompress" -j4
+            cp "$WORKDIR/tools/edk2-tiano/BaseTools/Source/C/bin/TianoCompress" "$WORKDIR/bin/TianoCompress"
+          fi
+
+      - name: save Linux cross-toolchain cache
+        if: always() && steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /opt/unixnu-linux
+            ${{ env.WORKDIR }}/bin
+          key: unixnu-linux-tc-v2-${{ hashFiles('UniXNU/scripts/linux/setup-toolchain.py') }}
+
+      - name: install /usr/bin shims for cached toolchain
+        run: |
+          for name in xcrun plutil codesign; do
+            sudo install -m 755 "UniXNU/scripts/linux/$name" "/usr/bin/$name"
+          done
+          # Allow `xcrun --sdk macosx --show-sdk-path` to return $UNIXNU_MACOS_SDKROOT
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          p = Path("/usr/bin/xcrun")
+          s = p.read_text(encoding="utf-8")
+          old = 'echo "${UNIXNU_SDKROOT:-${sdk}}"; exit 0 ;;'
+          new = 'if [ "${sdk}" = "macosx" ] && [ -n "${UNIXNU_MACOS_SDKROOT:-}" ]; then echo "${UNIXNU_MACOS_SDKROOT}"; else echo "${UNIXNU_SDKROOT:-${sdk}}"; fi; exit 0 ;;'
+          assert old in s, "xcrun pattern not found"
+          p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          PY
+          # Provide a minimal `brew --prefix llvm|lld` shim for upstream archive scripts
+          sudo tee /usr/local/bin/brew >/dev/null <<EOF
+          #!/bin/bash
+          if [ "\$1" = "--prefix" ]; then
+            case "\${2:-}" in
+              llvm|lld) echo "$USER_LLVM_PREFIX"; exit 0 ;;
+              *) echo "/usr"; exit 0 ;;
+            esac
+          fi
+          echo "brew shim: unsupported args: \$*" >&2
+          exit 1
+          EOF
+          sudo chmod 755 /usr/local/bin/brew
+          brew --prefix llvm
+          echo "XNU_TOOLCHAIN_BIN=/opt/unixnu-linux/CommandLineTools/usr/bin /opt/unixnu-linux/XcodeDefault.xctoolchain/usr/bin" >> "$GITHUB_ENV"
+
+      - name: restore cached data.dbr seed
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
+            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
+          key: ${{ inputs.data_cache_key }}
+
+      - name: download private MacOSX.sdk and NativeMetal runtime addon
+        env:
+          MACOS_SDK_URL: ${{ secrets.MACOS_SDK_URL }}
+          RUNTIME_ADDON_URL: ${{ secrets.RUNTIME_ADDON_URL }}
+          MACOS_SDK_TOKEN: ${{ secrets.MACOS_SDK_TOKEN }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          mkdir -p "$WORKDIR/inputs" "$WORKDIR/sdk"
+          SEED_SRC="$WORK_DIR/runtime/data.dbr"
+          test -f "$SEED_SRC" || { echo "::error::data.dbr missing from cache '${{ inputs.data_cache_key }}'" >&2; exit 1; }
+          cp "$SEED_SRC" "$WORKDIR/inputs/scratch-data.img"
+
+          AUTH_ARGS=()
+          if [ -n "$MACOS_SDK_TOKEN" ]; then
+            AUTH_ARGS=(-H "Authorization: Bearer $MACOS_SDK_TOKEN" -H "Accept: application/octet-stream")
+          fi
+          curl -fSL "${AUTH_ARGS[@]}" "$MACOS_SDK_URL" -o /tmp/macosx-sdk.tar.gz
+          tar -xf /tmp/macosx-sdk.tar.gz -C "$WORKDIR/sdk"
+          rm -f /tmp/macosx-sdk.tar.gz
+          if [ ! -d "$WORKDIR/sdk/MacOSX.sdk" ]; then
+            FOUND=$(find "$WORKDIR/sdk" -maxdepth 3 -type d -name "MacOSX*.sdk" | head -n 1)
+            [ -n "$FOUND" ] && mv "$FOUND" "$WORKDIR/sdk/MacOSX.sdk"
+          fi
+          test -f "$WORKDIR/sdk/MacOSX.sdk/SDKSettings.json"
+
+          curl -fSL "${AUTH_ARGS[@]}" "$RUNTIME_ADDON_URL" -o /tmp/runtime-addon.tar.gz
+          tar -xf /tmp/runtime-addon.tar.gz -C "$WORKDIR/inputs"
+          rm -f /tmp/runtime-addon.tar.gz
+          ls -lh "$WORKDIR/inputs/"
+
+      - name: build latest XNU kernel, UEFI FD, payload, and selector
+        env:
+          LC_ALL: C
+          ZERO_AR_DATE: "1"
+          CLT_PREFIX: /opt/unixnu-linux/CommandLineTools/usr
+          XCTOOLCHAIN_PREFIX: /opt/unixnu-linux/XcodeDefault.xctoolchain/usr
+          CROSS_CLANG: /opt/unixnu-linux/llvm/bin/clang
+          DARWIN_TRIPLE: arm64e-apple-ios27.0
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: "27.0"
+          UNIXNU_XNU_TARGET: macosx
+          UNIXNU_IPSW_BUILD: 26C5035r
+          UNIXNU_MACOS_SDKROOT: ${{ env.WORKDIR }}/sdk/MacOSX.sdk
+          UNIXNU_PAGE_SIZE: ${{ steps.refs.outputs.page_bytes }}
+          UNIXNU_GPU_BACKEND: native
+          UNIXNU_UNIQUE_CHIP_ID: ${{ steps.refs.outputs.seed }}
+          SHENG_RAM_GB: ${{ inputs.ram_gb }}
+          UNIXNU_FIRMWARE_DEFINES: SHENG_RAM_GB=${{ inputs.ram_gb }}
+          DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          MENU_TIMEOUT: ${{ inputs.menu_timeout }}
+          PATH: ${{ env.WORKDIR }}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        run: |
+          # Stage board firmware inputs and Ath12kWifi sources
+          if [ ! -d device/drivers/Ath12kWifi/deps/linux ]; then
+            python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
+          fi
+          python3 device/scripts/extract-files.py --device device
+
+          # Build latest XNU kernel + prelink, UEFI FD, and FAT payload using our signed NativeMetal addon + 192 GiB data.dbr
+          cd UniXNU
+          ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu build kernel -D ../device --os macos-27 \
+            --data-ramdisk "$WORKDIR/inputs/scratch-data.img"
+          ./unixnu build firmware -D ../device --os macos-27 --uefi ../uefi-sheng
+          ./unixnu build payload -D ../device --os macos-27 --uefi ../uefi-sheng \
+            --unique-chip-id "$UNIXNU_UNIQUE_CHIP_ID" \
+            --data-ramdisk "$WORKDIR/inputs/scratch-data.img" \
+            --gpu-addon "$WORKDIR/inputs/kernel.macho.gpuaddon" \
+            --owner-trust-cache "$WORKDIR/inputs/kernel.macho.trustcache"
+          ./unixnu bootimg -D ../device --os macos-27 --uefi ../uefi-sheng \
+            -o "../$WORK_DIR/boot/boot-${SHENG_RAM_GB}gb.img"
+          cd ..
+
+          # Build bare-metal pre-UEFI selector
+          make -C device/firmware/selector all
+
+          # Assemble BootShim + SILICIUM_UEFI.fd -> uefi-payload.bin
+          mkdir -p multiboot-uefi esp-bundle
+          FD_PATH=$(find uefi-sheng/Build/shengPkg -name "SILICIUM_UEFI.fd" | head -n 1)
+          [ -f "$FD_PATH" ] || { echo "SILICIUM_UEFI.fd not found" >&2; exit 1; }
+          "$USER_LLVM_BIN/clang" --target=aarch64-linux-gnu -c uefi-sheng/BootShim/BootShim.S \
+            -o /tmp/BootShim.elf -DREQUIRES_KERNEL_HEADER=1 -DFD_BASE=0xA7100000 -DFD_SIZE=0x300000
+          "$USER_LLVM_BIN/llvm-objcopy" -O binary /tmp/BootShim.elf /tmp/BootShim.bin
+          cat /tmp/BootShim.bin "$FD_PATH" > multiboot-uefi/uefi-payload.bin
+          cp "$FD_PATH" multiboot-uefi/SILICIUM_UEFI.fd
+          cp device/firmware/selector/build/selector.bin multiboot-uefi/selector.bin
+          cp device/scripts/pack-multiboot.py multiboot-uefi/pack-multiboot.py
+          cp "$WORK_DIR/boot/boot-${SHENG_RAM_GB}gb.img" multiboot-uefi/
+          rm -f /tmp/BootShim.elf /tmp/BootShim.bin
+
+          # Extract /EFI/UniXNU from payload.img and append HyperOS / Fastboot / Linux / Windows 11 entries
+          mcopy -s -i "$WORK_DIR/payload/payload.img" ::/EFI esp-bundle/
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          toml_path = Path('esp-bundle/EFI/UniXNU/unixnu.toml')
+          text = toml_path.read_text(encoding='utf-8')
+          timeout = int(os.environ['MENU_TIMEOUT'])
+          text = re.sub(r'(?m)^timeout\s*=\s*\d+', f'timeout = {timeout}', text, count=1)
+
+          multiboot_entries = """
+          [[entry]]
+          id = "android"
+          title = "HyperOS (Android)"
+          type = "action"
+          action = "android"
+
+          [[entry]]
+          id = "fastboot"
+          title = "Fastboot"
+          type = "action"
+          action = "fastboot"
+
+          # Optional Linux entry:
+          # [[entry]]
+          # id = "linux"
+          # title = "Debian Linux"
+          # type = "linux"
+          # path = "/EFI/Debian/Image"
+          # dtb = "/EFI/Debian/sm8550-xiaomi-sheng.dtb"
+          # args = "root=PARTLABEL=linux quiet splash"
+
+          # Optional Windows 11 ARM64 entry:
+          # [[entry]]
+          # id = "windows"
+          # title = "Windows 11 ARM64"
+          # type = "efi"
+          # path = "\\EFI\\Microsoft\\Boot\\bootmgfw.efi"
+          """
+          if 'action = "android"' not in text:
+              text = text.rstrip() + "\n" + "\n".join(line.lstrip() for line in multiboot_entries.strip().splitlines()) + "\n"
+          toml_path.write_text(text, encoding='utf-8', newline='\n')
+          print("Updated ESP unixnu.toml with HyperOS and Fastboot actions")
+          PY
+
+      - name: upload multiboot UEFI and selector
+        uses: actions/upload-artifact@v4
+        with:
+          name: multiboot-uefi-linux-macos-${{ inputs.page_size }}-${{ inputs.ram_gb }}gb
+          retention-days: 1
+          if-no-files-found: error
+          path: multiboot-uefi/
+
+      - name: upload ESP bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp-bundle-linux-macos-${{ inputs.page_size }}-${{ inputs.ram_gb }}gb
+          retention-days: 1
+          if-no-files-found: error
+          path: esp-bundle/
