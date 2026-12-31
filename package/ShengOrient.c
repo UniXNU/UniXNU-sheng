@@ -278,6 +278,28 @@ static void orient_receive(void *context, QcomQrtr *q, uint32_t port, uint32_t n
     orient_update_stats();
 }
 
+void sheng_orient_sleep_quiesce(int sleeping)
+{
+    if (!gOrient.mode) return;
+    if (sleeping) {
+        if (!gOrient.svc_up) return;
+        uint8_t pb[160];
+        if (gOrient.dev.enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), gOrient.dev.suid);
+            if (n && orient_send_pb(pb, n) == 0) gOrient.dev.enabled = 0;
+        }
+        if (gOrient.accel.enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof(pb), gOrient.accel.suid);
+            if (n && orient_send_pb(pb, n) == 0) gOrient.accel.enabled = 0;
+        }
+        orient_update_stats();
+    } else {
+        if (gOrient.dev.has_suid && !gOrient.dev.enabled) (void)orient_enable_slot(&gOrient.dev, 1);
+        if (gOrient.accel.has_suid && !gOrient.accel.enabled) (void)orient_enable_slot(&gOrient.accel, 0);
+        orient_update_stats();
+    }
+}
+
 int sheng_orient_enabled(void)
 {
     return gOrient.mode != 0u;
