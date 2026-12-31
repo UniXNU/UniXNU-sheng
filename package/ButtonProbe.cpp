@@ -26,6 +26,7 @@ extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 #endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -243,8 +244,11 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!swallow) {
             if (physicalPowerPressed) {
-                if (displayAlreadyDark()) {
-                    // The panel is already off: this press must wake the display, never enter another sleep.
+                const bool sleepingSystem = &sheng_system_sleeping &&
+                    __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+                if (displayAlreadyDark() || sleepingSystem) {
+                    // The panel is already off, or the system is entering/inside sleep: this press must wake
+                    // the display/system, never enter another sleepSystem() transition.
                     powerKeyWakesDisplay = true;
                     if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
                 } else {
