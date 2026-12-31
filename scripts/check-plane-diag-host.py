@@ -10,7 +10,7 @@ import tempfile
 source = (Path(__file__).resolve().parents[1] / 'package/BootDiagExport.c').read_text()
 assert 'native_legacy_plane_stats[28] __attribute__((weak_import))' in source
 macro = source[source.index('#define DD_PUT'):source.index('static int unixnu_disp_diag SYSCTL_HANDLER_ARGS')]
-report = source[source.index('  if (&native_legacy_plane_stats) {'):source.index('  if (&native_legacy_swapstat) {')]
+report = source[source.index('  if (&native_legacy_plane_stats) {'):source.index('  if (&sheng_plane_why_v1) {')]
 
 program = r"""
 #include <assert.h>
@@ -62,10 +62,28 @@ int main(void) {
     return 0;
 }
 """
+why = source[source.index('  if (&sheng_plane_why_v1) {'):source.index('  if (&native_legacy_swapstat) {')]
+assert 'sheng_plane_why_v1[19] __attribute__((weak_import))' in source
+why_program = program.split('int main(void)')[0].replace(report, why).replace(
+    'native_legacy_plane_stats', 'sheng_plane_why_v1').replace('uint32_t (*counters)[28]', 'uint32_t (*counters)[19]')
+why_program += r"""
+int main(void) {
+    volatile uint32_t stats[19];
+    for (unsigned i = 0; i < 19; ++i) stats[i] = i+1;
+    stats[14] = 0x34323076u;
+    assert(!*render(NULL, 0) && !*render(&stats, sizeof(text) - 420));
+    assert(!strcmp(render(&stats,0),
+        "[planes why] v=1 other=1 planes=2 memory=3 transfer=4 seed=5 crop=6 matrix=7 layout=8 src=9/10/11/12 dst=13/14 fmt=34323076 bits=10 attr=00000011 ok_at=18 trim=19\n"));
+    fputs(render(&stats,0), stdout);
+    for (unsigned i=0; i<19; ++i) stats[i]=UINT32_MAX;
+    assert(strlen(render(&stats,0)) < 420);
+    return 0;
+}
+"""
 with tempfile.TemporaryDirectory(prefix='sheng-planes-') as work:
     exe = Path(work) / 'plane-diag'
     records = []
-    for case in (program, store_program):
+    for case in (program, store_program, why_program):
         subprocess.run([os.getenv('CC', 'cc'), '-x', 'c', '-std=c11', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-o', str(exe), '-'], input=case, text=True, check=True)
         records.append(subprocess.check_output([str(exe)], text=True))
