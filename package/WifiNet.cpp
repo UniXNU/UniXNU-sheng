@@ -1098,7 +1098,24 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {
     const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
     if (!level || gSleepRadioOff || gSleepWow) return;
-    if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+    if (!gPower) {
+      sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1;
+      if (level >= 2u && wifiM3Available()) {
+        nw_wifi_m3_request(1);
+        int state = NW_M3_BUSY;
+        for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+          sheng_wifi_wake(); IOSleep(10);
+        }
+        sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+        if (state == NW_M3_SUSPENDED) {
+          sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
+          gSleepM3 = true;
+          gSleepRadioOff = true;
+          log(6, "wifi-net: link for sleep: M3 (radio already off, m3 %d)", state);
+        }
+      }
+      return;
+    }
     if (level == 3u && wifiM3Available()) {
       log(6, "wifi-net: wow suspend request");
       publish_wow_offload_addresses();
