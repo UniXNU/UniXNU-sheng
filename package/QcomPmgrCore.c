@@ -260,21 +260,22 @@ int qcom_pmgr_gdsc_put(QcomPmgrState *st, const QcomPmgrIo *io, uint32_t id, int
     }
     if (d->flags & QCOM_PMGR_GDSC_F_VOTABLE) {
         uint32_t v = 0u;
-        if (io->read32(io->ctx, d->domain, d->collapse_ctrl, &v) != 0) return QcomPmgrErrIo;
+        if (io->read32(io->ctx, d->domain, d->collapse_ctrl, &v) != 0) { gs->refcount = 0u; return QcomPmgrErrIo; }
         if (io->write32(io->ctx, d->domain, d->collapse_ctrl, v | d->collapse_mask) != 0) {
-            return QcomPmgrErrIo;
+            gs->refcount = 0u; return QcomPmgrErrIo;
         }
     } else {
         uint32_t g = 0u;
-        if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) return QcomPmgrErrIo;
+        if (io->read32(io->ctx, d->domain, d->gdscr, &g) != 0) { gs->refcount = 0u; return QcomPmgrErrIo; }
         if (io->write32(io->ctx, d->domain, d->gdscr, g | QCOM_PMGR_GDSC_SW_COLLAPSE) != 0) {
-            return QcomPmgrErrIo;
+            gs->refcount = 0u; return QcomPmgrErrIo;
         }
     }
     uint32_t status = 0u;
     const int prc = gdsc_poll_pwr(io, d, 0, &status);
     if (prc != QcomPmgrOk) {
         if (prc == QcomPmgrErrTimeout) gs->timeouts++;
+        gs->refcount = 0u;
         return prc;
     }
     gs->refcount = 0u;

@@ -26,6 +26,8 @@ static int powerRails(bool shared,bool bus,bool on=true){
  if(bus)pcie++;
  return (shared && on && rail_failure) || (shared && !on && disable_failure)?-1:0;
 }
+static int (*qcom_pmgr_bcm_vote)(const char*,uint32_t,uint32_t,uint32_t,int) = nullptr;
+static void (*qcom_dwc3_repeater_resume)(void) = nullptr;
 '''
 tests=r'''
 int main(){

@@ -310,6 +310,10 @@ extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t
 extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t vx, uint32_t vy, int allow_sleep_drop) __attribute__((weak_import));
 extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uint64_t kbps_x, uint64_t kbps_y, uint32_t buswidth, uint32_t *out_vote, int allow_sleep_drop) __attribute__((weak_import));
 extern "C" int qcom_pmgr_gdsc_get_by_id(uint32_t id) __attribute__((weak_import));
+extern "C" int qcom_pmgr_gdsc_put_by_id(uint32_t id, int for_suspend) __attribute__((weak_import));
+extern "C" void qcom_dwc3_repeater_resume(void) __attribute__((weak_import));
+extern "C" void qcom_dwc3_repeater_suspend(void) __attribute__((weak_import));
+extern "C" void sheng_wifi_stack_ready(void) __attribute__((weak_import));
 
 // [20] bit i: rail i voted via QcomPMGR; [21] RSC id (negative stage on failure)
 int powerRails(bool shared, bool pcie, bool on = true) {
@@ -362,6 +366,7 @@ int powerRails(bool shared, bool pcie, bool on = true) {
 // own enable pin without changing the shared supplies underneath Wi-Fi.
 IOLock *gWcnLock;
 unsigned gWcnOwners;
+bool gWcnColdResume;
 IOLock *wcnLock() {
     IOLock *lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
     if (lock) return lock;
@@ -379,12 +384,15 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
     const unsigned bit = 1u << radio;
     if (gWcnOwners & bit) {IOLockUnlock(lock); return 0;}
     int error = 0;
-    if (!gWcnOwners) {
+    if (!gWcnOwners && !gWcnColdResume) {
         pmicPrepare();
         if (native_wifi_pmic[10] != 0 && native_wifi_pmic[10] != 0xff) error = EIO;
     }
     if (!error && powerRails(!gWcnOwners, radio == SHENG_WCN_WLAN)) error = EIO;
-    if (!error) gWcnOwners |= bit;
+    if (!error) {
+        gWcnOwners |= bit;
+        if (radio == SHENG_WCN_WLAN && qcom_dwc3_repeater_resume) qcom_dwc3_repeater_resume();
+    }
     else if (!gWcnOwners) (void)powerRails(true, false, false);
     IOLockUnlock(lock); return error;
 }
@@ -395,7 +403,11 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
     const unsigned bit = 1u << radio;
     int error = 0;
     if ((gWcnOwners & bit) && !(gWcnOwners & ~bit)) {
-        if (powerRails(true, false, false)) error = EIO;
+        if (powerRails(true, radio == SHENG_WCN_WLAN, false)) error = EIO;
+    } else if (radio == SHENG_WCN_WLAN && qcom_pmgr_bcm_vote) {
+        (void)qcom_pmgr_bcm_vote("SN7", 2u, 0u, 0u, 1);
+        (void)qcom_pmgr_bcm_vote("SH1", 2u, 0u, 0u, 1);
+        (void)qcom_pmgr_bcm_vote("CN0", 2u, 0u, 0u, 1);
     }
     if (!error) gWcnOwners &= ~bit;
     IOLockUnlock(lock); return error;
@@ -685,6 +697,9 @@ void pBusyDelayUs(unsigned int us) { IODelay(us); }
 uint64_t pNow() {return pNowNs() / 1000000;}
 volatile uint32_t gMsiPending;
 bool gMsiAttached;
+bool gMsiRegistered;
+volatile uint32_t gWifiStackRunning, gWifiStopRequested, gWifiStackStopped, gWifiColdSuspended, gWifiThreadRunning;
+uint32_t gWifiBootStage = 5;
 void msiWait(unsigned ms);
 void pSleep(unsigned ms) {
     if (gMsiAttached && ms > 0) msiWait(ms);
@@ -1100,9 +1115,13 @@ int msiAttach() {
     gMsiDbi.va[kMsiAddrHi / 4] = uint32_t(gArena.iova >> 32);
     gMsiDbi.va[kMsiMask0 / 4] = 0;
     gMsiDbi.va[kMsiEnable0 / 4] = 0xffffffffu;
-    const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
-    gMsiAttached = rc == 0;
-    return rc;
+    if (!gMsiRegistered) {
+        const int rc = armcpu_spi_attach(32 + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+        if (rc != 0) {gMsiAttached = false; return rc;}
+        gMsiRegistered = true;
+    }
+    gMsiAttached = true;
+    return 0;
 }
 // Sleeps until an MSI, a frame to send (sheng_wifi_wake) or ms milliseconds pass; returns at once if one came since the last wait.
 void msiWait(unsigned ms) {
@@ -1210,6 +1229,15 @@ int controlStart() {
     if (status) {ctl_deregister(gControlRef); gControlRef = nullptr; return controlError(status);}
     return 0;
 }
+void controlReattach() {
+    if (!gControlLock) return;
+    IOLockLock(gControlLock);
+    const uint64_t session = gControlClient ? gControlClient->session : 0;
+    IOLockUnlock(gControlLock);
+    if (!session) return;
+    const int status = nw_wifi_control_reattach(session);
+    native_wifi_logf(6, "wifi: control session reattach %llu -> %d", (unsigned long long)session, status);
+}
 
 void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     volatile uint32_t *st = native_wifi_mhi;
@@ -1249,6 +1277,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     if (control) native_wifi_logf(3, "wifi: control endpoint registration failed: %d", control);
     const int r = nw_wifi_start(&plat, &board);
     st[0] = r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21;
+    if (!r) controlReattach();
     bool netDone = false;
     // The loop runs on interrupts once the MSI line is attached: it sleeps until the endpoint signals, a frame is queued to send or the
     // module's next timer may be due (10 ms), and goes round again at once while frames move. Without the line it falls back to polling
@@ -1281,13 +1310,19 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     uint64_t nextReport = 0, sliceStarted = pNowNs(), reportStarted = sliceStarted;
     uint64_t activeNs = 0, longestStep = 0, rounds = 0, yields = 0, reportedCpu = thread_get_runtime_self();
     uint32_t reportedFrames = 0, reportedMsis = 0;
-    for (uint64_t n = 0;; ++n) {
+    __atomic_store_n(&gWifiStackStopped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifiStackRunning, 1u, __ATOMIC_RELEASE);
+    for (uint64_t n = 0; !__atomic_load_n(&gWifiStopRequested, __ATOMIC_ACQUIRE); ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
-        if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (!netDone && nw_wifi_stats.stage >= 4) {
+            netDone = true;
+            netStart();
+            if (sheng_wifi_stack_ready) sheng_wifi_stack_ready();
+        }
         if (!busy) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
@@ -1320,6 +1355,9 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
         }
         if ((n & 63) == 0) st[1] = nw_wifi_stats.stage | nw_wifi_stats.scans << 8 | nw_wifi_stats.bss_seen << 16;
     }
+    __atomic_store_n(&gWifiStackRunning, 0u, __ATOMIC_RELEASE);
+    nw_wifi_stop();
+    __atomic_store_n(&gWifiStackStopped, 1u, __ATOMIC_RELEASE);
 }
 
 // The host's half of the event rings (mhi_process_ctrl_ev_ring): the device advances the ring context's read pointer past each event it posts; the host takes
@@ -1556,15 +1594,46 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[0] = 10;
 
     // QcomPMGR owns GCC+0x52024 sanitization, collapse vote bits, and RETAIN_FF_ENABLE.
+    int gdsc0 = 0, gdsc1 = 0;
     if (qcom_pmgr_gdsc_get_by_id) {
-        (void)qcom_pmgr_gdsc_get_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */);
-        (void)qcom_pmgr_gdsc_get_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */);
+        gdsc0 = qcom_pmgr_gdsc_get_by_id(0u /* SM8550_PMGR_GDSC_PCIE_0 */);
+        gdsc1 = qcom_pmgr_gdsc_get_by_id(1u /* SM8550_PMGR_GDSC_PCIE_0_PHY */);
     } else {
         g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
     }
     unsigned tries = 0;
     while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
+    if (power != 3) {
+        native_wifi_logf(4, "wifi: gdsc retry power=%u rc=%d/%d g=%08x/%08x col=%08x", power, gdsc0, gdsc1,
+                         g[kGdsc / 4], g[kPhyGdsc / 4], g[kCollapse / 4]);
+        // After a cold suspend the PCIe branch clocks were stopped while the GDSCs collapsed;
+        // enable the branch source/mux and votes before retrying the power-up.
+        g[(kAuxRcg + 4) / 4] = 0;
+        g[kAuxRcg / 4] |= 1u;
+        g[(kRchngRcg + 4) / 4] = 6u << 8 | 5u;
+        g[kRchngRcg / 4] |= 1u;
+        waitClear(&g[kAuxRcg / 4], 1u, 100);
+        waitClear(&g[kRchngRcg / 4], 1u, 100);
+        g[kPipeMux / 4] = (g[kPipeMux / 4] & ~3u) | 2u;
+        g[kVote8 / 4] |= kVote8Bits;
+        g[kVote0 / 4] |= kVote0Bits;
+        Window cr = {};
+        if (mapWindow(cr, kTcsrClkref, 0x1000)) {cr.va[0x100 / 4] |= 1u; release(cr);}
+        g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (qcom_pmgr_gdsc_get_by_id) {
+            if (gdsc0) gdsc0 = qcom_pmgr_gdsc_get_by_id(0u);
+            if (gdsc1) gdsc1 = qcom_pmgr_gdsc_get_by_id(1u);
+        }
+        for (tries = 0; tries < 100; ++tries) {
+            if ((g[kGdsc / 4] & (1u << 31)) && (g[kPhyGdsc / 4] & (1u << 31))) break;
+            IOSleep(1);
+        }
+        power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
+        native_wifi_logf(4, "wifi: gdsc retry power=%u rc=%d/%d g=%08x/%08x", power, gdsc0, gdsc1,
+                         g[kGdsc / 4], g[kPhyGdsc / 4]);
+    }
     native_wifi_stats[11] = power;
     if (power != 3) {native_wifi_stats[0] = -11; return;}
     g[kGdsc / 4] |= kGdscRetainFf;
@@ -1712,9 +1781,10 @@ void bringUp(Window &gcc, Window &tlmm) {
 
 void wifiThread(void *arg, wait_result_t) {
     thread_set_thread_name(current_thread(), "wifi");
+    __atomic_store_n(&gWifiThreadRunning, 1u, __ATOMIC_RELEASE);
     publishMac();
     Window gcc = {}, tlmm = {}, parf = {}, dbi = {};
-    if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(tlmm, kTlmm, 0x60000)) {native_wifi_stats[0] = -1; release(gcc); release(tlmm); return;}
+    if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(tlmm, kTlmm, 0x60000)) {native_wifi_stats[0] = -1; release(gcc); release(tlmm); __atomic_store_n(&gWifiThreadRunning, 0u, __ATOMIC_RELEASE); return;}
     native_wifi_stats[0] = 1;
     native_wifi_stats[1] = gcc.va[kVote8 / 4];
     native_wifi_stats[2] = gcc.va[kVote0 / 4];
@@ -1726,7 +1796,7 @@ void wifiThread(void *arg, wait_result_t) {
     native_wifi_stats[4] = off;
     native_wifi_stats[5] = pinWord(tlmm.va);
     native_wifi_stats[0] = 2;
-    if (reinterpret_cast<uintptr_t>(arg) >= 2) {bringUp(gcc, tlmm); release(tlmm); release(gcc); return;}
+    if (reinterpret_cast<uintptr_t>(arg) >= 2) {bringUp(gcc, tlmm); release(tlmm); release(gcc); __atomic_store_n(&gWifiThreadRunning, 0u, __ATOMIC_RELEASE); return;}
     if ((gdsc & (1u << 31)) && !(off & kNeeded) && mapWindow(parf, kParf, 0x3000) && mapWindow(dbi, kDbi, 0x1000)) {
         native_wifi_stats[6] = parf.va[kParfLtssm / 4];
         native_wifi_stats[9] = parf.va[kParfPhyCtrl / 4];
@@ -1735,6 +1805,7 @@ void wifiThread(void *arg, wait_result_t) {
         native_wifi_stats[0] = 3;
     }
     release(dbi); release(parf); release(tlmm); release(gcc);
+    __atomic_store_n(&gWifiThreadRunning, 0u, __ATOMIC_RELEASE);
 }
 }  // namespace
 
@@ -1744,9 +1815,83 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 extern "C" void sheng_wifi_probe(void) {
     unsigned stage = 0;
     if (!PE_parse_boot_argn("wifi", &stage, sizeof stage) || stage < 1 || native_wifi_stats[0]) return;
+    gWifiBootStage = stage;
     thread_t thread = nullptr;
     if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_wifi_stats[0] = -7;
+}
+
+static void wifiColdPowerDownHardware(void) {
+    Window tlmm = {};
+    if (mapWindow(tlmm, kTlmm, 0x60000)) {
+        setPin(tlmm.va, kPerst, 1u | 1u << 9, 0);
+        setPin(tlmm.va, kWlanEn, 1u | 3u << 6 | 1u << 9, 0);
+        release(tlmm);
+    }
+    if (gMsiDbi.va) {
+        gMsiDbi.va[kMsiEnable0 / 4] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    gMsiAttached = false;
+    if (qcom_pmgr_gdsc_put_by_id) {
+        const int php = qcom_pmgr_gdsc_put_by_id(1u /* PCIE_0_PHY */, 0);
+        const int pctl = qcom_pmgr_gdsc_put_by_id(0u /* PCIE_0 */, 0);
+        native_wifi_logf(4, "wifi: cold gdsc put phy=%d ctl=%d", php, pctl);
+    }
+    if (qcom_dwc3_repeater_suspend) qcom_dwc3_repeater_suspend();
+    const int rails = sheng_wcn_power_put(SHENG_WCN_WLAN);
+    native_wifi_logf(4, "wifi: cold rails put=%d", rails);
+}
+
+extern "C" int sheng_wifi_cold_suspend(void) {
+    if (!__atomic_load_n(&gWifiStackRunning, __ATOMIC_ACQUIRE)) return -1;
+    const uint64_t began = pNow();
+    __atomic_store_n(&gWifiStopRequested, 1u, __ATOMIC_RELEASE);
+    sheng_wifi_wake();
+    for (unsigned i = 0; i < 1500u; ++i) {
+        if (__atomic_load_n(&gWifiStackStopped, __ATOMIC_ACQUIRE)) break;
+        sheng_wifi_wake();
+        IOSleep(10);
+    }
+    if (!__atomic_load_n(&gWifiStackStopped, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gWifiStackRunning, __ATOMIC_ACQUIRE)) {
+        // The loop already left and is inside nw_wifi_stop(); it cannot be
+        // rolled back into normal operation, so wait for its teardown to finish.
+        for (unsigned i = 0; i < 3000u; ++i) {
+            if (__atomic_load_n(&gWifiStackStopped, __ATOMIC_ACQUIRE)) break;
+            IOSleep(10);
+        }
+    }
+    if (!__atomic_load_n(&gWifiStackStopped, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gWifiStackRunning, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&gWifiStopRequested, 0u, __ATOMIC_RELEASE);
+            sheng_wifi_wake();
+            return -2;
+        }
+        return -3;
+    }
+    native_wifi_logf(6, "wifi: cold stack stopped in %u ms", (uint32_t)(pNow() - began));
+    for (unsigned i = 0; i < 200u && __atomic_load_n(&gWifiThreadRunning, __ATOMIC_ACQUIRE); ++i) IOSleep(5);
+    wifiColdPowerDownHardware();
+    __atomic_store_n(&gWifiColdSuspended, 1u, __ATOMIC_RELEASE);
+    native_wifi_logf(4, "wifi: cold power-down complete");
+    return 0;
+}
+
+extern "C" int sheng_wifi_cold_resume(void) {
+    if (!__atomic_exchange_n(&gWifiColdSuspended, 0u, __ATOMIC_ACQ_REL)) return 0;
+    __atomic_store_n(&gWifiStopRequested, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifiStackStopped, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWifiStackRunning, 0u, __ATOMIC_RELEASE);
+    gWcnColdResume = true;
+    const int rails = sheng_wcn_power_get(SHENG_WCN_WLAN);
+    gWcnColdResume = false;
+    if (qcom_dwc3_repeater_resume) qcom_dwc3_repeater_resume();
+    native_wifi_logf(4, "wifi: cold power-on restart rails=%d", rails);
+    thread_t thread = nullptr;
+    if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(gWifiBootStage)), &thread) != KERN_SUCCESS) return -7;
+    thread_deallocate(thread);
+    return 0;
 }
 
 // ---- The charger PMIC's own registers, for the boot log (log-power=1) ----

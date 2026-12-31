@@ -899,11 +899,11 @@ static int unixnu_wifi_sleep_off SYSCTL_HANDLER_ARGS {
   int value = (int)__atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value < 0 || value > 3) return EINVAL;
+  if (value < 0 || value > 4) return EINVAL;
   __atomic_store_n(&sheng_wifi_sleep_off_enabled, (uint32_t)value, __ATOMIC_RELEASE);
   return 0;
 }
-static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3, 3=WoW keep association)";
+static const char d_wifi_sleep_off[] BDE_DC = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3, 3=WoW keep association, 4=cold power off)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_wifi_sleep_off, "I", d_wifi_sleep_off);
 

@@ -1951,6 +1951,7 @@ void micSuspend() {
     if (!gAudio.micHardwareReady) return;
     if (gMicTx.va) wr32(gMicTx.va, 0x400, (rd32(gMicTx.va, 0x400) & ~0x20u) | 0x10u);
     if (gSwr.r.va) wr32(gSwr.r.va, 0x008, 1);
+    if (qcom_pmgr_vrm_vote) (void)qcom_pmgr_vrm_vote("ldob15", 4u /* SHENG_PMGR_CLIENT_AUDIO */, 1800u, 7u, 0, 0);
     Region reset;
     if (mapRegion(kTlmm + tb_tlmm_ctl(kWcdResetPin), 0x1000, reset)) wr32(reset.va, 4, 0);
     gAudio.micHardwareReady = false;
