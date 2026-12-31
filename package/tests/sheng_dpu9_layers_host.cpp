@@ -119,5 +119,27 @@ int main() {
         d.checkFallback();
     }
     assert(d.dictionaries.at("IOMFBScalingLimits").values.at("RGBLayer_MaxScale")==1);
-    std::puts("PASS sheng early and live properties, layer caps, explicit opt-out and failed publication");
+    // Verify FetchLayout::cursorMovedFrom supports underlay 3-layer (slot 0 inactive) on slot 3,
+    // while keeping slot 0 required for legacy 2-layer cursor on slot 1.
+    {
+        FetchLayout a{}, b{};
+        a.active[1] = a.active[2] = a.active[3] = true;
+        a.format[1] = a.format[3] = kFmtBgra8;
+        a.format[2] = kFmtNv12Video;
+        a.stride[1] = 3048u * 4u; a.stride[2] = 1920u; a.stride[3] = 64u * 4u;
+        a.geom[1] = {0, 0, 3048, 2032, 0, 0, 3048, 2032};
+        a.geom[2] = {0, 0, 1920, 1080, 100, 100, 1280, 720};
+        a.geom[3] = {0, 0, 64, 64, 200, 200, 64, 64};
+        a.video[2] = {0, 1920u * 1080u, 1920, 1920, 1920u * 1080u * 3u / 2u, 709, false, false, 0};
+        b = a;
+        b.geom[3].dx = 216;
+        assert(b.cursorMovedFrom(a, 3u));
+        assert(!b.cursorMovedFrom(a, 1u));
+        FetchLayout l1{}, l2{};
+        l1.active[1] = true; l1.format[1] = kFmtBgra8; l1.stride[1] = 256;
+        l1.geom[1] = {0, 0, 64, 64, 10, 10, 64, 64};
+        l2 = l1; l2.geom[1].dx = 20;
+        assert(!l2.cursorMovedFrom(l1, 1u));
+    }
+    std::puts("PASS sheng early and live properties, layer caps, explicit opt-out, underlay cursorMovedFrom and failed publication");
 }

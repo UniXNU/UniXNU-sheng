@@ -277,6 +277,35 @@ int main() {
     ++left;
     done();
     assert(native_dpu9_layer_stats[1][4] == four + 1u);
+#if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR)
+    // Pure cursor move under 4-layer active video must NOT re-arm dual-DSI video latch gate.
+    {
+        const auto armedBefore = native_dpu9_video_stats[VideoArmed];
+        const auto fastBefore = gDpu9.fastFlips;
+        planes[3].geom.dx += 16u;
+        assert(ops->present(ctx, planes, 4u, true, nullptr));
+        assert(gDpu9.fastFlips == fastBefore + 1u);
+        assert(!gDpu9.video.pending && gDpu9.video.active);
+        assert(native_dpu9_video_stats[VideoArmed] == armedBefore);
+        m.hwLatchClearAll();
+        // Latches immediately on CTL_FLUSH without waiting for INTF_1/INTF_2 frame increments.
+        assert(poll() && !poll());
+        // Concurrent video IOVA flip + cursor move MUST arm dual-DSI video latch gate.
+        planes[2].iova = 0x26000000u;
+        planes[2].surface.iova = planes[2].iova;
+        planes[2].surface.first = 0x921000000ull;
+        planes[2].surface.anchorPa = 0x921000000ull;
+        planes[3].geom.dx += 16u;
+        assert(ops->present(ctx, planes, 4u, true, nullptr));
+        assert(gDpu9.fastFlips == fastBefore + 2u);
+        assert(gDpu9.video.pending && native_dpu9_video_stats[VideoArmed] == armedBefore + 1u);
+        m.hwLatchClearAll();
+        ++left;
+        assert(!poll());
+        ++right;
+        done();
+    }
+#endif
     assert(!gHostMmioActive && gHostMmioEnters == gHostMmioExits);
     std::puts("PASS four-layer latch: desktop, two split NV12 surfaces on four VIGs and cursor");
     return 0;

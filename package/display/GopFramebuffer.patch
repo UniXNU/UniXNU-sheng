@@ -1,19 +1,19 @@
 --- a/NativeDpuBackend.h
 +++ b/NativeDpuBackend.h
-@@ -28,6 +28,13 @@
- static constexpr uint32_t kFmtNv12Full  = 0x34323066U; // '420f' 8-bit NV12 full range
+@@ -29,6 +29,13 @@
  static constexpr uint32_t kFmtP010Video = 0x78343230U; // 'x420' 10-bit P010 video range
  static constexpr uint32_t kFmtP010Full  = 0x78663230U; // 'xf20' 10-bit P010 full range
-+
+
 +// A board built against an older copy of this header omits the optional bit.
 +#define NATIVE_DPU_HAS_CURSOR_POSITION 1
 +#define NATIVE_DPU_HAS_OPAQUE_RGB_BASE 1
 +#define NATIVE_DPU_HAS_WAKE_COUNTERS 1
 +#define NATIVE_DPU_HAS_DEDICATED_CURSOR 1
 +#define NATIVE_DPU_HAS_VIDEO_CPU_STORE 1
-
++
  // Capability bits advertised by a registered DPU backend.
  enum CapBits : uint64_t {
+     kCapMultiLayer     = 1ULL << 0,
 @@ -44,6 +51,20 @@
      kCapDynamicRefresh    = 1ULL << 10,
      kCapVfpDcs            = 1ULL << 11,
@@ -44,16 +44,17 @@
              return false;
          end = p.offset + p.size;
      }
-@@ -192,11 +213,30 @@
+@@ -191,12 +212,31 @@
+     }
 
      bool matches(const FetchLayout &o) const
-     {
++    {
 +        return matchesLayout(o, kMaxLayers);
 +    }
 +
 +    bool cursorMovedFrom(const FetchLayout &o, unsigned index = 1u) const
 +    {
-+        return (index == 1u || index == 3u) && active[0] && active[index] &&
++        return (index == 1u || index == 3u) && (index == 3u || active[0]) && active[index] &&
 +               !geom[index].scaled() && !ubwc[index].active && !video[index].enabled() &&
 +               (geom[index].dx != o.geom[index].dx || geom[index].dy != o.geom[index].dy) &&
 +               matchesLayout(o, index);
@@ -61,7 +62,7 @@
 +
 +private:
 +    bool matchesLayout(const FetchLayout &o, unsigned moving) const
-+    {
+     {
          if (background != o.background) return false;
          for (unsigned i = 0; i < kMaxLayers; ++i) {
              if (active[i] != o.active[i]) return false;
@@ -89,19 +90,22 @@
  const NativeDpuBackendOps *native_dpu_active_backend(void) __attribute__((weak_import));
  bool native_dpu_scanout_busy(uint64_t surfaceKey) __attribute__((weak_import));
  void native_dpu_scanout_released(void) __attribute__((weak_import));
--}
 +// Board-only hook. A zero sample cannot confirm a frame on either interface.
 +uint64_t native_dpu_wake_counters(const NativeDpuBackendOps *ops);
-+}
+ }
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -13,4 +13,5 @@
+@@ -12,6 +12,9 @@
+ #include "NativeSnapshotPin.h"
  #include "NativeTimedPresent.h"
  #include "NativeDpuBackend.h"
 +#include "ShengDpu9Motion.h"
++#include "ShengDpu9Swap.h"
++#include "ShengDpu9Sched.h"
  #include <IOKit/IOLib.h>
  #include <IOKit/IOLocks.h>
-@@ -169,6 +170,8 @@
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -169,6 +172,8 @@
  extern "C" { volatile uint32_t native_legacy_frame_lag[8]; }
  /* Wave 3 R3-1 (2-stage PLL-aware latchTimer): [0] coarse_sleeps, [1] fine_polls, [2] coarse_overshoots. */
  extern "C" { volatile uint64_t native_legacy_latch_stats[3]; }
@@ -110,7 +114,7 @@
 
  static inline uint16_t obs5Crc12(uint64_t top36) {
      uint16_t crc = 0;
-@@ -462,7 +465,7 @@
+@@ -462,7 +467,7 @@
  static bool nativeReadSurfaceVideo(OSObject *surface,uint32_t format,const native_dpu::Geometry &geom,native_dpu::VideoInfo &video) {
      if(!nativeYuvPlaneBindingsPresent() || !surface || native_legacy_surface_planes(surface)!=2u)return false;
      IOMemoryDescriptor *mem=native_legacy_surface_descriptor(surface);
@@ -119,7 +123,7 @@
      const uint64_t bytes=native_legacy_surface_allocation(surface);
      if(bytes>mem->getLength() || mem->getLength()>(64ull<<20))return false;
      native_dpu::VideoPlane planes[2]={};
-@@ -850,6 +853,7 @@
+@@ -850,6 +855,7 @@
          native_dpu::VideoInfo video;
          native_dpu::UbwcInfo ubwc;
      };
@@ -127,8 +131,42 @@
      struct ValidatedPlan {
          const OriginalLegacySwapRequest *request;
          uint64_t validatedAtUs;
-@@ -877,6 +881,13 @@
+@@ -862,6 +868,10 @@
+         bool bgUpdated;
+         bool blank;
+         bool valid;
++        bool tracked,checkedHead,waited,abandoned;
++        const IOMemoryDescriptor *cursorMemory;
++        uint64_t cursorRunGen,cursorActiveEpoch,grantProtectUntilAbs;
++        bool cursorPositionCandidate,cursorSuperseded,timedRequest;
+     };
+     struct LayerCurState {
+         bool active;
+@@ -873,10 +883,35 @@
+         native_dpu::UbwcInfo ubwc;
+     };
+     struct MultiLayerState {
+-        static constexpr unsigned kPlanSlots=32;
++        static constexpr unsigned kPlanSlots=64;
          static constexpr unsigned kMaxSlots=native_dpu::kMaxDirectSlots;
++        static constexpr unsigned kMaxCapturedSupersede=kPlanSlots;
++        struct CapturedCursor {
++            const OriginalLegacySwapRequest *request;
++            uint64_t seq;
++            uint64_t runGen;
++            uint64_t activeEpoch;
++        };
++        struct ProtectedGrant {
++            const OriginalLegacySwapRequest *request;
++            uint64_t seq;
++            int slots[native_dpu::kMaxLayers];
++            uint64_t mappingSerials[native_dpu::kMaxLayers];
++            uint32_t contentMask;
++            uint32_t recoveryEpoch;
++            uint64_t waitStartAbs;
++            uint64_t protectUntilAbs;
++            bool active;
++        };
          unsigned maxLayers;
          uint32_t slotMask;
 +        bool dedicatedCursor;
@@ -141,7 +179,338 @@
          bool yuvEnabled;
          bool ubwcEnabled;
          bool fp16Enabled;
-@@ -1161,6 +1172,9 @@
+@@ -907,6 +942,33 @@
+         const OriginalLegacySwapRequest *activeRequest;
+         ValidatedPlan plans[kPlanSlots];
+         uint64_t nextPlanSeq;
++        uint64_t waitSeq,shownCursorSerial,pendingCursorSerial;
++        sheng_swap::Kind pendingKind;
++        bool schedEnabled,cursorTurn,latchCanceled,rekickDeferred,unshownRetire;
++        bool pinDeferredDrain,planCapacityDegraded,drainContinuationArmed;
++        unsigned retireDepth,drainBudgetRemaining;
++        uint64_t nextCursorRunGen,lastCursorRunGen,nextCursorActiveEpoch,lastCursorActiveEpoch;
++        bool valCursorActive;
++        const OSObject *valCursorSurface;
++        const IOMemoryDescriptor *valCursorMemory;
++        uint32_t valCursorFormat,valCursorStride;
++        uint8_t valCursorTransfer;
++        native_dpu::Geometry valCursorGeom;
++        uint64_t cancelGen,pendingCommitSeq,pendingCursorSeq,pendingCursorRunGen,pendingCursorActiveEpoch,pendingCancelGen;
++        bool claimedInFlight;
++        const OriginalLegacySwapRequest *claimedRequest;
++        uint64_t claimedCancelGen;
++        uint32_t claimedSlotMask;
++        const NativeDpuBackendOps *checkedUnsupportedOps;
++        CapturedCursor pendingSupersede[kMaxCapturedSupersede];
++        unsigned pendingSupersedeCount;
++        ProtectedGrant desktopGrant;
++        uint64_t predecessorYieldSeq,latchedCursorSeq,latchedCursorHideSeq,pendingCommitCursorSeq;
++        bool pendingCommitTouchedCursor,pendingCursorFolded;
++        int fenceSlots[native_dpu::kMaxLayers];
++        uint64_t fenceSerials[native_dpu::kMaxLayers];
++        uint32_t fenceRecoveryEpoch;
++        bool fenceIdentityValid;
+         IOSimpleLock *planLock;
+     };
+     MultiLayerState *ml;       // no initializer: zero-allocated by IOKit
+@@ -956,6 +1018,13 @@
+         mlUnlock(st);
+         return anchor;
+     }
++    static constexpr unsigned kShengMaxQueueWalk=64u;
++    struct ShengQueueSnap {
++        const OriginalLegacySwapRequest *nodes[kShengMaxQueueWalk];
++        unsigned count;
++        bool valid;
++        bool truncated;
++    };
+     bool mlIsLiveRequest(const OriginalLegacySwapRequest *r) const {
+         return r && (r==latchRequest || r==fenceFor || r==gpuRequest || r==stagedRequest ||
+                      (ml && r==ml->activeRequest) || isConfirmedDeferred(r) || r==pendingSwapRequest());
+@@ -963,8 +1032,9 @@
+     bool mlIsValidated(const OriginalLegacySwapRequest *request) const {
+         if(!ml || !request)return false;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         bool found=false;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request){found=true;break;}
+         }
+         mlUnlock(st);
+@@ -973,26 +1043,29 @@
+     void mlRemoveValidated(const OriginalLegacySwapRequest *request) {
+         if(!ml || !request)return;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         bool removed=false;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request){ml->plans[i]={};removed=true;}
+         }
+-        if(removed && directBoot)mlSyncValidatedStateLocked();
++        if(removed && (ml->schedEnabled || directBoot))mlSyncValidatedStateLocked();
+         mlUnlock(st);
+     }
+     unsigned mlValidatedCount() const {
+         if(!ml)return 0;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         unsigned n=0;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)if(ml->plans[i].valid)++n;
++        for(unsigned i=0;i<cap;++i)if(ml->plans[i].valid)++n;
+         mlUnlock(st);
+         return n;
+     }
+     uint64_t mlValidatedMachAt(const OriginalLegacySwapRequest *request) const {
+         if(!ml || !request)return 0;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         uint64_t mt=0;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request){mt=ml->plans[i].validatedAtMach;break;}
+         }
+         mlUnlock(st);
+@@ -1001,8 +1074,9 @@
+     uint64_t mlSinceValidated(const OriginalLegacySwapRequest *request) const {
+         if(!ml || !request)return 0;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         uint64_t at=0;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request){at=ml->plans[i].validatedAtUs;break;}
+         }
+         mlUnlock(st);
+@@ -1011,8 +1085,9 @@
+     uint64_t mlTraceId(const OriginalLegacySwapRequest *request) {
+         if(!ml || !request)return 0;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         uint64_t id=0;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request) {
+                 if(!ml->plans[i].traceReqId)ml->plans[i].traceReqId=++traceNextRequest;
+                 id=ml->plans[i].traceReqId;
+@@ -1039,28 +1114,47 @@
+                               bool onWorkLoop=false,bool updateValOnlyIfEmpty=false) {
+         if(!ml || !request)return;
+         const uint64_t us=nowUs(),mt=mach_absolute_time();
++        const bool canWalk=onWorkLoop || shengOnWorkLoopGate();
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         bool anyValid=false;
+         int slot=-1;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid) {
+                 anyValid=true;
+                 if(ml->plans[i].request==request && slot<0)slot=int(i);
+             }
+         }
+         if(slot<0) {
+-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++            for(unsigned i=0;i<cap;++i) {
+                 if(!ml->plans[i].valid){slot=int(i);break;}
+             }
+         }
+         if(slot<0) {
+-            uint64_t bestAt=UINT64_MAX;
+-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+-                if(mlIsLiveRequest(ml->plans[i].request) || (onWorkLoop && mlIsQueuedSwap(ml->plans[i].request)))continue;
+-                if(ml->plans[i].validatedAtUs<bestAt){bestAt=ml->plans[i].validatedAtUs;slot=int(i);}
++            if(ml->schedEnabled) {
++                const ShengQueueSnap snap=canWalk?shengValidateQueueLocked():ShengQueueSnap{};
++                uint64_t bestAt=UINT64_MAX;
++                for(unsigned i=0;i<cap;++i) {
++                    if(shengPlanProtectedWithSnapLocked(ml->plans[i],canWalk,canWalk?&snap:nullptr))continue;
++                    if(ml->plans[i].validatedAtUs<bestAt){bestAt=ml->plans[i].validatedAtUs;slot=int(i);}
++                }
++                if(slot<0) {
++                    ml->planCapacityDegraded=true;
++                    sheng_sched::add(sheng_sched::PlanCapacityDegraded);
++                    shengBreakCursorRunLocked();
++                    mlUnlock(st);
++                    return;
++                }
++            } else {
++                uint64_t bestAt=UINT64_MAX;
++                for(unsigned i=0;i<cap;++i) {
++                    if(mlIsLiveRequest(ml->plans[i].request) || (onWorkLoop && mlIsQueuedSwap(ml->plans[i].request)))continue;
++                    if(ml->plans[i].validatedAtUs<bestAt){bestAt=ml->plans[i].validatedAtUs;slot=int(i);}
++                }
++                if(slot<0)slot=0;
+             }
+-            if(slot<0)slot=0;
+         }
++        const bool replacedExisting=ml->plans[slot].valid;
+         ValidatedPlan stored=plan;
+         stored.request=request;
+         stored.validatedAtUs=us;
+@@ -1069,15 +1163,43 @@
+         const bool updateVal=(!updateValOnlyIfEmpty || !anyValid);
+         stored.seq=updateVal?++ml->nextPlanSeq:0u;
+         stored.valid=true;
+-        ml->plans[slot]=stored;
+-        if(updateVal)mlApplyPlanToValStateLocked(stored,false);
++        stored.timedRequest=false;
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        if(request) {
++            uint64_t reqTime=0;
++            memcpy(&reqTime,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(reqTime));
++            stored.timedRequest=(reqTime!=0);
++        }
++#endif
++        if(ml->schedEnabled) {
++            if(replacedExisting) {
++                // Exclude the replaced plan before reconstructing validation-order cursor state
++                // so revalidating a show/image barrier never compares against its own prior slot.
++                ml->plans[slot]={};
++                mlSyncValidatedStateLocked();
++            }
++            if(stored.tracked && stored.seq)shengAssignCursorRunLocked(stored);
++            else {
++                stored.cursorRunGen=0;
++                stored.cursorActiveEpoch=0;
++                stored.cursorPositionCandidate=false;
++                stored.cursorSuperseded=false;
++                shengBreakCursorRunLocked();
++            }
++            ml->plans[slot]=stored;
++            if(updateVal || replacedExisting)mlSyncValidatedStateLocked();
++        } else {
++            ml->plans[slot]=stored;
++            if(updateVal)mlApplyPlanToValStateLocked(stored,false);
++        }
+         mlUnlock(st);
+     }
+     bool mlCopyValidatedPlan(const OriginalLegacySwapRequest *request,ValidatedPlan *out) const {
+         if(!ml || !request || !out)return false;
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
+         bool found=false;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             if(ml->plans[i].valid && ml->plans[i].request==request) {
+                 *out=ml->plans[i];
+                 found=true;
+@@ -1090,20 +1212,75 @@
+     void mlSyncValidatedStateLocked() {
+         for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
+         ml->valBackground=ml->curBackground;
++        const unsigned cidx=ml->cursorIndex();
++        const int cslot=ml->shownSlots[cidx];
++        if(ml->curLayerState[cidx].active && cslot>=0 && unsigned(cslot)<MultiLayerState::kMaxSlots) {
++            const DirectSlot &cds=ml->slots[cslot];
++            ml->valCursorActive=true;
++            ml->valCursorSurface=cds.surface;
++            ml->valCursorMemory=cds.memory;
++            ml->valCursorFormat=ml->curLayerState[cidx].format;
++            ml->valCursorStride=ml->curLayerState[cidx].stride;
++            ml->valCursorTransfer=ml->curLayerState[cidx].transfer;
++            ml->valCursorGeom=ml->curLayerState[cidx].geom;
++        } else {
++            ml->valCursorActive=false;
++            ml->valCursorSurface=nullptr;
++            ml->valCursorMemory=nullptr;
++            ml->valCursorFormat=0u;
++            ml->valCursorStride=0u;
++            ml->valCursorTransfer=0u;
++            ml->valCursorGeom={};
++        }
+         // Replay any remaining queued plans in validation order so failed/pruned/fallback swaps never
+         // leave stale unlatched layer/UBWC state in valLayerState while later queued swaps remain valid.
++        const unsigned cap=mlPlanCap();
+         uint64_t lastSeq=0u;
+-        for(unsigned step=0;step<MultiLayerState::kPlanSlots;++step) {
++        uint64_t replayCursorSeq=ml->latchedCursorSeq;
++        uint64_t replayHideSeq=ml->latchedCursorHideSeq;
++        for(unsigned step=0;step<cap;++step) {
+             int best=-1;
+             uint64_t bestSeq=UINT64_MAX;
+-            for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
+-                if(ml->plans[i].valid && ml->plans[i].seq>lastSeq && ml->plans[i].seq<bestSeq) {
++            for(unsigned i=0;i<cap;++i) {
++                if(ml->plans[i].valid && (!ml->schedEnabled || !ml->plans[i].cursorSuperseded) &&
++                   ml->plans[i].seq>lastSeq && ml->plans[i].seq<bestSeq) {
+                     bestSeq=ml->plans[i].seq;
+                     best=int(i);
+                 }
+             }
+             if(best<0)break;
+-            mlApplyPlanToValStateLocked(ml->plans[best],true);
++            const ValidatedPlan &bp=ml->plans[best];
++            const bool skipStaleCursor=ml->schedEnabled && shengStaleMixedCursorLocked(bp,replayCursorSeq);
++            const auto savedValCursorLayer=ml->valLayerState[cidx];
++            mlApplyPlanToValStateLocked(bp,true);
++            if(skipStaleCursor) {
++                ml->valLayerState[cidx]=savedValCursorLayer;
++            } else if(bp.layers[cidx].updated) {
++                if(!bp.layers[cidx].active) {
++                    if(bp.seq>replayHideSeq)replayHideSeq=bp.seq;
++                    replayCursorSeq=replayHideSeq;
++                } else if(bp.seq>replayCursorSeq) {
++                    replayCursorSeq=bp.seq;
++                }
++                const MultiLayerLayerPlan &clp=bp.layers[cidx];
++                if(clp.active && clp.surface && bp.cursorMemory && !clp.video.enabled() && !clp.ubwc.active) {
++                    ml->valCursorActive=true;
++                    ml->valCursorSurface=clp.surface;
++                    ml->valCursorMemory=bp.cursorMemory;
++                    ml->valCursorFormat=clp.format;
++                    ml->valCursorStride=clp.stride;
++                    ml->valCursorTransfer=clp.transfer;
++                    ml->valCursorGeom=clp.geom;
++                } else {
++                    ml->valCursorActive=false;
++                    ml->valCursorSurface=nullptr;
++                    ml->valCursorMemory=nullptr;
++                    ml->valCursorFormat=0u;
++                    ml->valCursorStride=0u;
++                    ml->valCursorTransfer=0u;
++                    ml->valCursorGeom={};
++                }
++            }
+             lastSeq=bestSeq;
+         }
+     }
+@@ -1127,11 +1304,17 @@
+         if(!ml)return;
+         const uint64_t now=nowUs();
+         const IOInterruptState st=mlLock();
++        const unsigned cap=mlPlanCap();
++        const ShengQueueSnap snap=ml->schedEnabled?shengValidateQueueLocked():ShengQueueSnap{};
+         bool pruned=false;
+-        for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i) {
++        for(unsigned i=0;i<cap;++i) {
+             const OriginalLegacySwapRequest *r=ml->plans[i].request;
+             if(!ml->plans[i].valid || !r || !ml->plans[i].validatedAtUs || now<=ml->plans[i].validatedAtUs+20000ull)continue;
+-            if(mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
++            if(ml->schedEnabled) {
++                if(shengPlanProtectedWithSnapLocked(ml->plans[i],true,&snap))continue;
++            } else {
++                if(mlIsLiveRequest(r) || mlIsQueuedSwap(r))continue;
++            }
+             ml->plans[i]={};
+             pruned=true;
+         }
+@@ -1152,15 +1335,21 @@
+     }
+     void resetMultiLayerOnCancel() {
+         if(!ml)return;
++        if(ml->claimedInFlight)unconfirmedSlotMask|=ml->claimedSlotMask;
++        shengAbandon(true);
++        shengClearTiming();
+         mlReleaseReservations();
+         const IOInterruptState st=mlLock();
+         for(unsigned i=0;i<MultiLayerState::kPlanSlots;++i)ml->plans[i]={};
+-        for(unsigned l=0;l<native_dpu::kMaxLayers;++l)ml->valLayerState[l]=ml->curLayerState[l];
+-        ml->valBackground=ml->curBackground;
++        shengResetSchedOnCancelLocked();
++        mlSyncValidatedStateLocked();
+         mlUnlock(st);
          for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->stagedSlots[l]=-1;}
          ml->allocatingSlotMask=0u;
          ml->pendingHasCounter=false;
@@ -151,7 +520,21 @@
          ml->pendingActiveCount=0u;
          ml->activeRequest=nullptr;
      }
-@@ -1421,49 +1435,11 @@
+@@ -1171,9 +1360,12 @@
+         for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+             if(k==ml->shownSlots[l] || k==ml->pendingSlots[l] || k==ml->stagedSlots[l])return true;
+         }
+-        if(k>=0 && k<int(MultiLayerState::kMaxSlots) && ((ml->allocatingSlotMask | ml->reservedSlotMask) & (1u<<unsigned(k))))return true;
++        if(k>=0 && k<int(MultiLayerState::kMaxSlots) &&
++           ((ml->allocatingSlotMask | ml->reservedSlotMask | (ml->claimedInFlight ? ml->claimedSlotMask : 0u)) & (1u<<unsigned(k))))return true;
+         return false;
+     }
++#include "ShengDpu9Swap.inc"
++#include "ShengDpu9Sched.inc"
+     IOMemoryMap *mdpMap=nullptr;
+     volatile uint32_t *mdp=nullptr;
+     uint64_t *directPages=nullptr;
+@@ -1421,49 +1613,11 @@
          return false;
  #endif
      }
@@ -203,7 +586,7 @@
          }
          IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
          mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-@@ -1477,7 +1453,7 @@
+@@ -1477,7 +1631,7 @@
              if(addedLatch)loop->removeEventSource(latchTimer);
              if(addedFence)loop->removeEventSource(fenceTimer);
              OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
@@ -212,7 +595,7 @@
          }
          mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-@@ -1494,10 +1470,7 @@
+@@ -1494,10 +1648,7 @@
          // Multi-layer gating: requires active backend with kCapMultiLayer and effective dpu-layers > 1.
          // Backends without kCapDefaultMultiLayer (e.g. UniXNU-sheng v1) default to 1 layer when dpu-layers is unset;
          // verified backends with kCapDefaultMultiLayer default to 4 layers (dpu-layers=1 remains a boot-arg kill-switch).
@@ -224,7 +607,7 @@
          const bool wantMulti=backendActive && ops && (ops->capabilities & native_dpu::kCapMultiLayer) && dpuLayers>1u;
          const uint32_t pagesCap=wantMulti?native_dpu::kMaxSlotPages:8192u;
          directPages=static_cast<uint64_t *>(IOMallocData(size_t(pagesCap)*sizeof(uint64_t)));
-@@ -1508,7 +1481,7 @@
+@@ -1508,7 +1659,7 @@
              loop->removeEventSource(fenceTimer);
              OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
              mdp=nullptr;
@@ -233,11 +616,13 @@
          }
          directPagesCap=pagesCap;
          if(wantMulti) {
-@@ -1516,9 +1489,10 @@
+@@ -1516,9 +1667,12 @@
              IOSimpleLock *lock=state?IOSimpleLockAlloc():nullptr;
              if(state && lock) {
                  state->maxLayers=dpuLayers;
 +                state->dedicatedCursor=useDedicatedCursor(dpuLayers,ops->capabilities);
++                unsigned schedArg=1;PE_parse_boot_argn("dpu-sched",&schedArg,sizeof(schedArg));
++                state->schedEnabled=(schedArg!=0);
                  state->slotMask=nativeDpuBackendSlotMask(ops,true);
 -                state->ubwcEnabled=(&native_dpu_ubwc_ready && native_dpu_ubwc_ready());
 -                state->yuvEnabled=((ops->capabilities & native_dpu::kCapYuvNv12P010)!=0) && nativeYuvPlaneBindingsPresent();
@@ -246,7 +631,7 @@
                  state->fp16Enabled=((ops->capabilities & native_dpu::kCapFp16Rgha)!=0);
                  state->tenBitEnabled=((ops->capabilities & native_dpu::kCap10BitL10r)!=0);
                  state->planLock=lock;
-@@ -1532,10 +1506,10 @@
+@@ -1532,10 +1686,10 @@
              } else {
                  if(lock)IOSimpleLockFree(lock);
                  if(state)IOFree(state,sizeof(MultiLayerState));
@@ -259,7 +644,42 @@
          }
          unsigned sfMode=1;PE_parse_boot_argn("gop-surface-fence",&sfMode,sizeof(sfMode));
          gopSurfaceFence=(sfMode!=0);
-@@ -1700,17 +1674,35 @@
+@@ -1636,9 +1790,21 @@
+         auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             auto *d=static_cast<NativeLegacyDisplay *>(owner);
+             const auto rel=d->snapshotPin.end();
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++            const bool wantPinDrain=d->ml && d->ml->pinDeferredDrain;
++            if(d->ml)d->ml->pinDeferredDrain=false;
++#else
++            const bool wantPinDrain=false;
++#endif
+             if(rel.retireRequest) {
+                 const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
+-                const bool retired=d->retireSwap(req,true,rel.retireTime);
++                bool retired=false;
++                {
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++                    ShengRetireGuard rg(d->ml);
++#endif
++                    retired=d->retireSwap(req,true,rel.retireTime);
++                }
+                 if(!retired)d->removeValidated(req);
+                 if(d->stagedRequest) {
+                     if(d->stagedReady)d->flipStagedNow();
+@@ -1646,9 +1812,9 @@
+                     d->transferred=false;
+                     d->timedKickDeferred=false;
+                     const auto *head=d->pendingSwapRequest();
+-                    if(retired || (head && head!=req))d->kickSwapQueue();
++                    if(retired || wantPinDrain || (head && head!=req))d->kickSwapQueue();
+                 }
+-            } else if(rel.rekick && !d->transferred) {
++            } else if((rel.rekick || wantPinDrain) && !d->transferred) {
+                 d->kickSwapQueue();
+             }
+             return kIOReturnSuccess;
+@@ -1700,19 +1866,49 @@
          if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
      }
      // Multi-layer DPU backend flip: never falls back to linear 2-pipe kVig[2] when count > 1 or non-linear/scaled/sub-rect.
@@ -282,8 +702,20 @@
 +        if(!same && ops->canScanout && anyActive && !ops->canScanout(ops->context,layers,count)) {
              hasBackendLayout=false;
              return false;
+         }
+-        const bool ok=(nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
++        bool sameMappingVideoUpdate=false;
++        if(plan && slots && ml) {
++            for(unsigned i=0;i<count;++i) {
++                if(layers[i].active && layers[i].video.enabled() &&
++                   plan->layers[i].updated && slots[i]>=0 && slots[i]==ml->shownSlots[i]) {
++                    sameMappingVideoUpdate=true;
++                    break;
++                }
++            }
 +        }
-+        const bool fastFlip=same || (reuse && nativeDpuBackendHasV2(ops) && ops->presentWithBackground &&
++        const bool fastFlip=same || (!sameMappingVideoUpdate && reuse &&
++            nativeDpuBackendHasV2(ops) && ops->presentWithBackground &&
 +            (ops->capabilities & native_dpu::kCapCursorPosition) &&
 +            (fl.cursorMovedFrom(lastBackendLayout,ml?ml->cursorIndex():1u) ||
 +             ((ops->capabilities & native_dpu::kCapDedicatedCursor) &&
@@ -295,10 +727,13 @@
 +                return false;
 +            }
 +            break;
-         }
-         const bool ok=(nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
++        }
++        const bool ok=
++            (nativeDpuBackendHasV2(ops) && ops->presentWithBackground)
              ? ops->presentWithBackground(ops->context,layers,count,background,fastFlip,nullptr)
-@@ -1722,6 +1714,13 @@
+             : (ops->present && ops->present(ops->context,layers,count,fastFlip,nullptr));
+         if(!ok) {
+@@ -1722,6 +1918,13 @@
          shownStride=(count>0 && layers[0].active)?layers[0].stride:0u;
          lastBackendLayout=fl;
          hasBackendLayout=anyActive;
@@ -312,7 +747,7 @@
          if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
          return true;
      }
-@@ -1844,6 +1843,7 @@
+@@ -1844,6 +2047,7 @@
          const uint64_t midPa=count?directPages[count/2]:0;
          const uint64_t lastPa=count?directPages[count-1]:0;
          slot={surface,memory,compMem,iova,count,directClock,firstPa,midPa,lastPa,anchorPa,ubwc};
@@ -320,7 +755,7 @@
          if(ml && anchorPa && !(anchorPa&0xfff))mlSetSlotAnchor(unsigned(pick),surface,memory,anchorPa);
          if(&native_dpu_set_scanout_slot)native_dpu_set_scanout_slot(unsigned(pick),anchorPa);
          native_legacy_direct[1]=native_legacy_direct[1]+1;
-@@ -1894,7 +1894,7 @@
+@@ -1894,7 +2098,7 @@
                  const DirectSlot &ds=pool[s];
                  keys[keyCount++]={ds.physical,ds.midPhysical,ds.lastPhysical,ds.iova,
                      ds.pages?ds.pages:(ds.memory?uint32_t((ds.memory->getLength()+4095)/4096):0u),
@@ -329,7 +764,92 @@
              }
              if(keyCount==0u){*outE1={};fenceFor=nullptr;return true;}
              uint32_t bStatus=0;
-@@ -2422,7 +2422,15 @@
+@@ -1939,12 +2143,11 @@
+                 }
+                 combinedSfi.flags|=sfi.flags;
+             }
+-            if(allKnown && haveGlobal) {
++            if(allKnown && haveGlobal && !epochMismatch) {
+                 known=true;
+                 combinedSfi.global_submitted=maxGlobalSub;
+                 combinedSfi.global_retired=minGlobalRet;
+                 combinedSfi.recovery_epoch=firstEpoch;
+-                if(epochMismatch)combinedSfi.flags|=1u;
+                 submitted=combinedSfi.global_submitted;retired=combinedSfi.global_retired;
+                 detail[0]=combinedSfi.ring_done[0];detail[1]=combinedSfi.ring_done[1];detail[2]=combinedSfi.detail_state;
+             } else if(!allKnown && combinedSfi.detail_state==1 && fenceCaptured && gopSurfaceFence && e1HaveSurf &&
+@@ -1996,7 +2199,13 @@
+         bool surfDone=globalDone;
+         if(useE1Query && known && e1HaveSurf) {
+             if(combinedSfi.recovery_epoch!=e1SurfEpoch) {
+-                e1Flags|=(1u<<4);
++                fenceTarget=submitted;
++                fenceTarget1=0;
++                e1SurfTarget[0]=combinedSfi.surf_target[0];
++                e1SurfTarget[1]=combinedSfi.surf_target[1];
++                e1SurfEpoch=combinedSfi.recovery_epoch;
++                e1Flags=(uint16_t)((combinedSfi.flags&0xFu)|(1u<<4));
++                globalDone=!lockFreeOnly && int32_t(retired-fenceTarget)>=0;
+                 surfDone=globalDone;
+             } else if(e1Flags&1u) {
+                 surfDone=globalDone;
+@@ -2257,6 +2466,20 @@
+         }
+         if(!latchRequest && !stagedRequest && !snapshotPin.hasDeferredRetire()) {
+             if(ml && fenceFor && pendingSwapRequest()!=fenceFor) {
++                bool budgetExpired=false;
++                if(shengKeepProtectedDesktopWait(&budgetExpired,true)) {
++                    transferred=false;
++                    kickSwapQueue();
++                    return;
++                }
++                if(budgetExpired) {
++                    sheng_sched::add(sheng_sched::FenceBudgetExpired);
++                    sheng_swap::add(sheng_swap::BudgetExpired);
++                    if(ml->desktopGrant.seq)ml->predecessorYieldSeq=ml->desktopGrant.seq;
++                    ml->cursorTurn=true;
++                }
++                shengClearDesktopGrant();
++                shengAbandon(false);
+                 mlReleaseReservations();
+                 fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
+             }
+@@ -2365,7 +2588,7 @@
+         wakePollArmed=false;
+         wakePollAttempts=0;
+         latchSuspended=false;
+-        latchLateLogged=false;
++        if(initial)latchLateLogged=false;
+         if(!latchTimer)return;
+         if(!gopVsyncPll) {
+             latchCoarseWake=false;
+@@ -2405,6 +2628,11 @@
+             wakePollTick();
+             return;
+         }
++        if(!latchRequest && ml && ml->drainContinuationArmed) {
++            ml->drainContinuationArmed=false;
++            if(!transferred)kickSwapQueue();
++            return;
++        }
+         if(!latchRequest)return;
+         if(!displayHardwareReady()) {
+             latchSuspended=true;
+@@ -2413,16 +2641,28 @@
+         }
+         if(latchSuspended) {
+             latchSuspended=false;
+-            latchLateLogged=false;
+             latchStart=mach_absolute_time();
+         }
+         const uint64_t latchNow=mach_absolute_time();
+         uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
+         const bool late=ns>=50000000ull;
++        const bool firstLate=late && !latchLateLogged;
++        if(firstLate) {
++            latchLateLogged=true;
++            native_legacy_direct[3]=native_legacy_direct[3]+1;
++        }
          const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
          bool counterPending=false;
@@ -346,7 +866,7 @@
              const uint32_t fcNow=ops->frameCounter(ops->context);
              if(fcNow && fcNow==ml->pendingStartCounter) {
                  counterPending=true;
-@@ -2435,10 +2443,10 @@
+@@ -2435,10 +2675,10 @@
          // second time after returning true (which would zero armedKeys into shownKeys and fire
          // scanoutReleased() prematurely while the frame is still being scanned out).
          bool pending=counterPending;
@@ -359,17 +879,76 @@
              } else if(!counterPending) {
                  pending=(flush&0x3)!=0;
              }
-@@ -2582,6 +2590,9 @@
+@@ -2450,11 +2690,7 @@
+             // slots pinned until hardware confirms the flip clears or cancellation marks them unconfirmed.
+             periodEst.spanCount=0;
+             lastConfirmedLatchAbs=0;
+-            if(!latchLateLogged) {
+-                latchLateLogged=true;
+-                native_legacy_direct[3]=native_legacy_direct[3]+1;
+-                if(phase1){Phase1Write update;obsInc(3);lastConfirmedLatchUs=0;}
+-            }
++            if(phase1 && firstLate){Phase1Write update;obsInc(3);lastConfirmedLatchUs=0;}
+             if(latchTimer)latchTimer->setTimeoutUS(1000);
+             return;
+         }
+@@ -2465,7 +2701,7 @@
+             ++latchCoarseOvershoots;
+             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
+         }
+-        if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
++        if(ml && obsValidatedUs)sheng_swap::confirm(ml->pendingKind,obsValidatedUs,pendingFlipSubmitUs,nowUs());
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+         if(!pending) {
+             if(!late && vsyncInterval) {
+@@ -2580,8 +2816,32 @@
+             ml->reservedSlotMask=0u;
+             ml->pendingHasCounter=false;
              ml->pendingActiveCount=0u;
++            ml->shownCursorSerial=ml->pendingCursorSerial;
++            if(!pending) {
++                const uint64_t curCommitSeq=ml->pendingCommitCursorSeq?ml->pendingCommitCursorSeq:ml->pendingCommitSeq;
++                if(!ml->latchCanceled && ml->pendingCommitTouchedCursor && curCommitSeq) {
++                    if(!ml->curLayerState[ml->cursorIndex()].active) {
++                        if(curCommitSeq>ml->latchedCursorHideSeq)
++                            ml->latchedCursorHideSeq=curCommitSeq;
++                        ml->latchedCursorSeq=ml->latchedCursorHideSeq;
++                    } else if(curCommitSeq>ml->latchedCursorSeq) {
++                        ml->latchedCursorSeq=curCommitSeq;
++                    }
++                }
++                shengCommitSupersedeOnLatchLocked();
++                shengMarkStaleCursorsOnLatchLocked();
++            }
++            ml->pendingCommitTouchedCursor=false;
++            ml->pendingCommitSeq=0u;
++            ml->pendingCommitCursorSeq=0u;
++            ml->pendingCursorFolded=false;
++            ml->latchCanceled=false;
              mlUnlock(st);
              shownSlot=ml->shownSlots[0];
 +            ml->pendingWakeFrame=false;
 +            ml->wakeProvider=nullptr;
 +            observeShengLatch();
++            shengClearTiming();
              pendingSlot=-1;
          } else {
              shownSlot=pendingSlot;pendingSlot=-1;
-@@ -3352,6 +3363,7 @@
+@@ -2595,7 +2855,12 @@
+             const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
+             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
+         }
+-        if(!retireSwap(request,true,confirmedTime)) {
++        bool latchRetired=false;
++        {
++            ShengRetireGuard rg(ml);
++            latchRetired=retireSwap(request,true,confirmedTime);
++        }
++        if(!latchRetired) {
+             // Preserve confirmed requests displaced by a priority swap so delayed retirement
+             // still runs once they return to the family head (M7).
+             if(retirementEnabled(true))saveConfirmedDeferred(request,confirmedTime);
+@@ -3352,6 +3617,7 @@
      }
      void notifyStandbyIfStillBlanked(const OriginalLegacySwapRequest *completedBlank) {
          if(panelPowerOff || (__atomic_load_n(&gPanelBlanked,__ATOMIC_ACQUIRE) && !queueHasNonBlankAfter(completedBlank))) {
@@ -377,7 +956,7 @@
              standbyRequested=true;
              displayAwakeConfirmed=false;
              notifyStandbyLocked(true);
-@@ -3752,6 +3764,7 @@
+@@ -3752,6 +4018,7 @@
              StandbySpinGuard lguard(lifecycleLock);
              __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
          }
@@ -385,7 +964,17 @@
          IOMobileFramebufferLegacy::free();
      }
      static void asyncStopFinalizeEntry(thread_call_param_t p0,thread_call_param_t) {
-@@ -4046,70 +4059,6 @@
+@@ -3908,6 +4175,9 @@
+                     d->ml->valLayerState[l]={};
+                 }
+                 d->ml->curBackground=d->ml->nextBackground=d->ml->valBackground=0u;
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++                d->mlSyncValidatedStateLocked();
++#endif
+                 d->mlUnlock(st);
+             } else if(detached) {
+                 for(unsigned k=0;k<kDirectSlots;++k) {
+@@ -4046,70 +4316,6 @@
          }
          return true;
      }
@@ -456,7 +1045,7 @@
      IOReturn setProperties(OSObject *properties) override {
          if(OSDictionary *dict=OSDynamicCast(OSDictionary,properties)) {
              if(OSNumber *lvl=OSDynamicCast(OSNumber,dict->getObject("IOMFBBrightnessLevel"))) {
-@@ -4218,6 +4167,7 @@
+@@ -4218,6 +4424,7 @@
          }
          ensurePmCalloutsAllocated();
          if(ordinal==0) {
@@ -464,9 +1053,80 @@
              panelPowerOff=true;standbyRequested=true;displayAwakeConfirmed=false;
              IOLock *lock=standbyNotifyLock();
              if(lock)IOLockLock(lock);
-@@ -4522,7 +4472,18 @@
+@@ -4498,18 +4705,49 @@
+     // previous frame until the user touched it again). A retirement inside a kick only asks the running kick to loop.
+     bool kicking=false,rekick=false;
+     void kickSwapQueue() override {
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        if(ml && ml->schedEnabled && !shengOnWorkLoopGate()) {
++#if defined(__IOKIT_IOWORKLOOP_H)
++            if(IOWorkLoop *loop=getWorkLoop()) {
++                auto act=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++                    static_cast<NativeLegacyDisplay *>(owner)->kickSwapQueue();
++                    return kIOReturnSuccess;
++                };
++                loop->runAction(act,this);
++                return;
++            }
++#endif
++            sheng_sched::add(sheng_sched::OwnerReject);
++            return;
++        }
++        if(ml && ml->schedEnabled && ml->retireDepth) {
++            ml->rekickDeferred=true;
++            sheng_sched::add(sheng_sched::ReentryDeferred);
++            return;
++        }
++#endif
+         armVsync();
+         if(kicking){rekick=true;return;}
+         kicking=true;
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        if(ml && ml->schedEnabled)ml->drainBudgetRemaining=4u;
++#endif
+         do {
+             rekick=false;
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++            if(ml && ml->schedEnabled)ml->rekickDeferred=false;
++#endif
+             kickOnce();
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        } while((rekick || (ml && ml->schedEnabled && ml->rekickDeferred)) && !transferred && !(ml && ml->schedEnabled && ml->retireDepth));
++#else
+         } while(rekick && !transferred);
++#endif
+         kicking=false;
+     }
+     // Multi-layer direct scanout execution path. Returns true when handled (flipped, blanked, deferred on fence,
+     // or retired); returns false ONLY when a single BGRA/RGhA layer failed direct mapping and may safely use CPU/GPU fallback.
+-    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request) {
++    bool kickOnceMultiLayer(const OriginalLegacySwapRequest *request,ShengPick pick={}) {
+         if(!ml || !request)return false;
+         if(latchRequest){stat(5);return true;}
+         ValidatedPlan plan={};
+@@ -4521,8 +4759,66 @@
+                 return true;
              }
          }
++        if(shengSchedEnabled() && plan.cursorSuperseded) {
++            if(snapshotPin.active() || snapshotPin.hasDeferredRetire()) {
++                ml->pinDeferredDrain=true;
++                sheng_sched::add(sheng_sched::DrainPinDeferred);
++                return true;
++            }
++            sheng_sched::add(sheng_sched::DrainThrottled);
++            shengArmContinuationTimer();
++            return true;
++        }
++        if(ml->waitSeq && ml->waitSeq!=plan.seq && fenceFor==request) {
++            // Revalidation at the same address invalidates the original fence snapshot.
++            shengAbandon(true);
++            mlReleaseReservations();
++            disarmFenceWatch();
++            if(fenceTimer)fenceTimer->cancelTimeout();
++            fenceFor=nullptr;fenceSince=0;fenceCaptured=false;fenceSlow=false;
++        }
++        shengClearTiming();
          // Resolve non-updated layers and background against currently latched state (handles cancelled speculative predecessors).
 -        if(!plan.bgUpdated)plan.background=ml->curBackground;
 +        if(!plan.bgUpdated) {
@@ -481,10 +1141,167 @@
 +                   (ops->capabilities & native_dpu::kCapOpaqueRgbBase))plan.background=0xff000000u;
 +            }
 +        }
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        {
++            const unsigned curIdx=ml->cursorIndex();
++            uint64_t reqTime=0;
++            memcpy(&reqTime,reinterpret_cast<const unsigned char *>(request)+kRequestSwapInfoA,sizeof(reqTime));
++            const bool staleUntimedActiveCursor=
++                shengSchedEnabled() && plan.tracked && plan.seq!=0u && reqTime==0 &&
++                ml->latchedCursorSeq!=0u && plan.seq<ml->latchedCursorSeq &&
++                plan.layers[curIdx].updated && plan.layers[curIdx].active;
++            if(staleUntimedActiveCursor) {
++                bool hasNonCursorWork=plan.bgUpdated || plan.blank;
++                for(unsigned l=0;l<native_dpu::kMaxLayers && !hasNonCursorWork;++l) {
++                    if(l!=curIdx && plan.layers[l].updated)hasNonCursorWork=true;
++                }
++                if(hasNonCursorWork) {
++                    plan.layers[curIdx].updated=false;
++                    const IOInterruptState st=mlLock();
++                    if(ValidatedPlan *stored=shengPlanLocked(request)) {
++                        if(stored->seq==plan.seq && stored->layers[curIdx].updated && stored->layers[curIdx].active) {
++                            stored->layers[curIdx].updated=false;
++                            mlSyncValidatedStateLocked();
++                        }
++                    }
++                    mlUnlock(st);
++                }
++            }
++        }
++#endif
          plan.activeMask=0u;
          for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
              if(!plan.layers[l].updated) {
-@@ -4697,7 +4658,7 @@
+@@ -4572,11 +4868,15 @@
+                         return true;
+                     }
+                     const bool wasLive=!directBoot;
++                    if(!ops->blank(ops->context,true) && shengSchedEnabled()) {
++                        sheng_sched::add(sheng_sched::BlankReject);
++                        (void)armWakePoll();
++                        return true;
++                    }
+                     latchCoarseWake=false;
+                     if(latchTimer)latchTimer->cancelTimeout();
+                     vsyncPllAnchor=0;
+                     if(phase1)lastConfirmedLatchUs=0;
+-                    (void)ops->blank(ops->context,true);
+                     shownSlot=-1;
+                     {
+                         const IOInterruptState st=mlLock();
+@@ -4594,6 +4894,15 @@
+                         ml->pendingHasCounter=false;
+                         ml->pendingActiveCount=0u;
+                         ml->activeRequest=nullptr;
++                        if(ml->schedEnabled) {
++                            const bool updCur=plan.layers[ml->cursorIndex()].updated && plan.seq;
++                            const uint64_t keepHideSeq=
++                                (updCur && plan.seq>ml->latchedCursorHideSeq)?plan.seq:ml->latchedCursorHideSeq;
++                            const uint64_t keepCursorSeq=updCur?keepHideSeq:ml->latchedCursorSeq;
++                            shengResetSchedOnCancelLocked();
++                            ml->latchedCursorHideSeq=keepHideSeq;
++                            ml->latchedCursorSeq=keepCursorSeq;
++                        }
+                         mlSyncValidatedStateLocked();
+                         mlUnlock(st);
+                     }
+@@ -4618,6 +4927,7 @@
+                 if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                 return true;
+             }
++            const bool bgAllowAuthSleep=systemSleepingNow();
+             const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
+             if(directBoot) {
+                 hasBackendLayout=false;
+@@ -4633,13 +4943,53 @@
+                 const uint32_t fc=ops->frameCounter(ops->context);
+                 if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
+             }
++            uint32_t bgDispW=0,bgDispH=0;getDisplayDimensions(&bgDispW,&bgDispH);
+             native_dpu::LayerDesc empty[native_dpu::kMaxLayers]={};
+-            if(flipLayers(empty,0u,plan.background)) {
++            ShengClaimContext bgClaim={this,request,plan.seq,ml->cancelGen,bgDispW,bgDispH,0u,
++                                       plan.tracked,pick.promotedDesktop,bgAllowAuthSleep,false};
++            const ShengPresentResult bgPres=flipLayersChecked(empty,0u,plan.background,nullptr,&plan,&bgClaim);
++            if(bgPres==ShengPresentResult::NotClaimedRetry) {
++                ml->pendingHasCounter=false;
++                ml->pendingStartCounter=0u;
++                if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
++                    (void)armVblankFor(vblankOwnerId,false);
++                }
++                shengClearTiming();
++                shengArmContinuationTimer();
++                return true;
++            }
++            if(bgPres==ShengPresentResult::Submitted) {
++                bool canceledAfterClaim=false;
+                 {
+                     const IOInterruptState st=mlLock();
+-                    directBoot=false;
++                    canceledAfterClaim=(ml->cancelGen!=bgClaim.expectedCancelGen);
++                    ml->claimedInFlight=false;
++                    ml->claimedRequest=nullptr;
++                    ml->claimedCancelGen=0u;
++                    ml->claimedSlotMask=0u;
++                    if(!canceledAfterClaim) {
++                        directBoot=false;
++                        ml->pendingCommitSeq=plan.seq;
++                        ml->pendingCommitTouchedCursor=plan.layers[ml->cursorIndex()].updated;
++                        ml->latchCanceled=false;
++                        ml->pendingCancelGen=bgClaim.expectedCancelGen;
++                        ml->pendingSupersedeCount=0u;
++                        ml->pendingCursorSeq=0u;
++                        ml->pendingCursorRunGen=0u;
++                        if(pick.competingPair)ml->cursorTurn=pick.promotedDesktop && !pick.promotedPredecessor;
++                    }
+                     mlUnlock(st);
+                 }
++                if(canceledAfterClaim) {
++                    ml->pendingHasCounter=false;
++                    ml->pendingStartCounter=0u;
++                    if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
++                        (void)armVblankFor(vblankOwnerId,false);
++                    }
++                    shengClearTiming();
++                    return true;
++                }
++                shengSubmit(plan,sheng_swap::Other,0);
+                 for(unsigned l=0;l<native_dpu::kMaxLayers;++l){ml->pendingSlots[l]=-1;ml->nextLayerState[l]={};}
+                 ml->nextBackground=plan.background;
+                 ml->pendingActiveCount=0u;
+@@ -4650,7 +5000,7 @@
+                 stat(9);note(4,-1,request);noteFlipDelay(request);
+                 shadowValid=false;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
++                if(ml->activeRequest!=request && activateOnlyPendingSwap(request))ml->activeRequest=request;
+ #endif
+                 latchRequest=request;transferred=true;
+                 latchStart=mach_absolute_time();armLatchTimer(true);
+@@ -4661,6 +5011,22 @@
+             if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
+                 (void)armVblankFor(vblankOwnerId,false);
+             }
++            if(pick.promotedDesktop && request!=pendingSwapRequest()) {
++                // A promoted non-head zero-layer background hide that failed before ownership
++                // claim stays queued behind the head; finishTransfer() cannot retire it and would
++                // rekick it unchanged. Yield to the head cursor exactly like the active-layer
++                // promoted failure path so a persistent failure cannot spin synchronously.
++                shengClearDesktopGrant();
++                mlReleaseReservations();
++                shengClearTiming();
++                if(pick.promotedPredecessor || pick.promotedChronoCursor)ml->predecessorYieldSeq=plan.seq;
++                ml->cursorTurn=true;
++#if SHENG_DPU9_SCHED_MACOS_QUEUE
++                rekick=true;
++#endif
++                return true;
++            }
++            shengFailed(sheng_swap::Other,plan);
+             transferred=true;finishTransfer(request,true,mach_absolute_time());
+             mlSyncValidatedState();
+             return true;
+@@ -4697,7 +5063,7 @@
                  ld.video=cur.video;
                  ld.mrEligible=!cur.video.enabled() && !cur.ubwc.active && !cur.geom.scaled() &&
                                cur.format!=native_dpu::kFmtRgba16f && cur.transfer==0u;
@@ -493,7 +1310,7 @@
                  ++activeCount;
                  continue;
              }
-@@ -4729,7 +4690,7 @@
+@@ -4729,11 +5095,16 @@
              ld.stride=useUbwc?ds.ubwc.pixelPitch:plan.layers[l].stride;
              ld.mrEligible=!isVid && !ld.ubwc.active && !g.scaled() &&
                            ld.format!=native_dpu::kFmtRgba16f && ld.transfer==0u;
@@ -502,16 +1319,410 @@
              ++activeCount;
          }
          ml->allocatingSlotMask=0u;
-@@ -4781,7 +4742,7 @@
++        auto kind=shengKind(plan);
+         if(ok && activeCount>0u) {
++            const unsigned cursor=ml->cursorIndex();
++            const auto &actual=descs[cursor];
++            if(kind==sheng_swap::Cursor && !shengCursorMapping(plan,slots[cursor],actual))kind=sheng_swap::Other;
++            if(kind==sheng_swap::Cursor)shengBeforeWait(plan);
+             // Matches caihong padReserveScanout (v382/v404): publish preparing scanout keys BEFORE
+             // querying GPU fences so any concurrent producer sees scanoutBusy() without a race window.
+             uint32_t resMask=0u;
+@@ -4753,10 +5124,108 @@
+             if(nativeDpuBackendHasV2(ops) && ops->reserveScanout) {
+                 ops->reserveScanout(ops->context,prepCount?prepKeys:nullptr,prepCount);
+             }
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++            if(shengSchedEnabled() && fenceFor==request && (ml->fenceIdentityValid || ml->desktopGrant.active)) {
++                bool identityChanged=(e1HaveSurf && ml->fenceIdentityValid && e1SurfEpoch!=ml->fenceRecoveryEpoch) ||
++                                     (e1HaveSurf && ml->desktopGrant.active && e1SurfEpoch!=ml->desktopGrant.recoveryEpoch);
++                if(!identityChanged && e1HaveSurf && &native_adreno_ring_done_lockfree!=nullptr) {
++                    uint32_t lfDone[2]={0,0},lfEpoch=0;
++                    if(native_adreno_ring_done_lockfree(lfDone,&lfEpoch)) {
++                        if((ml->fenceIdentityValid && lfEpoch!=ml->fenceRecoveryEpoch) ||
++                           (ml->desktopGrant.active && lfEpoch!=ml->desktopGrant.recoveryEpoch)) {
++                            identityChanged=true;
++                        }
++                    }
++                }
++                if(!identityChanged && e1HaveSurf && &native_adreno_surface_fence!=nullptr) {
++                    for(unsigned l=0;l<native_dpu::kMaxLayers && !identityChanged;++l) {
++                        if(slots[l]<0)continue;
++                        const DirectSlot &ds=ml->slots[slots[l]];
++                        NativeAdrenoSurfaceFenceInfo sfi={};
++                        if(native_adreno_surface_fence(ds.physical,ds.midPhysical,ds.lastPhysical,&sfi)) {
++                            if((ml->fenceIdentityValid && sfi.recovery_epoch!=ml->fenceRecoveryEpoch) ||
++                               (ml->desktopGrant.active && sfi.recovery_epoch!=ml->desktopGrant.recoveryEpoch)) {
++                                identityChanged=true;
++                            }
++                        }
++                    }
++                }
++                if(ml->fenceIdentityValid) {
++                    for(unsigned l=0;l<native_dpu::kMaxLayers && !identityChanged;++l) {
++                        if(slots[l]!=ml->fenceSlots[l] ||
++                           (slots[l]>=0 && ml->mappingSerial[slots[l]]!=ml->fenceSerials[l])) {
++                            identityChanged=true;
++                        }
++                    }
++                } else if(ml->desktopGrant.active) {
++                    for(unsigned l=0;l<native_dpu::kMaxLayers && !identityChanged;++l) {
++                        if(!(ml->desktopGrant.contentMask & (1u<<l)))continue;
++                        if(slots[l]!=ml->desktopGrant.slots[l] ||
++                           (slots[l]>=0 && ml->mappingSerial[slots[l]]!=ml->desktopGrant.mappingSerials[l])) {
++                            identityChanged=true;
++                        }
++                    }
++                }
++                if(identityChanged) {
++                    shengClearDesktopGrant();
++                    ml->fenceIdentityValid=false;
++                    disarmFenceWatch();
++                    if(fenceTimer)fenceTimer->cancelTimeout();
++                    fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;
++                    fenceSince=0;fenceCaptured=false;fenceSlow=false;
++                    e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
++                }
++            }
++#endif
+             if(!gpuWroteLayers(request,updatedSlots,updatedCount,&pendingE1)) {
++                shengWait(plan);
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++                if(shengSchedEnabled()) {
++                    for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
++                        ml->fenceSlots[l]=slots[l];
++                        ml->fenceSerials[l]=(slots[l]>=0)?ml->mappingSerial[slots[l]]:0u;
++                    }
++                    ml->fenceRecoveryEpoch=e1SurfEpoch;
++                    ml->fenceIdentityValid=true;
++                    uint32_t grantW=0,grantH=0;
++                    getDisplayDimensions(&grantW,&grantH);
++                    uint32_t contentMask=0u,grantMask=0u;
++                    for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
++                        if(plan.layers[l].updated && plan.layers[l].active && slots[l]>=0) {
++                            grantMask|=(1u<<l);
++                            if(l!=cursor)contentMask|=(1u<<l);
++                        }
++                    }
++                    if(pick.promotedPredecessor && pendingSwapRequest()!=request) {
++                        // A fence-blocked promoted cursor predecessor has no content grant;
++                        // abandon immediately and redispatch the ready head cursor with zero watchdog delay.
++                        ml->predecessorYieldSeq=plan.seq;
++                        ml->cursorTurn=true;
++                        shengAbandon(false);
++                        mlReleaseReservations();
++                        disarmFenceWatch();
++                        if(fenceTimer)fenceTimer->cancelTimeout();
++                        fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;
++                        fenceSince=0;fenceCaptured=false;fenceSlow=false;
++                        e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;
++                        ml->fenceIdentityValid=false;
++                        transferred=false;
++                        rekick=true;
++                        return true;
++                    } else if(contentMask && shengEligibleDesktopPlanLocked(plan,grantW,grantH,true)) {
++                        shengArmDesktopGrant(plan,slots,grantMask);
++                        if(pendingSwapRequest()!=request)shengCapFenceTimerForGrant();
++                    }
++                }
++#endif
+                 transferred=true;
+                 return true;
+             }
++            ml->waitSeq=0;
++            ml->fenceIdentityValid=false;
++            shengClearDesktopGrant();
++            // gpuWroteLayers() returned true, so producer readiness for this request is confirmed now.
++            const bool cursorProducerReady=true;
+             // Confirm hardware is awake BEFORE unblanking, arming VBlank, or reading frameCounter/MMIO.
+             const WakeStatus ws=waitDisplayAwake();
+             if(ws!=WakeStatus::Ready) {
+@@ -4764,6 +5233,7 @@
+                 if(ws==WakeStatus::Deferred || systemSleepingNow())armWakePoll();
+                 return true;
+             }
++            const bool allowAuthSleep=systemSleepingNow();
+             if(directBoot) {
+                 hasBackendLayout=false;
+                 if(ops && ops->blank)(void)ops->blank(ops->context,false);
+@@ -4781,25 +5251,123 @@
                  const uint32_t fc=ops->frameCounter(ops->context);
                  if(fc){ml->pendingStartCounter=fc;ml->pendingHasCounter=true;}
              }
 -            if(flipLayers(descs,native_dpu::kMaxLayers,plan.background)) {
-+            if(flipLayers(descs,native_dpu::kMaxLayers,plan.background,slots,&plan)) {
-                 // Backend present() published armed keys; release preparing reservations now.
+-                // Backend present() published armed keys; release preparing reservations now.
++            uint32_t dispW=0,dispH=0;getDisplayDimensions(&dispW,&dispH);
++            MultiLayerState::CapturedCursor capturedBuf[MultiLayerState::kMaxCapturedSupersede]={};
++            unsigned capturedCount=0u;
++            ShengFoldedCursor foldedCursor{};
++            const bool cursorActualClean=slots[cursor]>=0 &&
++                ml->slots[slots[cursor]].memory==plan.cursorMemory &&
++                !descs[cursor].ubwc.active && !descs[cursor].video.enabled() &&
++                !ml->slots[slots[cursor]].ubwc.active;
++            if(cursorActualClean && cursorProducerReady && shengSchedEnabled() &&
++               (request==pendingSwapRequest() || pick.promotedPredecessor)) {
++                const IOInterruptState st=mlLock();
++                if(shengUntimedActivePureCursorLocked(plan)) {
++                    shengCaptureSupersedeSetLocked(plan,capturedBuf,capturedCount);
++                }
++                mlUnlock(st);
++            } else if(pick.promotedDesktop && !pick.promotedPredecessor && !plan.layers[cursor].updated &&
++                      cursorProducerReady && shengSchedEnabled() && request!=pendingSwapRequest()) {
++                const IOInterruptState st=mlLock();
++                foldedCursor=shengCaptureFoldedHeadCursorLocked(plan,slots,descs,dispW,dispH,capturedBuf,capturedCount);
++                mlUnlock(st);
++                if(foldedCursor.active && shengFoldedCursorReady(foldedCursor,slots[cursor])) {
++                    descs[cursor].geom=foldedCursor.geom;
++                } else {
++                    foldedCursor={};
++                    capturedCount=0u;
++                }
++            }
++            ShengClaimContext claimCtx={this,request,plan.seq,ml->cancelGen,dispW,dispH,resMask,
++                                        plan.tracked,pick.promotedDesktop,allowAuthSleep,false};
++            const ShengPresentResult pres=flipLayersChecked(descs,native_dpu::kMaxLayers,plan.background,slots,&plan,&claimCtx);
++            if(pres==ShengPresentResult::NotClaimedRetry) {
++                mlReleaseReservations();
++                ml->pendingHasCounter=false;
++                ml->pendingStartCounter=0u;
++                if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
++                    (void)armVblankFor(vblankOwnerId,false);
++                }
++                shengClearTiming();
++                shengClearDesktopGrant();
++                shengArmContinuationTimer();
++                return true;
++            }
++            if(pres==ShengPresentResult::Submitted) {
++                // Backend present() published armed keys; release preparing reservations FIRST while
++                // ml->claimedInFlight still pins the submitted slots across any reentrant cancellation
++                // inside ops->reserveScanout(nullptr, 0).
                  mlReleaseReservations();
++                bool canceledAfterClaim=false;
                  {
-@@ -5468,7 +5429,8 @@
+                     const IOInterruptState st=mlLock();
+-                    directBoot=false;
++                    canceledAfterClaim=(ml->cancelGen!=claimCtx.expectedCancelGen);
++                    ml->claimedInFlight=false;
++                    ml->claimedRequest=nullptr;
++                    ml->claimedCancelGen=0u;
++                    ml->claimedSlotMask=0u;
++                    if(!canceledAfterClaim) {
++                        directBoot=false;
++                        ml->pendingCommitSeq=plan.seq;
++                        ml->pendingCommitTouchedCursor=plan.layers[cursor].updated || foldedCursor.active;
++                        ml->pendingCommitCursorSeq=foldedCursor.active?foldedCursor.seq:(plan.layers[cursor].updated?plan.seq:0u);
++                        ml->pendingCursorFolded=foldedCursor.active;
++                        ml->latchCanceled=false;
++                        ml->pendingCancelGen=claimCtx.expectedCancelGen;
++                        if(capturedCount) {
++                            for(unsigned i=0;i<capturedCount;++i)ml->pendingSupersede[i]=capturedBuf[i];
++                            ml->pendingSupersedeCount=capturedCount;
++                            ml->pendingCursorSeq=foldedCursor.active?foldedCursor.seq:plan.seq;
++                            ml->pendingCursorRunGen=foldedCursor.active?foldedCursor.runGen:plan.cursorRunGen;
++                            ml->pendingCursorActiveEpoch=foldedCursor.active?foldedCursor.activeEpoch:plan.cursorActiveEpoch;
++                            sheng_sched::add(sheng_sched::CursorCaptured,capturedCount);
++                        } else {
++                            ml->pendingSupersedeCount=0u;
++                            ml->pendingCursorSeq=0u;
++                            ml->pendingCursorRunGen=0u;
++                            ml->pendingCursorActiveEpoch=0u;
++                        }
++                        for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
++                            ml->pendingSlots[l]=slots[l];
++                            if(descs[l].active) {
++                                ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,
++                                                       descs[l].geom,descs[l].video,descs[l].ubwc};
++                            } else {
++                                ml->nextLayerState[l]={};
++                            }
++                        }
++                        ml->nextBackground=plan.background;
++                        ml->pendingActiveCount=activeCount;
++                    }
+                     mlUnlock(st);
+                 }
+-                for(unsigned l=0;l<native_dpu::kMaxLayers;++l) {
+-                    ml->pendingSlots[l]=slots[l];
+-                    if(descs[l].active) {
+-                        ml->nextLayerState[l]={true,descs[l].format,descs[l].transfer,descs[l].stride,
+-                                               descs[l].geom,descs[l].video,descs[l].ubwc};
+-                    } else {
+-                        ml->nextLayerState[l]={};
++                if(canceledAfterClaim) {
++                    unconfirmedSlotMask|=claimCtx.slotMask;
++                    ml->pendingHasCounter=false;
++                    ml->pendingStartCounter=0u;
++                    if(armedVblankForCounter && !vsyncWanted() && !latchRequest) {
++                        (void)armVblankFor(vblankOwnerId,false);
+                     }
++                    shengClearTiming();
++                    shengClearDesktopGrant();
++                    return true;
+                 }
+-                ml->nextBackground=plan.background;
+-                ml->pendingActiveCount=activeCount;
++                if(pick.promotedDesktop) {
++                    sheng_sched::add(sheng_sched::DesktopPromoted);
++                    if(plan.layers[0].updated && descs[0].ubwc.active)sheng_sched::add(sheng_sched::UbwcDesktopPromoted);
++                } else if(pick.cursorYielded) {
++                    sheng_sched::add(sheng_sched::CursorYielded);
++                }
++                ml->predecessorYieldSeq=0u;
++                if(foldedCursor.active) {
++                    sheng_swap::add(sheng_swap::Combined);
++                    ml->cursorTurn=false;
++                } else if(pick.competingPair) {
++                    ml->cursorTurn=pick.promotedDesktop && !pick.promotedPredecessor;
++                } else if(kind==sheng_swap::Cursor || kind==sheng_swap::Desktop) {
++                    ml->cursorTurn=false;
++                }
++                shengSubmit(plan,kind,actual.surface.mappingSerial);
+                 pendingSlot=slots[0];
+                 const void *scanPage=(slots[0]>=0 && ml->slots[slots[0]].memory)?static_cast<const void *>(ml->slots[slots[0]].memory):static_cast<const void *>(&scanBlank);
+                 noteScanTaken(request,scanPage);
+@@ -4811,7 +5379,7 @@
+                 // Commit in-flight ownership into family current_swap at submit time (matching caihong
+                 // PadDpuScanout.inc:3044) so macOS TAILQ_INSERT_HEAD cursor swaps can never slip ahead
+                 // of latchRequest and strand it as an unretired st=1 zombie in the pending queue.
+-                if(activateOnlyPendingSwap(request))ml->activeRequest=request;
++                if(ml->activeRequest!=request && activateOnlyPendingSwap(request))ml->activeRequest=request;
+ #endif
+                 latchRequest=request;transferred=true;
+                 latchStart=mach_absolute_time();armLatchTimer(true);
+@@ -4823,6 +5391,23 @@
+                 (void)armVblankFor(vblankOwnerId,false);
+             }
+         }
++        if(pick.promotedDesktop) {
++            shengClearDesktopGrant();
++            mlReleaseReservations();
++            if(fenceFor==request) {
++                disarmFenceWatch();
++                if(fenceTimer)fenceTimer->cancelTimeout();
++                fenceFor=nullptr;fenceSince=0;fenceCaptured=false;fenceSlow=false;
++            }
++            shengClearTiming();
++            if(pick.promotedPredecessor || pick.promotedChronoCursor)ml->predecessorYieldSeq=plan.seq;
++            ml->cursorTurn=true;
++#if SHENG_DPU9_SCHED_MACOS_QUEUE
++            rekick=true;
++#endif
++            return true;
++        }
++        shengFailed(kind,plan);
+         mlReleaseReservations();
+         if(fenceFor==request) {
+             disarmFenceWatch();
+@@ -4854,14 +5439,36 @@
+                 tryStageNext();
+                 return;
+             }
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++            if(ml && ml->schedEnabled && ml->desktopGrant.active && fenceFor &&
++               fenceFor==ml->desktopGrant.request && pendingSwapRequest()!=fenceFor) {
++                shengCapFenceTimerForGrant();
++            }
++#endif
+             stat(2);return;
+         }
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        if(ml && ml->planCapacityDegraded && !pendingSwapRequest() && !latchRequest && !ml->activeRequest && !mlValidatedCount()) {
++            ml->planCapacityDegraded=false;
++        }
++        if(ml && shengDrainSupersededIfAny())return;
++        const ShengPick pick=ml?shengPickNextRequest():ShengPick{pendingSwapRequest(),false,false,false,false,false};
++        const OriginalLegacySwapRequest *request=pick.request;
++#else
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
++#endif
+         if(!request){stat(4);return;}
+         // Complete a confirmed request previously displaced by a priority swap (M7).
+         uint64_t deferredConfirmedTime=0;
+         if(takeConfirmedDeferred(request,&deferredConfirmedTime)) {
+-            if(!retireSwap(request,true,deferredConfirmedTime)) {
++            bool defRetired=false;
++            {
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++                ShengRetireGuard rg(ml);
++#endif
++                defRetired=retireSwap(request,true,deferredConfirmedTime);
++            }
++            if(!defRetired) {
+                 saveConfirmedDeferred(request,deferredConfirmedTime);
+             } else {
+                 kickSwapQueue();
+@@ -4879,7 +5486,11 @@
+             }
+         }
+         if(presentNotDue(request))return;
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++        if(ml && kickOnceMultiLayer(request,pick))return;
++#else
+         if(ml && kickOnceMultiLayer(request))return;
++#endif
+         if(gpuBypassNext){gpuBypassNext=false;gpuBypass=true;}
+         // This bounded first-frame transfer preserves the original queue's
+         // resource ownership. Separately gated retirement follows the copy;
+@@ -5201,6 +5812,8 @@
+         } else if(!activateOnlyPendingSwap(request)) {
+             return false;
+         }
++        const bool forcedUnshown=(ml && ml->schedEnabled && mlIsSuperseded(request));
++        if(forcedUnshown)confirmedTime=0;
+         scanReturnRetired(request);
+         stat(11);note(6,-1,request);
+         removeValidated(request);
+@@ -5220,7 +5833,15 @@
+ #else
+         pendingSwapTime=confirmedTime;
+ #endif
+-        IOMobileFramebufferLegacy::completeCurrentSwap();
++        {
++#if defined(SHENG_DPU9_SCHED_MACOS_QUEUE) && SHENG_DPU9_SCHED_MACOS_QUEUE
++            ShengRetireGuard rg(ml);
++#endif
++            const bool prevUnshown=ml?ml->unshownRetire:false;
++            if(forcedUnshown && ml)ml->unshownRetire=true;
++            IOMobileFramebufferLegacy::completeCurrentSwap();
++            if(forcedUnshown && ml)ml->unshownRetire=prevUnshown;
++        }
+         pendingSwapTime=0;
+         pendingSwapAbsTime=0;
+         if(ml && validatedCount()>8u)mlPruneStaleValidated();
+@@ -5272,9 +5893,9 @@
+         for(auto &cd:confirmedDeferred)cd={};
+         scanReturn.reset();
+         snapshotPin.cancelPendingWork();
++        resetMultiLayerOnCancel();
+         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         hasBackendLayout=false;
+-        resetMultiLayerOnCancel();
+         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+         cancelGpuSwap();
+         gpuBypass=false;gpuBypassNext=false;
+@@ -5317,9 +5938,9 @@
+         for(auto &cd:confirmedDeferred)cd={};
+         scanReturn.reset();
+         snapshotPin.cancelPendingWork();
++        resetMultiLayerOnCancel();
+         fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         hasBackendLayout=false;
+-        resetMultiLayerOnCancel();
+         for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}
+         cancelGpuSwap();
+         gpuBypass=false;gpuBypassNext=false;
+@@ -5367,7 +5988,8 @@
+         }
+         SwapInfo &info=swapInfo[swapInfoWrite];
+         info={};info.swapID=swapID;
+-        if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;
++        if(ml && ml->unshownRetire) info.words[0]=0;
++        else if(legacySwapTimeEnabled()) info.words[0]=pendingSwapTime;
+         else memcpy(&info.words[0],self+kLegacySwapInfoTime,8);
+         native_legacy_c2_stats[3]=native_legacy_c2_stats[3]+1;
+         if(info.words[0])native_legacy_c2_stats[4]=native_legacy_c2_stats[4]+1;
+@@ -5468,7 +6090,8 @@
      }
  #endif
      bool mlBuildSwapPlan(const OriginalLegacySwapRequest *request,bool useCurrentState,
@@ -521,7 +1732,7 @@
          auto bytes=reinterpret_cast<const unsigned char *>(request);
          auto word=[&](unsigned offset){uint32_t value=0;memcpy(&value,bytes+offset,4);return value;};
          firstSurface=nullptr;reason=1;bool accepted=false;
-@@ -5482,6 +5444,8 @@
+@@ -5482,6 +6105,8 @@
              const uint32_t updated=word(kRequestMasks);
              const uint32_t completed=word(kRequestMasks+4);
              const uint32_t background=word(kRequestMasks+8);
@@ -530,7 +1741,7 @@
              if(native_legacy_multi_layer_state(updated,completed,background)) {
                  reason=3;
                  bool options=true;for(unsigned offset=kRequestOptions;offset<=kRequestOptions+8;offset+=4)options=options && word(offset)==0;
-@@ -5530,6 +5494,8 @@
+@@ -5530,6 +6155,8 @@
                          }
                          if(!firstSurface)firstSurface=surf;
                          if(!surf->metaCast("IOSurface")){reason=2;layersOk=false;break;}
@@ -539,7 +1750,7 @@
                          // Disassembly-proven IOMFBSwapIORequest per-layer fields (identical offsets on iOS 27 & macOS 26):
                          // +0x268+l*4: rotation[l] (0=normal, 1..7=rot/flip); DPU9 has no rotator and advertises IOMFBDisableFlip.
                          // +0x214+l*4: uiEdgeMode[l] (0=unset, 1=kern_SwapSetLayer default, >1=non-default UI edge blend mode).
-@@ -5538,6 +5504,7 @@
+@@ -5538,6 +6165,7 @@
                          // Note: +0x229+l is SwapSetLayer flags&0x200, unconditionally set by QuartzCore on layers 0 & 2 (do NOT reject).
                          if(word(0x268u+l*4u)!=0u || word(0x214u+l*4u)>1u ||
                             (word(0x258u+l*4u)&0x7fffffffu)!=0u || (bytes[0x22du+l*9u+8u]&1u)!=0u) {
@@ -547,22 +1758,24 @@
                              reason=3;layersOk=false;break;
                          }
                          uint32_t srect[4]={},drect[4]={};
-@@ -5547,12 +5514,13 @@
+@@ -5547,12 +6175,14 @@
                             !native_legacy_rect_in_bounds(drect,width,height) ||
                             drect[2]>srect[2]*4u || srect[2]>drect[2]*4u ||
                             drect[3]>srect[3]*4u || srect[3]>drect[3]*4u) {
 +                            if(obs)obs->detail=15u;
                              reason=3;layersOk=false;break;
                          }
-                         const native_dpu::Geometry geom={srect[0],srect[1],srect[2],srect[3],drect[0],drect[1],drect[2],drect[3]};
+-                        const native_dpu::Geometry geom={srect[0],srect[1],srect[2],srect[3],drect[0],drect[1],drect[2],drect[3]};
++                        native_dpu::Geometry geom={srect[0],srect[1],srect[2],srect[3],drect[0],drect[1],drect[2],drect[3]};
                          IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surf);
                          const uint64_t surfW=native_legacy_surface_width(surf),surfH=native_legacy_surface_height(surf);
 -                        const uint32_t format=native_legacy_surface_format(surf),planes=native_legacy_surface_planes(surf);
++                        if(l==ml->cursorIndex())plan.cursorMemory=memory;
 +                        const uint32_t planes=native_legacy_surface_planes(surf);
                          const uint64_t stride=nativeSurfaceStride(surf),alloc=native_legacy_surface_allocation(surf);
                          if(!native_legacy_rect_in_bounds(srect,surfW,surfH) || !memory || !memory->metaCast("IOMemoryDescriptor")) {
                              reason=4;layersOk=false;
-@@ -5562,6 +5530,7 @@
+@@ -5562,6 +6192,7 @@
                          if(native_dpu::isVideoFormat(format)) {
                              native_dpu::VideoInfo vid={};
                              if(!ml->yuvEnabled || !nativeReadSurfaceVideo(surf,format,geom,vid)) {
@@ -570,7 +1783,7 @@
                                  reason=4;layersOk=false;
                                  if(recordRejects) {
                                      countFormat(3);native_legacy_formats[4]=format;
-@@ -5680,7 +5649,7 @@
+@@ -5680,7 +6311,7 @@
                                  routeOk=ops->canScanout(ops->context,dry,native_dpu::kMaxLayers);
                              }
                              if(routeOk){reason=0;accepted=true;}
@@ -579,19 +1792,30 @@
                          }
                      }
                  }
-@@ -5753,7 +5722,8 @@
+@@ -5753,7 +6384,9 @@
      bool validateSwapMultiLayer(const OriginalLegacySwapRequest *request) {
          OSObject *firstSurface=nullptr;unsigned reason=1;
          ValidatedPlan plan={};
 -        bool accepted=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true);
 +        PlaneObservation observed;
 +        bool accepted=mlBuildSwapPlan(request,false,plan,reason,firstSurface,true,&observed);
++        plan.tracked=accepted;
          if(accepted) {
              const bool hasBlankIntent=(reason==5 || reason==0);
              const bool wantBlank=(reason==5 && (plan.background & 0x00ffffffu)==0u);
-@@ -5771,6 +5741,7 @@
+@@ -5761,6 +6394,7 @@
+                 accepted=false;
+                 reason=1;
+                 removeValidated(request);
++                if(ml){const IOInterruptState st=mlLock();shengBreakCursorRunLocked();mlUnlock(st);}
+             } else {
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                 handOffConsole();
+@@ -5770,7 +6404,9 @@
+             }
          } else {
              removeValidated(request);
++            if(ml){const IOInterruptState st=mlLock();shengBreakCursorRunLocked();mlUnlock(st);}
          }
 +        observed.record(accepted,reason,plan.activeMask);
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
