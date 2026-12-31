@@ -553,6 +553,8 @@ extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // ma
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   // macOS builds only (SoftwareAesProbe.cpp)
 #endif
 extern void sheng_adsp_probe(void);
+extern "C" void baldur_cdsp_start(void) __attribute__((weak_import));
+extern "C" void baldur_ane_start(void) __attribute__((weak_import));
 extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
 extern void sheng_buttons_probe(void);
@@ -711,6 +713,10 @@ void native_legacy_display_late_probe(void) {
     if (sheng_ethernet_probe) sheng_ethernet_probe();
 #endif
     sheng_adsp_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (baldur_cdsp_start) baldur_cdsp_start();
+    if (baldur_ane_start) baldur_ane_start();
+#endif
     if (sheng_dp_probe) sheng_dp_probe();
     sheng_battery_probe();
     sheng_audio_probe();
