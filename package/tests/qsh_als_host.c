@@ -14,10 +14,22 @@ static unsigned gChecks;
     if (!(v)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #v); exit(1); } \
 } while (0)
 
+static double bits_to_double(uint64_t bits)
+{
+    double value;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static double double_abs(double value) { return value < 0.0 ? -value : value; }
+
 /* ---- Mock platform/QRTR shims for ShengAls.c ---- */
 extern volatile int32_t native_als_stats[16];
 extern volatile uint32_t native_als_ev_stats[16];
 extern char native_als_pkt_log[640];
+extern volatile int32_t native_als_cct_stats[16];
+extern volatile uint32_t native_als_cct_bits[8];
+extern volatile int32_t native_als_cct_milli[8];
 extern int sheng_als_enabled(void);
 extern void sheng_als_attach(void);
 extern void sheng_als_notify_manual(int32_t nits_16_16);
@@ -34,6 +46,8 @@ static int32_t gLastBlNits;
 static int gHidActive;
 static unsigned gHidReports;
 static uint32_t gLastHidMlux;
+static unsigned gHidCctReports;
+static uint32_t gLastHidKelvin;
 
 int sheng_als_hid_active(void) { return gHidActive; }
 
@@ -41,6 +55,12 @@ void sheng_als_hid_report_lux(uint32_t mlux)
 {
     gHidReports++;
     gLastHidMlux = mlux;
+}
+
+void sheng_als_hid_report_cct(uint32_t kelvin)
+{
+    gHidCctReports++;
+    gLastHidKelvin = kelvin;
 }
 
 int PE_parse_boot_argn(const char *name, void *ptr, int max_arg)
@@ -209,6 +229,32 @@ static size_t build_als_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t
     return w.pos;
 }
 
+static size_t build_cct_event_pb(uint8_t *out, size_t cap, QshSuid src, uint32_t kelvin_bits)
+{
+    uint8_t inner[64];
+    uint8_t fp[4];
+    qshpb_writer iw;
+    qshpb_writer_init(&iw, inner, sizeof inner);
+    wr32(fp, kelvin_bits);
+    qshpb_put_bytes(&iw, 1u, fp, sizeof fp);
+    qshpb_put_uint64(&iw, 2u, 3u);
+    CHECK(iw.err == QSHPB_OK);
+
+    qshpb_writer w;
+    size_t m1 = 0, m2 = 0;
+    qshpb_writer_init(&w, out, cap);
+    qshpb_submsg_begin(&w, 1u, &m1);
+    qshpb_put_fixed64(&w, 1u, src.low);
+    qshpb_put_fixed64(&w, 2u, src.high);
+    qshpb_submsg_end(&w, m1);
+    qshpb_submsg_begin(&w, 2u, &m2);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_bytes(&w, 3u, inner, iw.pos);
+    qshpb_submsg_end(&w, m2);
+    CHECK(w.err == QSHPB_OK);
+    return w.pos;
+}
+
 static uint32_t decode_last_tx_msgid(void)
 {
     CHECK(gLastTxLen > 32u + 12u);
@@ -312,6 +358,7 @@ static void test_controller_behavior(void)
 static void test_lifecycle(void)
 {
     const QshSuid als = {0x1122334455667788ULL, 0x99AABBCCDDEEFF00ULL};
+    const QshSuid cct = {0x2233445566778899ULL, 0xAABBCCDDEEFF0011ULL};
     uint8_t pb[160];
 
     /* als=0: completely inert */
@@ -328,14 +375,33 @@ static void test_lifecycle(void)
     sheng_als_attach();
     CHECK(sheng_als_enabled());
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
     size_t n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(native_als_stats[6] == 1 && native_als_stats[8] == 150000 && native_als_stats[10] == 140);
     CHECK(gBlUpdates == 0u);
+
+    /* Front CCT sensor: SUID lookup, enable, and Kelvin data[0] event */
+    n = build_suid_event_pb(pb, sizeof pb, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 4u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(native_als_cct_stats[0] == 4 && native_als_cct_stats[1] == (int32_t)(uint32_t)cct.low &&
+          native_als_cct_stats[2] == (int32_t)(uint32_t)cct.high);
+    const uint32_t cct_bits = f32_bits(6382.0f);
+    const unsigned hid_reports_before = gHidReports;
+    const unsigned hid_cct_before = gHidCctReports;
+    n = build_cct_event_pb(pb, sizeof pb, cct, cct_bits);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(native_als_cct_stats[0] == 5 && native_als_cct_stats[3] == 1 && native_als_cct_stats[5] == 1);
+    CHECK(native_als_cct_stats[6] == 1 && native_als_cct_bits[0] == cct_bits &&
+          native_als_cct_bits[1] == 0u);
+    CHECK(native_als_cct_milli[0] == 6382000 && native_als_cct_stats[10] == 6382000 &&
+          native_als_cct_stats[11] == 6382);
+    CHECK(gHidCctReports == hid_cct_before + 1u && gLastHidKelvin == 6382u);
+    CHECK(native_als_stats[6] == 1 && gHidReports == hid_reports_before && gBlUpdates == 0u);
 
     /* als=2: closed-loop writes backlight, display-off disables on ADSP thread, BYE resets */
     gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0; gNowMs = 1000u;
@@ -352,11 +418,11 @@ static void test_lifecycle(void)
     sheng_als_notify_display(0);
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(10.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && native_als_stats[12] == 1 && gBlUpdates == 1u);
+    CHECK(gTxCount == 3u && native_als_stats[12] == 1 && gBlUpdates == 1u);
 
     /* Duplicate NEW_SERVER for the same node:port must not restart the stream */
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 2u && native_als_stats[1] == 6);
+    CHECK(gTxCount == 3u && native_als_stats[1] == 6);
 
     /* NaN sample increments parse errors; display-on resumes updates immediately */
     sheng_als_notify_display(1);
@@ -377,10 +443,10 @@ static void test_lifecycle(void)
     sheng_als_attach();
     sheng_als_notify_display(0);
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG && native_als_stats[1] == 5);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG && native_als_stats[1] == 5);
     const int32_t sup_before = native_als_stats[12];
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(150.0f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
@@ -393,7 +459,8 @@ static void test_lifecycle(void)
      * ShengAls forwards hardware millilux to the IOHIDEventService and never competes with
      * CoreBrightness by writing AppleARMBacklight directly. */
     gBootAls = 2u; gTxCount = 0; gBlUpdates = 0; gLastBlNits = 0;
-    gHidActive = 1; gHidReports = 0; gLastHidMlux = 0; gNowMs = 1000u;
+    gHidActive = 1; gHidReports = 0; gLastHidMlux = 0;
+    gHidCctReports = 0; gLastHidKelvin = 0; gNowMs = 1000u;
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
@@ -402,6 +469,11 @@ static void test_lifecycle(void)
     n = build_als_event_pb(pb, sizeof pb, als, f32_bits(320.75f), 1);
     feed_ind_pb(5u, 0x10u, pb, n);
     CHECK(gHidReports == 1u && gLastHidMlux == 320750u && gBlUpdates == 0u);
+    n = build_suid_event_pb(pb, sizeof pb, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    n = build_cct_event_pb(pb, sizeof pb, cct, f32_bits(5000.0f));
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gHidCctReports == 1u && gLastHidKelvin == 5000u && gBlUpdates == 0u);
     gHidActive = 0;
 
     /* QMI RESP error extraction, error event decoding, and SUID mismatch telemetry */
@@ -484,16 +556,16 @@ static void test_lifecycle(void)
     qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
     sheng_als_attach();
     feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
-    CHECK(gTxCount == 1u);
+    CHECK(gTxCount == 2u);
     const QshSuid zero = {0u, 0u};
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", zero);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 1u && native_als_stats[1] == 3);
+    CHECK(gTxCount == 2u && native_als_stats[1] == 3);
     CHECK(strstr(native_als_pkt_log, "768:") != NULL);
 
     n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
     feed_ind_pb(5u, 0x10u, pb, n);
-    CHECK(gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    CHECK(gTxCount == 3u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
 }
 
 static void test_als_hid_core(void)
@@ -527,6 +599,75 @@ static void test_als_hid_core(void)
     CHECK(f.report_interval_us == 50000u);
     CHECK(sheng_als_hid_filter_accept(&f, 101u, 149u) == 0);
     CHECK(sheng_als_hid_filter_accept(&f, 101u, 150u) == 1);
+
+    /* Color dispatch filter: lux/kelvin changes and interval gating */
+    sheng_als_hid_filter_init(&f, 250000u);
+    CHECK(f.has_kelvin == 0u && f.last_kelvin == 0u);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 100u, 5000u, 1000u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 100u, 5030u, 1100u) == 0);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 100u, 5040u, 1100u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 100u, 5040u, 1349u) == 0);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 100u, 5040u, 1350u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 101u, 5040u, 1350u) == 1);
+    /* A first CCT sample after a lux-only event must emit. */
+    sheng_als_hid_filter_init(&f, 250000u);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 50u, 0u, 1000u) == 1);
+    CHECK(sheng_als_hid_filter_accept_color(&f, 50u, 4000u, 1001u) == 1);
+
+    /* Public IOHID field/color-space ABI constants */
+    CHECK(SHENG_ALS_HID_COLOR_SPACE_XYZ == 1u);
+    CHECK(SHENG_ALS_HID_FIELD_AMBIENT_BASE == 0x000c0000u);
+    CHECK(SHENG_ALS_HID_FIELD_AMBIENT_COLOR_SPACE == 0x000c0006u);
+    CHECK(SHENG_ALS_HID_FIELD_AMBIENT_COLOR_TEMPERATURE == 0x000c000au);
+    CHECK(SHENG_ALS_HID_FIELD_AMBIENT_ILLUMINANCE == 0x000c000bu);
+
+    /* Integer binary64 encoding and Planckian locus XYZ */
+    CHECK(sheng_als_ratio_to_double_bits(0u, 1u) == 0u);
+    CHECK(double_abs(bits_to_double(sheng_als_ratio_to_double_bits(1u, 1000u)) - 0.001) < 1e-15);
+    CHECK(double_abs(bits_to_double(sheng_als_kelvin_to_double_bits(6382u)) - 6382.0) < 1e-9);
+    uint64_t xyz[3];
+    uint64_t zero_xyz[3] = {1u, 1u, 1u};
+    CHECK(sheng_als_kelvin_mlux_to_xyz_bits(0u, 150000u, zero_xyz) == 0);
+    CHECK(zero_xyz[0] == 0u && zero_xyz[1] == 0u && zero_xyz[2] == 0u);
+    CHECK(sheng_als_kelvin_mlux_to_xyz_bits(6382u, 150000u, xyz) == 1);
+    const double sample_x = bits_to_double(xyz[0]);
+    const double sample_y = bits_to_double(xyz[1]);
+    const double sample_z = bits_to_double(xyz[2]);
+    CHECK(double_abs(sample_y - 150.0) < 1e-9);
+    CHECK(sample_x > 0.0 && sample_z > 0.0 && sample_x + sample_y + sample_z > sample_y);
+    {
+        static const uint32_t kelvins[] = {1000u, 2500u, 4000u, 6382u, 8000u, 15000u};
+        static const uint32_t mluxes[] = {1u, 150000u, 100000000u};
+        for (unsigned i = 0u; i < sizeof(kelvins) / sizeof(kelvins[0]); ++i) {
+            for (unsigned j = 0u; j < sizeof(mluxes) / sizeof(mluxes[0]); ++j) {
+                uint64_t bits[3];
+                CHECK(sheng_als_kelvin_mlux_to_xyz_bits(kelvins[i], mluxes[j], bits) == 1);
+                const double t = (double)kelvins[i];
+                const double u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t * t) /
+                                 (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t * t);
+                const double v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t * t) /
+                                 (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t * t);
+                const double lux = (double)mluxes[j] / 1000.0;
+                const double ref[3] = {
+                    lux * 1.5 * u / v,
+                    lux,
+                    lux * (4.0 - u - 10.0 * v) / (2.0 * v),
+                };
+                for (unsigned k = 0u; k < 3u; ++k) {
+                    const double got = bits_to_double(bits[k]);
+                    const double rel = double_abs(got - ref[k]) / (double_abs(ref[k]) + 1e-300);
+                    CHECK(rel < 5e-4);
+                }
+            }
+        }
+        /* Out-of-range Kelvin is clamped and mlux zero produces valid zero XYZ. */
+        uint64_t high[3], clamped[3], zero_lux[3];
+        CHECK(sheng_als_kelvin_mlux_to_xyz_bits(20000u, 150000u, high) == 1);
+        CHECK(sheng_als_kelvin_mlux_to_xyz_bits(15000u, 150000u, clamped) == 1);
+        CHECK(high[0] == clamped[0] && high[1] == clamped[1] && high[2] == clamped[2]);
+        CHECK(sheng_als_kelvin_mlux_to_xyz_bits(5000u, 0u, zero_lux) == 1);
+        CHECK(zero_lux[0] == 0u && zero_lux[1] == 0u && zero_lux[2] == 0u);
+    }
 
     /* Built-in display container UUID matches NativeLegacyDisplay/NativeHidInput FNV-1a v5 format */
     char u0[37], u1[37];

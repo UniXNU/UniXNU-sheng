@@ -8,11 +8,11 @@ import tempfile
 # Public GopFramebuffer 9c23b508. Re-review both sides when changing the pin.
 INPUTS = {
     'NativeDpuBackend.h': 'c21c6e8642d2a8e20922363d818cc26f1e69acc84a5462383347d44b1d0abee8',
-    'NativeLegacyDisplay.cpp': 'cc5c7439f72b527bc2c69c2be11471dfb9f0b8881352b3b4885e135a39c6d008',
+    'NativeLegacyDisplay.cpp': '8855fcdb415112c2df9df863908f6164675c000f7c567f33e7e41e30d1c4545e',
 }
 OUTPUTS = {
     'NativeDpuBackend.h': 'b3aca771a29d7b314e35252cd18886cea7599eb58f38a3ed22f2ffc8520da221',
-    'NativeLegacyDisplay.cpp': '91fab05e727b7827c323fde0606534593946916fcde016d83fd6be73a4883554',
+    'NativeLegacyDisplay.cpp': 'ed02c0d1feb833f12a6c81ae1da1fb516ce09cb1734c11f7f94011bc3a0e00d8',
 }
 INCLUDES = ('ShengDpu9Motion.h', 'ShengDpu9Layers.inc', 'ShengDpu9Video.inc', 'ShengDpu9Planes.inc')
 

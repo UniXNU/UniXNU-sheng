@@ -594,8 +594,26 @@ print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vta
 # macOS native ALS IOHIDEventService (ShengAlsHidService.cpp): compiled with the same pinned public IOHIDFamily
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
 ALS_HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
-HAS_ALS_HID = MACOS and ALS_HID_ABI_PATH.is_file()
+HAS_ALS_HID = MACOS
 if HAS_ALS_HID:
+    als_hid_abi = None
+    if ALS_HID_ABI_PATH.is_file():
+        candidate = json.loads(ALS_HID_ABI_PATH.read_text())
+        if candidate.get('kernelcache_sha256') == abi['kernelcache_sha256']:
+            als_hid_abi = candidate
+    if als_hid_abi is None:
+        kernelcache = os.environ.get('UNIXNU_KERNELCACHE_DECOMPRESSED') or os.environ.get('UNIXNU_KERNELCACHE')
+        require(bool(kernelcache) and Path(kernelcache).is_file(),
+                'ALS HIDEventService fixture missing or mismatched and no kernelcache is available')
+        als_hid_gen = ROOT / 'scripts/gen-hid-event-service-abi.py'
+        require(als_hid_gen.is_file(), f'ALS HIDEventService generator missing: {als_hid_gen}')
+        generated = OUT / 'generated'
+        generated.mkdir(parents=True, exist_ok=True)
+        ALS_HID_ABI_PATH = generated / ALS_HID_ABI_PATH.name
+        run([sys.executable, str(als_hid_gen), '--kernelcache', str(kernelcache), '--output', str(ALS_HID_ABI_PATH)])
+        als_hid_abi = json.loads(ALS_HID_ABI_PATH.read_text())
+        require(als_hid_abi.get('kernelcache_sha256') == abi['kernelcache_sha256'],
+                'generated ALS HIDEventService fixture of the same collection')
     ALS_HID_DIR = OUT / 'als-hid'
     ALS_HID_DIR.mkdir(exist_ok=True)
     # Public IOHIDFamily source drops omit IOKit/hid/IOHIDEventTypes.h; supply the Apple ABI typedefs
@@ -620,8 +638,10 @@ if HAS_ALS_HID:
         'typedef uint32_t IOHIDPowerType;\n'
         'typedef uint32_t IOHIDPowerSubType;\n'
         'typedef uint32_t IOHIDProximityDetectionMask;\n'
+        'typedef uint8_t IOHIDEventColorSpace;\n'
         'typedef double IOHIDDouble;\n'
         'typedef double IOHIDFloat;\n'
+        '#define IOHIDEventFieldBase(type) ((uint32_t)(type) << 16)\n'
         'enum {\n'
         '    kIOHIDEventTypeNULL = 0,\n'
         '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
@@ -630,10 +650,26 @@ if HAS_ALS_HID:
         '    kIOHIDEventOptionNone = 0,\n'
         '    kIOHIDEventOptionContinuousTime = (1u << 23),\n'
         '};\n'
+        'enum {\n'
+        '    kIOHIDEventColorSpaceUndefined = 0,\n'
+        '    kIOHIDEventColorSpaceXYZ = 1,\n'
+        '};\n'
+        'enum {\n'
+        '    kIOHIDEventFieldAmbientLightSensorLevel = IOHIDEventFieldBase(kIOHIDEventTypeAmbientLightSensor),\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel0,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel1,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel2,\n'
+        '    kIOHIDEventFieldAmbientLightSensorRawChannel3,\n'
+        '    kIOHIDEventFieldAmbientLightDisplayBrightnessChanged,\n'
+        '    kIOHIDEventFieldAmbientLightColorSpace,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent0,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent1,\n'
+        '    kIOHIDEventFieldAmbientLightColorComponent2,\n'
+        '    kIOHIDEventFieldAmbientLightSensorColorTemperature,\n'
+        '    kIOHIDEventFieldAmbientLightSensorIlluminance,\n'
+        '};\n'
         '#endif\n'
     )
-    als_hid_abi = json.loads(ALS_HID_ABI_PATH.read_text())
-    require(als_hid_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'ALS HIDEventService fixture of the same collection')
     als_hid_slots = [(int(t, 16), int(d, 16)) for t, d in als_hid_abi['slots']]
     als_hid_pure = {i for i, (t, _) in enumerate(als_hid_slots) if t == PURE_TARGET}
     als_hid_command, i = [], 0
@@ -688,6 +724,25 @@ if HAS_ALS_HID:
         else:
             als_addrs += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
             als_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    # The kernel driver compiles with -mgeneral-regs-only, so C++ cannot materialize the double
+    # arguments of the public IOHIDEvent color overload/setDoubleValue. Bridge pre-encoded binary64
+    # bit patterns from integer registers into d0-d2 and tail-call the bound public symbols.
+    als_text += (
+        '.globl _sheng_als_ambient_event_color\n'
+        '_sheng_als_ambient_event_color:\n'
+        ' bti c\n'
+        ' fmov d0, x3\n'
+        ' fmov d1, x4\n'
+        ' fmov d2, x5\n'
+        ' mov x3, x6\n'
+        ' b __ZN10IOHIDEvent23ambientLightSensorEventEyjhdddj\n'
+        '.globl _sheng_als_event_set_double\n'
+        '_sheng_als_event_set_double:\n'
+        ' bti c\n'
+        ' fmov d0, x2\n'
+        ' mov w2, w3\n'
+        ' b __ZN10IOHIDEvent14setDoubleValueEjdj\n'
+    )
     (ALS_HID_DIR / 'als-hid-bindings.S').write_text(als_text)
     (ALS_HID_DIR / 'als-hid-addresses.S').write_text(als_addrs)
     for stem in ('als-hid-bindings', 'als-hid-addresses'):

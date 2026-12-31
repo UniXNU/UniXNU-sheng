@@ -1314,7 +1314,6 @@
   "__ZN17IOHIDEventServiceD2Ev": "0xfffffe000ab54300",
   "__ZN17IOHIDEventService10gMetaClassE": "0xfffffe000cc24c28",
   "__ZTV17IOHIDEventService": "0xfffffe00085f52b0",
-  "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffe000ab64f28",
   "__ZN17IOHIDEventService4freeEv": "0xfffffe000ab570f0",
   "__ZN17IOHIDEventService4initEP12OSDictionary": "0xfffffe000ab543ec",
   "__ZN17IOHIDEventService13setPropertiesEP8OSObject": "0xfffffe000ab56cbc",
@@ -1323,6 +1322,9 @@
   "__ZN17IOHIDEventService11handleStartEP9IOService": "0xfffffe000ab5765c",
   "__ZN17IOHIDEventService10handleStopEP9IOService": "0xfffffe000ab57668",
   "__ZN17IOHIDEventService19setSystemPropertiesEP12OSDictionary": "0xfffffe000ab56710",
-  "__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj": "0xfffffe000ab59538"
+  "__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj": "0xfffffe000ab59538",
+  "__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj": "0xfffffe000ab64f28",
+  "__ZN10IOHIDEvent23ambientLightSensorEventEyjhdddj": "0xfffffe000ab65030",
+  "__ZN10IOHIDEvent14setDoubleValueEjdj": "0xfffffe000ab6dee4"
  }
 }
