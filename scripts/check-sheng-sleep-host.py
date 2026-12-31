@@ -19,10 +19,10 @@ if result.returncode != 0:
     raise SystemExit('FAIL: sheng sleep host tests')
 print(result.stdout.strip())
 sleep_src = (PACKAGE / 'ShengSleep.cpp').read_text()
-if 'armcpu_sleep_psci_control(1, 0x40000004u)' not in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to core-level 0x40000004u')
-if 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
-    raise SystemExit('FAIL: ShengSleep.cpp must not default to cluster 0x41000044u (resets to fastboot on wake)')
+if 'armcpu_sleep_psci_control(1, 0x4100c344u)' not in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to full APSS cluster 0x4100c344u')
+if 'armcpu_sleep_psci_control(1, 0x40000004u)' in sleep_src or 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
+    raise SystemExit('FAIL: ShengSleep.cpp must not default to old core/partial cluster states')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce_gen('):
     raise SystemExit('FAIL: ShengSleep.cpp must call sheng_dp_sleep_quiesce() BEFORE sheng_display_standby_sleep_quiesce_gen()')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce()'):

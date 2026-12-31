@@ -339,7 +339,7 @@ void sleepThread(void *, wait_result_t) {
     // Default platform-sleep PSCI deep wait to core-level 0x40000004 (cluster collapse 0x41000044 resets to fastboot on lid wake).
     uint32_t psciArg = 0;
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
-        (void)armcpu_sleep_psci_control(1, 0x40000004u);
+        (void)armcpu_sleep_psci_control(1, 0x4100c344u);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
