@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The NT36532E panel's bias across sleep (ShengPanelPower.h; HANDOFF TODO-3.3). kern.unixnu_panel_bias_sleep (default 0): 1 cuts the
+// The NT36532E panel's bias across sleep (ShengPanelPower.h; HANDOFF TODO-3.3). kern.unixnu_panel_bias_sleep (default 1): 1 cuts the
 // panel's AVDD/AVEE once it is in SLEEP_IN for a platform sleep, 2 at every screen-off standby. ShengDisplayStandby.cpp calls
 // sheng_panel_power_off after its SLEEP_IN and the timing engines' stop, and sheng_panel_power_on on the wake before its sleep-out,
 // handing over its command DMA to send the init sequence. This file is the only one that drives the rails (TLMM GPIO 30 and 31) and
@@ -16,7 +16,7 @@ extern "C" {
 }
 
 extern "C" {
-volatile uint32_t sheng_panel_bias_sleep;
+volatile uint32_t sheng_panel_bias_sleep = SHENG_PANEL_BIAS_SLEEP;
 }
 
 namespace {
@@ -175,7 +175,11 @@ extern "C" int sheng_panel_power_control(int set, int value) {
 // Whether a standby entered now (system_sleep: for a platform sleep) should take the bias off.
 extern "C" int sheng_panel_power_wanted(int system_sleep) {
     const int control = static_cast<int>(__atomic_load_n(&sheng_panel_bias_sleep, __ATOMIC_ACQUIRE));
-    return gPanel && gPanel->ready && sheng_panel_state_rails_on(gPanel->state) && sheng_panel_bias_cut(control, system_sleep);
+    if (!sheng_panel_bias_cut(control, system_sleep)) return 0;
+    if (!gPanel || !gPanel->ready) {
+        if (setUp() != 0) return 0;
+    }
+    return gPanel && gPanel->ready && sheng_panel_state_rails_on(gPanel->state);
 }
 
 extern "C" int sheng_panel_power_is_off(void) {return gPanel && !sheng_panel_state_rails_on(gPanel->state);}
