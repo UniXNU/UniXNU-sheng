@@ -177,6 +177,13 @@ bool gJoinPending;
 uint32_t gConnectionId, gLastCleanedConnectionId;
 uint32_t gVirtualIfState[5];
 volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 disabled, 1 802.11 PS, 2 vendor/max PS, ..., 7 max throughput)
+// Platform sleep: the radio is powered off, but Apple80211 keeps seeing the
+// station as it was so CoreWiFi does not see a WiFi-off transition and schedule
+// a stale auto-join retry. The wake timer clears this and posts a real link-down.
+volatile uint32_t gSleepStatusValid;
+nw_wifi_status gSleepStatus;
+uint32_t gSleepWakeSeq, gWakeFinishSeq;
+bool gSleepRadioOff;
 uint64_t gLastPsScanMs;
 unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
@@ -277,6 +284,10 @@ int drain_disconnect() {
   return wait_teardown();
 }
 void visible_status(nw_wifi_status &st) {
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    st = gSleepStatus;
+    return;
+  }
   nw_wifi_status_get(&st);
   if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) gLinkSuppressed = false;
   if (!gPower || gLinkSuppressed) {
@@ -329,6 +340,10 @@ void on_connect_done(int result) {
   }
 }
 void on_link_lost(int reason) {
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    log(6, "wifi-net: link lost during sleep ignored: reason %d", reason);
+    return;
+  }
   log(6, "wifi-net: link lost: reason %d", reason);
   gAssocResult = kAssocFailed;
   post_link_down(true, reason);
@@ -1024,33 +1039,108 @@ extern "C" int nw_wifi_m3_state(void) __attribute__((weak_import));
 static inline bool wifiM3Available() { return &nw_wifi_m3_request != nullptr && &nw_wifi_m3_state != nullptr; }
 #endif
 
-// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 0):
-//   1: turn radio off on will-sleep (explicit link down to BSD/Apple80211, then nw_wifi_power(0)) and back on at wake,
-//      leaving gPower untouched so the wireless daemon rejoins automatically after wake.
+// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 4):
+//   1: turn radio off on will-sleep (nw_wifi_power(0)) and back on at wake; Apple80211
+//      keeps the last station snapshot during sleep so CoreWiFi does not see a
+//      WiFi-off transition, and a delayed wake link-down lets the daemon join the
+//      freshly reopened radio.
 //   2: after radio teardown drains, queue MHI M3 (WMI WoW handshake + ath12k_hif_suspend, no firmware reload) and leave
 //      back to M0 before radio on at wake.
-// sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state.
+//   3: keep the radio, interface and association up; the wireless worker runs the WoW suspend/resume (keepalive, hw filter,
+//      WMI WoW enable, MHI M3) like a Mac sleeping with Wi-Fi on. Falls back to mode 1 if the driver rejects suspend.
+// sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state,
+//                         [6] wow_suspended, [7] last_wow_state.
 extern "C" {
-volatile uint32_t sheng_wifi_sleep_off_enabled;
-volatile uint32_t sheng_wifi_sleep_stats[6];
+volatile uint32_t sheng_wifi_sleep_off_enabled = 4;
+volatile uint32_t sheng_wifi_wow_events = 0;
+volatile uint32_t sheng_wifi_wow_features = NW_WIFI_WOW_FEATURES_DEFAULT;
+volatile uint32_t sheng_wifi_sleep_stats[8];
 }
-static bool gSleepRadioOff;
-static bool gSleepM3;
+static bool gSleepM3, gSleepWow;
+static thread_call_t gSleepWakeCall;
+static void publish_wow_offload_addresses() {
+  uint32_t v4[2] = {};
+  uint8_t v6[16][16] = {};
+  unsigned n4 = 0, n6 = 0;
+  if (gIf) {
+    ifaddr_t *list = nullptr;
+    if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+      for (unsigned i = 0; list[i] && n4 < 2; ++i) {
+        struct sockaddr_in a; memset(&a, 0, sizeof a);
+        if (!ifaddr_address(list[i], reinterpret_cast<struct sockaddr *>(&a), sizeof a) && a.sin_family == AF_INET)
+          memcpy(&v4[n4++], &a.sin_addr, sizeof(uint32_t));
+      }
+      ifnet_free_address_list(list);
+    }
+    list = nullptr;
+    if (!ifnet_get_address_list_family(gIf, &list, AF_INET6) && list) {
+      for (unsigned i = 0; list[i] && n6 < 16; ++i) {
+        struct sockaddr_in6 a; memset(&a, 0, sizeof a);
+        if (!ifaddr_address(list[i], reinterpret_cast<struct sockaddr *>(&a), sizeof a) && a.sin6_family == AF_INET6)
+          memcpy(v6[n6++], &a.sin6_addr, 16);
+      }
+      ifnet_free_address_list(list);
+    }
+  }
+  nw_wifi_set_arp_addresses(v4, n4);
+  nw_wifi_set_ipv6_addresses(&v6[0][0], n6);
+  log(6, "wifi-net: wow offload addresses v4 %u v6 %u", n4, n6);
+}
+static void sleep_wake_finish(thread_call_param_t, thread_call_param_t) {
+  if (!__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) || gWakeFinishSeq != gSleepWakeSeq) return;
+  __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+  if (!gPower) return;
+  log(6, "wifi-net: sleep wake link down");
+  disconnect_user();
+  sheng_wifi_wake();
+}
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {
     const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
-    if (!level || gSleepRadioOff) return;
+    if (!level || gSleepRadioOff || gSleepWow) return;
     if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+    if (level == 3u && wifiM3Available()) {
+      log(6, "wifi-net: wow suspend request");
+      publish_wow_offload_addresses();
+      const uint32_t events = __atomic_load_n(&sheng_wifi_wow_events, __ATOMIC_ACQUIRE) & NW_WIFI_WOW_EVENT_MASK;
+      nw_wifi_set_wow_events(events);
+      log(6, "wifi-net: wow wake events 0x%x", events);
+      const uint32_t features = __atomic_load_n(&sheng_wifi_wow_features, __ATOMIC_ACQUIRE) & NW_WIFI_WOW_FEATURES_MASK;
+      nw_wifi_set_wow_features(features);
+      log(6, "wifi-net: wow features 0x%x", features);
+      nw_wifi_m3_request(2);
+      int state = NW_M3_BUSY;
+      for (unsigned ms = 0; ms < 20000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+        sheng_wifi_wake(); IOSleep(10);
+      }
+      sheng_wifi_sleep_stats[7] = static_cast<uint32_t>(state);
+      if (state == NW_M3_SUSPENDED || state == NW_M3_BUSY) {
+        gSleepWow = true;
+        if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[6] = sheng_wifi_sleep_stats[6] + 1;
+        log(6, "wifi-net: wow suspended, link kept (state %d)", state);
+        return;
+      }
+      log(4, "wifi-net: wow suspend failed (%d), falling back to radio off", state);
+    }
     log(6, "wifi-net: radio off for sleep");
-    disconnect_user();
+    const uint32_t radioLevel = level == 3u ? 1u : level;
+    nw_wifi_status snapshot;
+    nw_wifi_status_get(&snapshot);
+    if (snapshot.state != NW_STA_OFF) {
+      gSleepStatus = snapshot;
+      __atomic_store_n(&gSleepStatusValid, 1u, __ATOMIC_RELEASE);
+    } else {
+      __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+    }
+    gSleepWakeSeq++;
+    gSleepRadioOff = true;
+    gSleepM3 = false;
     nw_wifi_power(0);
     if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
     sheng_wifi_wake();
-    gSleepRadioOff = true;
-    gSleepM3 = false;
     sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
     sheng_wifi_sleep_stats[3] = 1;
-    if (level < 2u || !wifiM3Available()) return;
+    if (radioLevel < 2u || !wifiM3Available()) return;
     for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending(); ms += 10) { sheng_wifi_wake(); IOSleep(10); }
     nw_wifi_m3_request(1);
     int state = NW_M3_BUSY;
@@ -1059,6 +1149,27 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
     gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
     log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepM3 ? "M3" : "on", state);
+    return;
+  }
+  if (gSleepWow) {
+    gSleepWow = false;
+    log(6, "wifi-net: wow resume request");
+    nw_wifi_m3_request(3);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 20000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+      sheng_wifi_wake(); IOSleep(10);
+    }
+    sheng_wifi_sleep_stats[7] = static_cast<uint32_t>(state);
+    if (state == NW_M3_AWAKE) {
+      log(6, "wifi-net: wow resumed, link kept");
+      return;
+    }
+    log(4, "wifi-net: wow resume failed (%d)", state);
+    if (state != NW_M3_BUSY) {
+      // The worker left MHI awake but the firmware did not confirm WoW wakeup; let the daemon rejoin.
+      gSleepStatusValid = 0;
+      disconnect_user();
+    }
     return;
   }
   if (!gSleepRadioOff) return;
@@ -1083,6 +1194,17 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
   sheng_wifi_wake();
   sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    gWakeFinishSeq = gSleepWakeSeq;
+    if (!gSleepWakeCall) gSleepWakeCall = thread_call_allocate(sleep_wake_finish, nullptr);
+    if (gSleepWakeCall) {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+      thread_call_enter_delayed(gSleepWakeCall, deadline);
+    } else {
+      sleep_wake_finish(nullptr, nullptr);
+    }
+  }
 }
 #if !SHENG_WIFI_ETHERNET
 

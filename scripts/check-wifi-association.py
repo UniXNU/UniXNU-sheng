@@ -51,6 +51,8 @@ prefix = r'''
 #include "ShengPowerPolicy.h"
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
+static volatile uint32_t gSleepStatusValid;
+static nw_wifi_status gSleepStatus;
 static uint64_t gLastPsScanMs;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;
