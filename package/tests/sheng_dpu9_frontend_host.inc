@@ -144,7 +144,62 @@
     assert(panel.latchRequest == &clone);
     tick();
     assert(native_legacy_plane_stats[25] == 0x6f3 && native_legacy_plane_stats[26] == distinct);
+
+    // Priority cursor swaps ahead of a desktop drag swap coalesce into one
+    // DPU flip so high-rate cursor moves cannot starve layer 0 (#366).
+    IOMemoryDescriptor rgb2(0xc4000000, 4096*768);
+    FakeSurface ui2(&rgb2, 1024, 768, 4096, rgb2.len, kFmtBgra8, 0);
+    OSObject *dragImgs[4] = {&ui2, nullptr, nullptr, &cursor};
+    auto dragBase = makeMlReq(dragImgs, crop, dst, 0x0f, 0x06, 0, 1024, 768);
+    submit(dragBase);
+    tick();
+
+    OSObject *dragNextImgs[4] = {&ui, nullptr, nullptr, &cursor};
+    auto dragD = makeMlReq(dragNextImgs, crop, dst, 0x01, 0, 0, 1024, 768);
+    assert(panel.validateSwapMultiLayer(&dragD));
+    assert(!panel.mlIsCursorOnlySwap(&dragD));
+    dst[3][0] += 8;
+    auto cursorC1 = makeMlReq(dragNextImgs, crop, dst, 0x08, 0, 0, 1024, 768);
+    assert(panel.validateSwapMultiLayer(&cursorC1));
+    assert(panel.mlIsCursorOnlySwap(&cursorC1));
+    dst[3][0] += 8;
+    auto cursorC2 = makeMlReq(dragNextImgs, crop, dst, 0x08, 0, 0, 1024, 768);
+    assert(panel.validateSwapMultiLayer(&cursorC2));
+    assert(panel.mlIsCursorOnlySwap(&cursorC2));
+    const OriginalLegacySwapRequest *cursorChain[2] = {&cursorC2, &cursorC1};
+    const unsigned retiresBefore = panel.retireCalls;
+    const unsigned presentsBefore = gB.presentCalls;
+    panel.gpuLayersReady = false;
+    assert(panel.kickOnceMultiLayer(&dragD, cursorChain, 2));
+    assert(!panel.latchRequest && panel.transferred && panel.retireCalls == retiresBefore);
+    assert(gB.presentCalls == presentsBefore);
+    panel.gpuLayersReady = true;
+    panel.transferred = false;
+    assert(panel.kickOnceMultiLayer(&dragD, cursorChain, 2));
+    assert(gB.presentCalls == presentsBefore + 1 && gB.lastFastFlip && gB.lastActiveMask == 0x09);
+    assert(panel.retireCalls == retiresBefore + 2);
+    assert(!panel.mlIsValidated(&cursorC1) && !panel.mlIsValidated(&cursorC2));
+    assert(panel.latchRequest == &dragD && slots.nextLayerState[3].geom.dx == dst[3][0]);
+    tick();
+    assert(!panel.latchRequest && slots.curLayerState[3].geom.dx == dst[3][0]);
+
+    auto dragFail = makeMlReq(dragImgs, crop, dst, 0x01, 0, 0, 1024, 768);
+    assert(panel.validateSwapMultiLayer(&dragFail));
+    dst[3][0] += 4;
+    auto cursorFail = makeMlReq(dragImgs, crop, dst, 0x08, 0, 0, 1024, 768);
+    assert(panel.validateSwapMultiLayer(&cursorFail));
+    const OriginalLegacySwapRequest *failChain[1] = {&cursorFail};
+    const unsigned failRetires = panel.retireCalls;
+    const unsigned failFinishes = panel.finishCalls;
+    gB.presentForceFail = true;
+    assert(!panel.kickOnceMultiLayer(&dragFail, failChain, 1));
+    gB.presentForceFail = false;
+    assert(!panel.latchRequest && panel.retireCalls == failRetires && panel.finishCalls == failFinishes);
+    assert(slots.reservedSlotMask == 0 && panel.mlIsValidated(&cursorFail) && panel.mlIsValidated(&dragFail));
+    panel.removeValidated(&cursorFail);
+    panel.removeValidated(&dragFail);
+
     for (auto &slot : slots.slots) if (slot.memory) slot.memory->complete();
     gDpuBackendOps = &v2Ops;
-    std::puts("PASS sheng desktop + NV12 + P010 + cursor, store rejection, cursor move and split wake");
+    std::puts("PASS sheng desktop + NV12 + P010 + cursor, store rejection, cursor move, coalesced drag and split wake");
 }
