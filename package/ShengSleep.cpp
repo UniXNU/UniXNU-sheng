@@ -53,6 +53,8 @@ extern "C" volatile struct armcpu_sleep_stats armcpu_sleep_stats __attribute__((
 extern "C" int sheng_buttons_sleep_check(void) __attribute__((weak_import));   // ButtonProbe.cpp
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) __attribute__((weak_import));   // WifiAwdl.cpp
 extern "C" void sheng_wifi_sleep_radio(int sleeping) __attribute__((weak_import));          // WifiNet.cpp
+extern "C" void sheng_als_sleep_quiesce(int sleeping) __attribute__((weak_import));         // ShengAls.c
+extern "C" void sheng_orient_sleep_quiesce(int sleeping) __attribute__((weak_import));      // ShengOrient.c
 extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));   // ShengDisplayStandby.cpp
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
 extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__((weak_import)); // AppleARMBacklight.cpp
@@ -75,7 +77,6 @@ extern "C" volatile int32_t armcpu_psci[4] __attribute__((weak_import));        
 extern "C" volatile int32_t armcpu_psci_osi[3] __attribute__((weak_import));                             // ArmCpu
 extern "C" volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));                           // ArmCpu
 extern "C" volatile uint32_t armcpu_sleep_deep_gicd[2] __attribute__((weak_import));                     // ArmCpu
-extern "C" volatile uint32_t armcpu_core_midr[16] __attribute__((weak_import));                          // ArmCpu
 extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));                            // ArmCpu
 extern "C" void qcom_pmgr_boot_init(void) __attribute__((weak_import));                                 // QcomPmgr.cpp
 extern "C" void qcom_pmgr_sleep_prepare(int lid_closed) __attribute__((weak_import));                   // QcomPmgr.cpp
@@ -283,6 +284,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_bt_sleep_quiesce) sheng_bt_sleep_quiesce();
         if (sheng_gpu_sleep_quiesce) sheng_gpu_sleep_quiesce();
         if (sheng_cpufreq_sleep_quiesce) sheng_cpufreq_sleep_quiesce();
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(1);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(1);
         if (sheng_wifi_awdl_sleep_quiesce) sheng_wifi_awdl_sleep_quiesce();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
@@ -307,6 +310,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity.
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -333,6 +338,8 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_backlight_reconcile_wake) sheng_backlight_reconcile_wake(wakeGen);
         if (sheng_dp_sleep_wake) sheng_dp_sleep_wake();
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(0);
+        if (sheng_orient_sleep_quiesce) sheng_orient_sleep_quiesce(0);
+        if (sheng_als_sleep_quiesce) sheng_als_sleep_quiesce(0);
         // Resample live lid and WakeOnClamshell policy immediately before requesting user activity (zero logging between).
         const bool lidNowClosed = gTlmm ? (lidClosed() != 0) : (__atomic_load_n(&gLidLatestClosed, __ATOMIC_ACQUIRE) != 0u);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
@@ -534,11 +541,6 @@ extern "C" size_t sheng_soc_sleep_stats_format(char *out, size_t capacity) {
                (&armcpu_sleep_deep) ? armcpu_sleep_deep[6] : 0u);
     }
 
-    if (&armcpu_core_midr) {
-        socFmt(out, capacity, pos, "[midr]         c0=0x%x c1=0x%x c2=0x%x c3=0x%x c4=0x%x c5=0x%x c6=0x%x c7=0x%x\n",
-               armcpu_core_midr[0], armcpu_core_midr[1], armcpu_core_midr[2], armcpu_core_midr[3],
-               armcpu_core_midr[4], armcpu_core_midr[5], armcpu_core_midr[6], armcpu_core_midr[7]);
-    }
     if (&armcpu_gic_boot) {
         socFmt(out, capacity, pos, "[gic boot]     ig0=0x%x en0=0x%x ctlr=0x%x typer=0x%x mod0=0x%x pmr=0x%x g1=0x%x sre=0x%x\n",
                armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[3],

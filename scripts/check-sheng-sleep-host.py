@@ -23,6 +23,10 @@ if 'armcpu_sleep_psci_control(1, 0x4100c344u)' not in sleep_src:
     raise SystemExit('FAIL: ShengSleep.cpp must default platform-sleep-psci to full APSS cluster 0x4100c344u')
 if 'armcpu_sleep_psci_control(1, 0x40000004u)' in sleep_src or 'armcpu_sleep_psci_control(1, 0x41000044u)' in sleep_src:
     raise SystemExit('FAIL: ShengSleep.cpp must not default to old core/partial cluster states')
+for marker in ('sheng_als_sleep_quiesce(1)', 'sheng_als_sleep_quiesce(0)',
+               'sheng_orient_sleep_quiesce(1)', 'sheng_orient_sleep_quiesce(0)'):
+    if marker not in sleep_src:
+        raise SystemExit(f'FAIL: ShengSleep.cpp missing sensor sleep quiesce call {marker!r}')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce_gen('):
     raise SystemExit('FAIL: ShengSleep.cpp must call sheng_dp_sleep_quiesce() BEFORE sheng_display_standby_sleep_quiesce_gen()')
 if sleep_src.index('sheng_dp_sleep_quiesce()') > sleep_src.index('sheng_display_standby_sleep_quiesce()'):
@@ -390,10 +394,11 @@ uint32_t sheng_display_standby_wake_gen(void) { return gStrongFakeWakeGen; }
                     '-fsanitize=address,undefined', '-I', str(PACKAGE),
                     str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_obj)], check=True)
     weak_syms = [
-        '_armcpu_core_midr', '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
+        '_armcpu_gic_boot', '_armcpu_psci', '_armcpu_psci_osi',
         '_armcpu_sleep_deep', '_armcpu_sleep_deep_gicd', '_armcpu_sleep_wake_after_control',
         '_qcom_pmgr_boot_init', '_qcom_pmgr_platform_sleep_enter', '_qcom_pmgr_platform_sleep_exit',
         '_qcom_pmgr_sleep_prepare', '_qcom_pmgr_sleep_restore',
+        '_sheng_als_sleep_quiesce', '_sheng_orient_sleep_quiesce',
     ]
     weak_flags = [f'-Wl,-U,{sym}' for sym in weak_syms]
     subprocess.run(['c++', '-std=c++17', '-DXNU_TARGET_OS_OSX=1', '-Wall', '-Wextra', '-Werror',
