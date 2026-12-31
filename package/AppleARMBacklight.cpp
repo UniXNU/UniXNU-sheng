@@ -137,6 +137,9 @@ volatile uint32_t gSystemAsleep;
 // again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
 // ends with the display still off leaves the panel dark.
 volatile uint32_t gDisplayOff, gDisplayOn = 1;
+// Last non-zero panel level so a display-off request (0) cannot leave the panel dark when the
+// compositor turns the display back on without resending a brightness value.
+volatile uint32_t gLastPositiveLevel;
 // 1 from the has-powered-on notification or the display coming on until confirmed presentation or fallback timeout.
 // gSystemAsleep tracks PM sleep separately from gWaitingForFrame so a wake while displayOn==0 still arms later display(true).
 volatile uint32_t gWaitingForFrame, gWaking, gArmedWakeGen;
@@ -528,7 +531,10 @@ class ShengBacklight : public IOService {
             __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
             notifyAlsDisplayLocked(1);
             shouldLight = true;
-            if (self->published) self->setLevel(self->level);
+            uint32_t lightLevel = self->level;
+            if (!lightLevel) lightLevel = __atomic_load_n(&gLastPositiveLevel, __ATOMIC_ACQUIRE);
+            if (lightLevel) self->level = lightLevel;
+            if (self->published) self->setLevel(lightLevel);
         }
         if (shouldLight) {
             IOLog("sheng backlight: panel back to its level %llu ms after the wake or the display coming on%s\n",
@@ -581,6 +587,7 @@ class ShengBacklight : public IOService {
     }
 #endif
     void setLevel(uint32_t value) {
+        if (value) __atomic_store_n(&gLastPositiveLevel, value, __ATOMIC_RELEASE);
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
         const bool dark = lid_backlight_dark(
                               __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,

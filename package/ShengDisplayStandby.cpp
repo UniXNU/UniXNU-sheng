@@ -134,10 +134,13 @@ inline void syncMmioReadyLocked(const StandbyState *st) {
     if (!st) return;
     const bool sleeping = st->inSystemSleep ||
         __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+    // Modes 0/1 never gate the display clocks: audit sampling (BootLog every 2 s, sysctl) during
+    // DarkWake must not mark MMIO unready just because the system sleep flag is set.
+    const bool sleepGate = sleeping && st->mode >= SHENG_DISP_MODE_SOFT;
     const bool hwReady = st->audit.mmio_ready != 0u &&
         sheng_disp_cbcr_is_running(st->audit.mdp) != 0;
     const int ready = sheng_disp_mmio_ready_state(
-        st->state, sleeping ? 1 : 0, st->clocksGated ? 1 : 0, hwReady ? 1u : 0u);
+        st->state, sleepGate ? 1 : 0, st->clocksGated ? 1 : 0, hwReady ? 1u : 0u);
     __atomic_store_n(&gMmioReady, ready ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
