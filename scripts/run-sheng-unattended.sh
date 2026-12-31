@@ -70,14 +70,31 @@ def wait_fastboot(seconds, observe=None):
         time.sleep(2)
     raise SystemExit(f'{serial}: fastboot did not appear within {seconds}s; evidence retained in {output}')
 
+slot_fix_used = False
+
+def fastboot_getvar(name):
+    result = subprocess.run(['fastboot', '-s', serial, 'getvar', name],
+                            capture_output=True, text=True, timeout=10)
+    match = re.search(r'^' + re.escape(name) + r':\s*(\S+)', result.stdout + result.stderr, re.M)
+    if not match:
+        raise SystemExit(f'{serial}: fastboot did not report {name}')
+    return match.group(1)
+
 def boot(path):
-    result = subprocess.run(['fastboot', '-s', serial, 'getvar', 'current-slot'],
-                            capture_output=True, text=True, check=True, timeout=10)
-    selected = re.search(r'^current-slot:\s*([ab])\s*$', result.stdout + result.stderr, re.M)
-    if selected is None:
-        raise SystemExit(f'{serial}: fastboot did not report an A/B slot')
-    # Give each RAM boot a fresh retry budget on the selected slot.
-    subprocess.run(['fastboot', '-s', serial, 'set_active', selected[1]], check=True, timeout=15)
+    global slot_fix_used
+    selected = fastboot_getvar('current-slot')
+    if selected != 'a':
+        # This device must stay on slot a; never touch or activate slot b.
+        raise SystemExit(f'{serial}: current-slot is {selected!r}; refusing to boot or change the slot (only slot a is allowed)')
+    if fastboot_getvar('slot-unbootable:a') != 'no':
+        raise SystemExit(f'{serial}: slot a is marked unbootable')
+    retry = fastboot_getvar('slot-retry-count:a')
+    if not retry.isdigit():
+        raise SystemExit(f'{serial}: invalid slot-retry-count:a {retry!r}')
+    # Give a low retry budget one chance to recover, but never more than once per run.
+    if int(retry) <= 4 and not slot_fix_used:
+        subprocess.run(['fastboot', '-s', serial, 'set_active', 'a'], check=True, timeout=15)
+        slot_fix_used = True
     try:
         subprocess.run(['fastboot', '-s', serial, 'boot', str(path)], check=True, timeout=120)
     except subprocess.TimeoutExpired:
@@ -109,9 +126,12 @@ if os.environ.get('ADDON'):
         if source.read(8) != b'NGPUADD2':
             sys.exit('ADDON must name a runtime addon')
     repack += ['--payload-file', str(addon) + '=EFI/UniXNU/Payloads/kernel.macho.gpuaddon']
+blocked_kernel_args = {'autoreset', 'diag-export', 'build-tag',
+                       'data-reset', 'data-persist', 'log-reserve', 'ufs-part'}
 for value in shlex.split(os.environ.get('EXTRA_KERNEL_ARGS', '')):
-    if value.split('=', 1)[0] in ('autoreset', 'diag-export', 'build-tag'):
-        sys.exit('EXTRA_KERNEL_ARGS uses diagnostics; the runner owns deadlines and the boot tag')
+    key = value.split('=', 1)[0]
+    if key in blocked_kernel_args:
+        sys.exit(f'EXTRA_KERNEL_ARGS may not set {key}; the runner forbids data-reset/persistence-layout and diagnostic overrides')
     repack += ['--kernel-arg', value]
 subprocess.run(repack, check=True)
 wait_fastboot(30)
