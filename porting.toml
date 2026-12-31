@@ -1102,6 +1102,12 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-keyboard-cover-host.py && python3 scripts/check-keyboard-service-host.py"
 result = "The shared archive builder retained the keyboard cover components. Host checks passed for 8189 macOS and 5200 iPadOS keyboard HID cases, plus 123 keyboard service cases."
 
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "fce39e4f40de622d16bc044e876254b6214143f3"
+result = "Added display/ShengDpu9Sched.h to the build-gop-legacy-display-27.py source list; keyboard behavior unchanged."
+
 [[area]]
 id = "gpu"
 status = "implemented"
@@ -1682,6 +1688,12 @@ reference = "scripts/check-sheng-dp-host.py"
 revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py"
 result = "The external timing query preserved the live request. Repeated family queue clears kept the CTL_1 slot pinned until confirmation or a completed stop. Both C and C++ DisplayPort core tests passed 302 checks each and the pipe suite passed 2054. External output and mirroring still need device testing."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/build-gop-legacy-display-27.py"
+revision = "fce39e4f40de622d16bc044e876254b6214143f3"
+result = "Added display/ShengDpu9Sched.h to the build-gop-legacy-display-27.py source list; USB behavior unchanged."
 
 [[area]]
 id = "network"
