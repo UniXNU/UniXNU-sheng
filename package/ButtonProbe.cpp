@@ -25,6 +25,8 @@ extern "C" {
 extern "C" void native_aks_query_keybag_state(bool *, bool *, uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" int native_aks_keybag_locked_fast(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 #endif
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -148,6 +150,20 @@ uint32_t pressed() {
     return mask;
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// native_legacy_panel_off only tracks the compositor's latest blank intent. After WindowServer disables the display,
+// lock-screen UI swaps can still be submitted and clear it back to 0 while the panel stays dark, so a power press
+// would be mistaken for a locked-with-panel-on press, swallowed, and turned into another sleepSystem(). Check the
+// live backlight BL_EN gate too, and only when BL_EN gating is enabled: the 0% slider remains enabled at a dim DBV,
+// so mask 0 means display-off/sleep (or lid closed), not brightness zero.
+bool displayAlreadyDark() {
+    if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return true;
+    if (&native_backlight_bl_en && __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE) != 0u &&
+        __atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE) == 0u) return true;
+    return false;
+}
+#endif
+
 bool setup() {
     gArb.ee = 0;
     if (!mapWindow(gCore, kCore, 0x3000) || !mapWindow(gCnfg, kCnfg, 0x4000) || !mapWindow(gIntr, kIntr, 0x1000) || !mapWindow(gPdc, kPdc, 0x2000)) {
@@ -202,6 +218,7 @@ void buttonsThread(void *, wait_result_t) {
     // the power key wakes the display.
     bool physicalPowerDown = false;
     bool lockScreenPowerSleep = false;
+    bool powerKeyWakesDisplay = false;
 #endif
     for (;;) {
         uint32_t mask = pressed();
@@ -221,24 +238,33 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
             lockScreenPowerSleep = false;
+            powerKeyWakesDisplay = false;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!swallow) {
             if (physicalPowerPressed) {
-                const bool panelOff = &native_legacy_panel_off &&
-                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
-                if (!panelOff) {
+                const bool sleepingSystem = &sheng_system_sleeping &&
+                    __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+                if (displayAlreadyDark() || sleepingSystem) {
+                    // The panel is already off, or the system is entering/inside sleep: this press must wake
+                    // the display/system, never enter another sleepSystem() transition.
+                    powerKeyWakesDisplay = true;
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
+                } else {
                     bool locked = false;
                     if (&native_aks_keybag_locked_fast) locked = native_aks_keybag_locked_fast() != 0;
                     else if (&native_aks_query_keybag_state) native_aks_query_keybag_state(nullptr, &locked, nullptr, nullptr);
                     if (locked) lockScreenPowerSleep = true;
                 }
             }
-            if (lockScreenPowerSleep) mask &= ~kReportPower;
-            if (physicalPowerReleased && lockScreenPowerSleep) {
-                lockScreenPowerSleep = false;
-                if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+            if (lockScreenPowerSleep || powerKeyWakesDisplay) mask &= ~kReportPower;
+            if (physicalPowerReleased) {
+                if (lockScreenPowerSleep) {
+                    lockScreenPowerSleep = false;
+                    if (IOPMrootDomain *root = IOService::getPMRootDomain()) (void)root->sleepSystem();
+                }
+                powerKeyWakesDisplay = false;
             }
         }
         const uint64_t nowAbs = mach_absolute_time();
