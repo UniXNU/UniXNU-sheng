@@ -747,6 +747,13 @@ revision = "b9dd283e650695ecda97f3a9ae8e56993ca423b9"
 command = "python3 scripts/check-sheng-dpu9-frontend-host.py && python3 scripts/check-dpu9-backend-host.py"
 result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. The staged backend matched full register programming through desktop rotation, split cursor crops and NV12/P010 movement, including a three-slot video case. With linear RGB and DP idle, 240 combined updates took 960 mock writes versus 19920 for forced full programming. The unmodified GOP header also passed the compatibility tests. Device retest pending."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/display/ShengDpu9VideoCrop.h"
+revision = "46d0a7531e0aee04d618d9c530a4ad5cd2f89fc0"
+command = "python3 scripts/check-sheng-dpu9-frontend-host.py --gop ../UniXNU/drivers/GopFramebuffer --kit ../UniXNU-sm8550-common/kits/Sm8550Platform"
+result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. In 400000 random crops every trimmed crop was even, not empty, inside the requested crop and within 4x enlargement. NV12 and P010 planes with odd edges were accepted with the destination unchanged, RGB crops stayed as requested, and a 1385x858 crop crossed the panel seam on whole chroma samples. Both display objects compile for the 26C5035r arm64e kernel. The same change ran on a 12 GiB tablet in a build that also held other display and driver changes: a video window partly off screen showed 1841 trimmed frames in two 30 second runs with none refused, no display errors, no visible line at the edge and no visible softening. This branch alone has not run on hardware."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -2919,6 +2926,13 @@ reference = "scripts/check-dpu9-video-diag-host.py"
 revision = "611012b11eaf63c5c9631144757cf74af945e759"
 command = "python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
 result = "Verified the motion and video rows with absent counters, ordered values, maximum values and the report length guard. Plane and video store parsing passed. All 183 IOLog calls used literal formats. Motion counts successful submissions. Panel confirmation still uses the layer latch counters."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-plane-diag-host.py"
+revision = "46d0a7531e0aee04d618d9c530a4ad5cd2f89fc0"
+command = "python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
+result = "The planes why row of kern.unixnu_disp_diag passed with an absent provider, ordered values, maximum values and the report length guard. All 183 IOLog calls used literal formats."
 
 [[area]]
 id = "arm64e-os"

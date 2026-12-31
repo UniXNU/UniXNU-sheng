@@ -1363,6 +1363,7 @@ extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import))
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_plane_stats[28] __attribute__((weak_import));
+extern volatile uint32_t sheng_plane_why_v1[19] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_video_store[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
@@ -1483,6 +1484,15 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_proposals, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
            p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20]);
     DD_PUT(f_effective, p[21], p[22], p[23], p[24], p[26], p[25] & 15u, (p[25] >> 4) & 15u, (p[25] >> 8) & 15u);
+  }
+  if (&sheng_plane_why_v1) {
+    static const char f_why[] BL_DC_STR =
+      "[planes why] v=1 other=%u planes=%u memory=%u transfer=%u seed=%u crop=%u matrix=%u layout=%u src=%u/%u/%u/%u dst=%u/%u fmt=%08x bits=%x attr=%08x ok_at=%u trim=%u\n";
+    uint32_t w[19];
+    for (unsigned i = 0; i < 19; ++i)
+      w[i] = __atomic_load_n(&sheng_plane_why_v1[i], __ATOMIC_ACQUIRE);
+    DD_PUT(f_why, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13],
+           w[14], w[15], w[16], w[17], w[18]);
   }
   if (&native_legacy_swapstat) {
     static const char f_sw[] BL_DC_STR =

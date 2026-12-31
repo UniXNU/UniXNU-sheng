@@ -144,6 +144,126 @@
     assert(panel.latchRequest == &clone);
     tick();
     assert(native_legacy_plane_stats[25] == 0x6f3 && native_legacy_plane_stats[26] == distinct);
+    // An odd 4:2:0 crop is shown one source pixel smaller at each odd edge, in the same place on the panel.
+    {
+        namespace why = sheng_video_why;
+        images[2] = &right;
+        struct Case { uint32_t src[4], want[4]; };
+        const Case cases[] = {
+            {{0, 2, 511, 250}, {0, 2, 510, 250}}, {{0, 2, 512, 249}, {0, 2, 512, 248}},
+            {{1, 2, 510, 250}, {2, 2, 508, 250}}, {{0, 3, 512, 250}, {0, 4, 512, 248}},
+            {{1, 3, 511, 253}, {2, 4, 510, 252}},
+        };
+        uint32_t kept[2][4];
+        memcpy(kept, crop[1], sizeof(kept));
+        auto shows = [&](unsigned l, const uint32_t (&want)[4]) {
+            const Geometry g = {want[0], want[1], want[2], want[3], dst[l][0], dst[l][1], dst[l][2], dst[l][3]};
+            return gB.lastDryLayers[l].geom == g && slots.curLayerState[l].geom == g;
+        };
+        for (const Case &c : cases) {
+            memcpy(crop[1], c.src, sizeof(c.src));
+            const uint32_t ok = native_legacy_plane_stats[8], bad = native_legacy_plane_stats[9];
+            const uint32_t trims = sheng_plane_why_v1[why::Trimmed], refused = sheng_plane_why_v1[why::Crop];
+            nv.calls = 0;
+            nv.stored = 0;
+            auto odd = frame(15);
+            submit(odd);
+            tick();
+            assert(!panel.latchRequest && shows(1, c.want));
+            assert(gB.lastDryLayers[1].video.enabled() && gB.lastDryLayers[1].geom.scaled());
+            // Written back rows are exactly the rows the display fetches.
+            assert(nv.first == 512 * c.want[1] && nv.last == 512 * (256 + (c.want[1] + c.want[3]) / 2));
+            assert(nv.stored == 512 * (c.want[3] + c.want[3] / 2));
+            assert(native_legacy_plane_stats[8] == ok + 1 && native_legacy_plane_stats[9] == bad);
+            assert(sheng_plane_why_v1[why::Trimmed] == trims + 1 && sheng_plane_why_v1[why::Crop] == refused);
+        }
+        // The next video frame and a cursor move both keep the cheap update path.
+        const uint32_t trims = sheng_plane_why_v1[why::Trimmed];
+        auto again = frame(15);
+        submit(again);
+        assert(gB.lastFastFlip);
+        tick();
+        ++dst[3][0];
+        auto moved = frame(8);
+        submit(moved);
+        assert(gB.lastFastFlip);
+        tick();
+        assert(shows(1, cases[4].want) && sheng_plane_why_v1[why::Trimmed] == trims + 1);
+        // 10-bit video, and two trimmed planes count as one frame.
+        const uint32_t tenOdd[4] = {0, 1, 511, 255}, tenWant[4] = {0, 2, 510, 254};
+        memcpy(crop[2], tenOdd, sizeof(tenOdd));
+        auto both = frame(15);
+        submit(both);
+        tick();
+        assert(shows(1, cases[4].want) && shows(2, tenWant) && sheng_plane_why_v1[why::Trimmed] == trims + 2);
+        // An RGB plane keeps its odd crop, and a trimmed frame refused for another reason is not counted.
+        memcpy(crop[1], kept, sizeof(kept));
+        uint32_t &width = crop[0][2], &shown = dst[0][2];
+        width = shown = 1023;
+        auto rgbOdd = frame(15);
+        submit(rgbOdd);
+        tick();
+        assert(gB.lastDryLayers[0].geom.sw == 1023 && sheng_plane_why_v1[why::Trimmed] == trims + 2);
+        width = shown = 1024;
+        crop[1][2] = 511;
+        left.planes = 1;
+        auto other = frame(15);
+        assert(!panel.validateSwapMultiLayer(&other));
+        assert(sheng_plane_why_v1[why::Trimmed] == trims + 2 && sheng_plane_why_v1[why::SrcW] == 511);
+        left.planes = 2;
+        // A queue head taken without validation goes through the same rule.
+        auto adopted = frame(15);
+        assert(panel.kickOnceMultiLayer(&adopted) && panel.latchRequest == &adopted);
+        tick();
+        assert(!panel.latchRequest && slots.curLayerState[1].geom.sw == 510);
+        crop[1][2] = 512;
+        auto restored = frame(15);
+        submit(restored);
+        tick();
+    }
+    // Each refusal of a video plane names the check that failed. Nothing else about it changes.
+    {
+        namespace why = sheng_video_why;
+        images[2] = &right;
+        const uint32_t okBefore = native_legacy_plane_stats[8];
+        auto refuse = [&](unsigned reason, unsigned layer) {
+            uint32_t before[why::Words];
+            for (unsigned i = 0; i < why::Words; ++i) before[i] = sheng_plane_why_v1[i];
+            const uint32_t rejected = native_legacy_plane_stats[9], code = native_legacy_plane_stats[17];
+            auto r = frame(15);
+            assert(!panel.validateSwapMultiLayer(&r));
+            assert(native_legacy_plane_stats[9] == rejected + 1 && native_legacy_plane_stats[17] == code + 1);
+            for (unsigned i = 0; i < why::Reasons; ++i)
+                assert(sheng_plane_why_v1[i] == before[i] + (i == reason));
+            assert(sheng_plane_why_v1[why::SrcX] == crop[layer][0] && sheng_plane_why_v1[why::SrcY] == crop[layer][1]);
+            assert(sheng_plane_why_v1[why::SrcW] == crop[layer][2] && sheng_plane_why_v1[why::SrcH] == crop[layer][3]);
+            assert(sheng_plane_why_v1[why::DstW] == dst[layer][2] && sheng_plane_why_v1[why::DstH] == dst[layer][3]);
+            assert(sheng_plane_why_v1[why::Format] == static_cast<FakeSurface *>(images[layer])->fmt);
+            assert(sheng_plane_why_v1[why::AcceptedAt] == okBefore);
+        };
+        // Still refused when trimming would leave nothing or need more than 4x.
+        crop[1][2] = 3; dst[1][2] = 12; refuse(why::Crop, 1); crop[1][2] = dst[1][2] = 512;
+        crop[2][3] = 1; dst[2][3] = 4; refuse(why::Crop, 2); crop[2][3] = dst[2][3] = 256;
+        left.planes = 1; refuse(why::Planes, 1); left.planes = 2;
+        const uint64_t alloc = left.alloc;
+        left.alloc = nv.len + 1; refuse(why::Memory, 1);
+        left.alloc = 512; refuse(why::Layout, 1); left.alloc = alloc;
+        assert(sheng_plane_why_v1[why::LayoutBits]);
+        OSString odd("P22"), custom("Custom");
+        videoMatrix = &odd; refuse(why::Matrix, 1);
+        const uint32_t hash = sheng_plane_why_v1[why::AttrHash];
+        assert(hash); videoMatrix = nullptr;
+        videoTransfer = &custom; refuse(why::Transfer, 1); videoTransfer = nullptr;
+        assert(sheng_plane_why_v1[why::AttrHash] && sheng_plane_why_v1[why::AttrHash] != hash);
+        videoSeeds[1] = 7; refuse(why::Seed, 1); videoSeeds[1] = 0;
+        uint32_t before[why::Words];
+        for (unsigned i = 0; i < why::Words; ++i) before[i] = sheng_plane_why_v1[i];
+        auto fine = frame(15);
+        submit(fine);
+        tick();
+        assert(native_legacy_plane_stats[8] == okBefore + 1);
+        for (unsigned i = 0; i < why::Words; ++i) assert(sheng_plane_why_v1[i] == before[i]);
+    }
     for (auto &slot : slots.slots) if (slot.memory) slot.memory->complete();
     gDpuBackendOps = &v2Ops;
     std::puts("PASS sheng desktop + NV12 + P010 + cursor, store rejection, cursor move and split wake");

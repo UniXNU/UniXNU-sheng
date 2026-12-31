@@ -16,6 +16,7 @@ static void IOLockFree(IOLock *lock) { assert(lock == &locks[0] && !lock->held);
 static void IOLockLock(IOLock *lock) { assert(lock && !lock->held); lock->held = true; }
 static void IOLockUnlock(IOLock *lock) { assert(lock && lock->held); lock->held = false; }
 #include "../ShengDpu9Backend.cpp"
+#include "../display/ShengDpu9VideoCrop.h"
 
 static bool gHostDpActive = false;
 extern "C" bool sheng_dp_dpu_is_active(void) { return gHostDpActive; }
@@ -742,6 +743,23 @@ int main() {
     gDpu9.lastPlan = savedPlan;
     rejectExtent(clipped);
     std::puts("PASS: 3840/5120/5760 NV12 per-pipe fetch limits, seams, taps and reused plans");
+    // A 1385x858 crop refused on a tablet, as the frontend now trims it. Each half starts on a whole
+    // chroma sample and stays inside the crop. The odd original remains invalid here.
+    for (auto x : {0u, 581u, 1164u}) {
+        auto v = vid;
+        v.geom = {0, 0, 1385, 858, x, 101, 1884, 1170};
+        rejectExtent(v);
+        assert(sheng_video_crop::trim(v.geom) && v.geom.sw == 1384u);
+        assert(ops->canScanout(ops->context, &v, 1u));
+        sm8550_dpu9::rm::Plan plan{};
+        assert(validateAndPlan(gDpu9, &v, 1u, PlanMode::Submit, plan) && plan.count == 2u);
+        for (unsigned i = 0; i < plan.count; ++i) {
+            const auto f = qseedHorizontal(plan.items[i], v);
+            assert(!((f.srcX | f.srcW) & 1u) && f.srcW && f.srcX + f.srcW <= 1384u);
+            assert(f.reqW <= sm8550_dpu9::kMaxSsppLineWidth);
+        }
+    }
+    std::puts("PASS: trimmed 1385x858 video crosses the panel seam on whole chroma samples");
     assert(ops->canScanout(ops->context, &vid, 1u));
     assert(ops->present(ops->context, &vid, 1u, false, &hint));
     assert(gDpu9.fullPrograms == 2u);
