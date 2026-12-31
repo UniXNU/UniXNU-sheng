@@ -743,6 +743,23 @@ for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBackli
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
     board_objects.append(board_dir / (stem + '.late.o'))
+if MACOS:
+    cdsp_dir = KITS / 'BaldurCdsp'
+    ane_dir = KITS / 'BaldurANE'
+    cdsp_inc = ('-I', str(cdsp_dir), '-I', str(KITS))
+    for stem in ('BaldurCdspProto', 'BaldurCdspMmu'):
+        compile_c(cdsp_dir / (stem + '.c'), board_dir / (stem + '.o'), extra=('-Oz',) + cdsp_inc)
+        board_objects.append(board_dir / (stem + '.o'))
+    compile_cpp(cdsp_dir / 'BaldurCdspPas.cpp', board_dir / 'BaldurCdspPas.o', extra=('-Oz',) + cdsp_inc)
+    board_objects.append(board_dir / 'BaldurCdspPas.o')
+    for src_dir, stem, extra in [
+        (cdsp_dir, 'BaldurCdspService', cdsp_inc),
+        (ane_dir, 'BaldurVirtAne', ('-Oz', '-I', str(ane_dir))),
+    ]:
+        compile_cpp(src_dir / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
+             board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
+        board_objects.append(board_dir / (stem + '.late.o'))
 if USE_NATIVE_IOA2_AUDIO:
     IOA2_OUT = board_dir / 'native-ioa2-audio'
     IOA2_OUT.mkdir(parents=True, exist_ok=True)
@@ -1277,6 +1294,12 @@ if MACOS:
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
                 KITS / 'ShengExternalDisplay.cpp',
+                KITS / 'BaldurCdsp/ShengCdspPlatform.h', KITS / 'BaldurCdsp/BaldurCdsp.h', KITS / 'BaldurCdsp/BaldurCdspAbi.h',
+                KITS / 'BaldurCdsp/BaldurCdspMmu.h', KITS / 'BaldurCdsp/BaldurCdspMmu.c',
+                KITS / 'BaldurCdsp/BaldurCdspProto.h', KITS / 'BaldurCdsp/BaldurCdspProto.c',
+                KITS / 'BaldurCdsp/QcomFastrpcListener.h', KITS / 'BaldurCdsp/BaldurCdspPas.cpp',
+                KITS / 'BaldurCdsp/BaldurCdspService.cpp',
+                KITS / 'BaldurANE/BaldurVirtAne.h', KITS / 'BaldurANE/BaldurVirtAne.cpp',
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:
         sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
