@@ -151,6 +151,7 @@ int armcpu_sleep_register(const struct armcpu_sleep_board *) { return 0; }
 int armcpu_sleep_register_deep(int (*)(void), void (*)(void)) { return 0; }
 int armcpu_sleep_psci_control(int, uint32_t) { return 0; }
 int sheng_buttons_sleep_check(void) { return gPowerKeyPressed ? 1 : 0; }
+int native_ufs_ah8_control(int, int) { return 0; }
 void sheng_audio_sleep_quiesce(void) {}
 void sheng_bt_sleep_quiesce(void) {}
 void sheng_gpu_sleep_quiesce(void) {}
@@ -164,6 +165,7 @@ extern uint32_t gStrongFakeWakeGen;
 void sheng_display_standby_wake_async(void) { ++gStrongFakeWakeGen; gOrder.push_back("standby_wake"); }
 void sheng_backlight_reconcile_wake(uint32_t wake_gen) { ++gBacklightReconcileCalls; gBacklightLastGen = wake_gen; }
 void sheng_keyboard_blank_changed(void) { ++gKbReconcileCalls; }
+void sheng_keyboard_sleep_quiesce(void) {}
 void boot_reset_watchdog_ping(void) {}
 int boot_reset_watchdog_sleep_suspend(void) { return 0; }
 void boot_reset_watchdog_sleep_resume(void) {}

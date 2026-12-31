@@ -155,7 +155,9 @@ struct Keyboard {
     volatile uint32_t capsWanted, capsRequests;
     volatile uint32_t backlightWanted, backlightRequests;
     volatile uint32_t micLedRequests, blankRequests;
+    volatile uint32_t sleepSeq, sleepAcked;
     // Thread state.
+    bool quiesced;
     uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen;
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
@@ -302,7 +304,7 @@ bool setupRails() {
     if (!qcom_pmgr_vrm_vote) return fail(2, -12);
     const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};
     for (unsigned i = 0; i < 2; ++i) {
-        if (qcom_pmgr_vrm_vote(rails[i].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */, rails[i].millivolts, 7u, 1, 0) != 0) {
+        if (qcom_pmgr_vrm_vote(rails[i].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */, rails[i].millivolts, 7u, 1, 1) != 0) {
             return fail(2, 0x100 + (int32_t)i);
         }
     }
@@ -1028,6 +1030,34 @@ void serve() {
     kb->hallPoll = nowMs() + kHallPollMs;
     kb->service.keepalive = nowMs() + KeyboardService::keepaliveMs;
     for (;;) {
+        const uint32_t sleepSeq = __atomic_load_n(&kb->sleepSeq, __ATOMIC_ACQUIRE);
+        if (!kb->quiesced && __atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE) != sleepSeq) {
+            kb->quiesced = true;
+            releaseInputs();
+            endRound("sleep");
+            setOutput(PinSleep, false);
+            __atomic_store_n(&kb->sleepAcked, sleepSeq, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (kb->quiesced) {
+            const bool sleeping = &sheng_system_sleeping &&
+                                  __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+            if (sleeping) {
+                assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(1000));
+                const bool stillSleeping = &sheng_system_sleeping &&
+                                           __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+                if (stillSleeping) thread_block(THREAD_CONTINUE_NULL);
+                else clear_wait(current_thread(), THREAD_AWAKENED);
+                continue;
+            }
+            kb->quiesced = false;
+            kb->service.recovering = true;
+            kb->service.recoveryTries = 0;
+            kb->service.recoveryDue = nowMs();
+            kb->service.retryDue = 0;
+            kb->hallPending = true;
+            kb->hallDue = nowMs();
+        }
         const uint32_t hall = __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE);
         if (hall != kb->hallSeen) {
             kb->hallSeen = hall;
@@ -1203,6 +1233,19 @@ void keyboardThread(void *, wait_result_t) {
     serve();
 }
 }  // namespace
+
+extern "C" void sheng_keyboard_sleep_quiesce(void) {
+    Keyboard *kb = gKb;
+    if (!kb) return;
+    const uint32_t seq = __atomic_add_fetch(&kb->sleepSeq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup((event_t)&gWake);
+    for (unsigned i = 0; i < 100u; ++i) {
+        if (__atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE) == seq) return;
+        IOSleep(5);
+    }
+    IOLog("sheng keyboard: sleep quiesce timed out (seq %u acked %u)\n", seq,
+          __atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE));
+}
 
 extern "C" void sheng_keyboard_blank_changed(void) {
     if (!gKb) return;

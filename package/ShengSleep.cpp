@@ -57,6 +57,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_im
 extern "C" void sheng_display_standby_wake_async(void) __attribute__((weak_import));      // ShengDisplayStandby.cpp
 extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) __attribute__((weak_import)); // AppleARMBacklight.cpp
 extern "C" void sheng_keyboard_blank_changed(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
+extern "C" void sheng_keyboard_sleep_quiesce(void) __attribute__((weak_import));                 // KeyboardProbe.cpp
 extern "C" void sheng_dp_sleep_quiesce(void) __attribute__((weak_import));                // ShengDp.cpp
 extern "C" void sheng_dp_sleep_wake(void) __attribute__((weak_import));                   // ShengDp.cpp
 // Forward-declare hidden weak defaults defined at bottom of this file (after sleepWake()) so
@@ -255,6 +256,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
         if (sheng_wifi_sleep_radio) sheng_wifi_sleep_radio(1);
         if (sheng_dp_sleep_quiesce) sheng_dp_sleep_quiesce();
         sheng_display_standby_sleep_quiesce_gen(sleepGen);
+        if (sheng_keyboard_sleep_quiesce) sheng_keyboard_sleep_quiesce();
         if (qcom_pmgr_sleep_prepare) qcom_pmgr_sleep_prepare(gLidClosedAtSleep);
         const bool wakeOnLid = sheng_power_bit_enabled(SHENG_PM_BIT_WAKE_ON_CLAMSHELL);
         sheng_sleep_stats[6] = sheng_sleep_stats[6] + 1;
