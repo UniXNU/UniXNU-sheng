@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 /*
  * Lenovo Legion Tab Y700 Gen 5 (TB323FU / baldur, SM8850P / Kaanapali)
+ * sheng adaptation (SM8550, Hexagon v73)
  * Virtual Apple Neural Engine IOKit device ("AppleVirtIONeuralEngineDevice")
  * bridging stock macOS 27.3 AppleNeuralEngine.framework (_ANEVirtualClient)
- * to userspace baldur-aned -> Hexagon HTP v81 NPU / Adreno 840 Metal fallback.
+ * to native-aned (legacy baldur-aned) for userspace dispatch.
  *
- * Opt-in via boot-arg `baldur-ane=1` or `sysctl -w hw.baldur_ane_enable=1`.
+ * Opt in with native-ane=1 or hw.native_ane_enable=1. The legacy boot
+ * argument baldur-ane is used only when native-ane is absent.
  * Deferred MetaClass constructor (__GLOBAL__sub_I_BaldurVirtAne.cpp); zero
  * allocations or threads when disabled; rejects WindowServer synchronous calls.
  */
