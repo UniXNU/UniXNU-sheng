@@ -747,6 +747,13 @@ revision = "b9dd283e650695ecda97f3a9ae8e56993ca423b9"
 command = "python3 scripts/check-sheng-dpu9-frontend-host.py && python3 scripts/check-dpu9-backend-host.py"
 result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. The staged backend matched full register programming through desktop rotation, split cursor crops and NV12/P010 movement, including a three-slot video case. With linear RGB and DP idle, 240 combined updates took 960 mock writes versus 19920 for forced full programming. The unmodified GOP header also passed the compatibility tests. Device retest pending."
 
+[[area.evidence]]
+kind = "host"
+reference = "package/display/ShengDpu9Sched.inc"
+revision = "fce39e4f40de622d16bc044e876254b6214143f3"
+command = "python3 scripts/check-sheng-dpu9-frontend-host.py --gop ../UniXNU/drivers/GopFramebuffer --kit ../UniXNU-sm8550-common/kits/Sm8550Platform && python3 scripts/check-display-standby-host.py"
+result = "ASan and UBSan passed against GopFramebuffer 9c23b508 and SM8550 e595ea04. Ten simulated seconds with cursor moves at 120 Hz latched 600 of 600 content swaps at 60 Hz and 1200 of 1200 at 120 Hz. The longest wait was 16.7 ms and no cursor position went backward. The cases also cover hide and show order, timed swaps, a swap canceled before its first register write, a full queue and dpu-sched=0. Both display objects compile for the 26C5035r arm64e kernel. The same scheduler ran on a 12 GiB tablet in a build that also held other display and driver changes: with picture in picture and a second video playing, content kept moving while the pointer moved, with no display errors. This branch alone has not run on hardware."
+
 [[area]]
 id = "input"
 status = "implemented"
@@ -2919,6 +2926,13 @@ reference = "scripts/check-dpu9-video-diag-host.py"
 revision = "611012b11eaf63c5c9631144757cf74af945e759"
 command = "python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
 result = "Verified the motion and video rows with absent counters, ordered values, maximum values and the report length guard. Plane and video store parsing passed. All 183 IOLog calls used literal formats. Motion counts successful submissions. Panel confirmation still uses the layer latch counters."
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-swap-diag-host.py"
+revision = "fce39e4f40de622d16bc044e876254b6214143f3"
+command = "python3 scripts/check-swap-diag-host.py --unixnu ../UniXNU && python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
+result = "The swap front, dpu, sched and class rows of kern.unixnu_swap_diag passed with absent, zero, maximum and mixed providers, short buffers and two concurrent readers. The generated storage defaults report available=0. All 183 IOLog calls used literal formats."
 
 [[area]]
 id = "arm64e-os"
