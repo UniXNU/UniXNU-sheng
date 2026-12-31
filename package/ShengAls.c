@@ -202,6 +202,25 @@ static void send_cct_enable(void)
     native_als_cct_stats[0] = 4;
 }
 
+void sheng_als_sleep_quiesce(int sleeping)
+{
+    if (!gAls.mode || !gAls.svc_up) return;
+    if (sleeping) {
+        uint8_t pb[128];
+        if (gAls.sensor_enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gAls.als_suid);
+            if (n && send_pb(pb, n) == 0) gAls.sensor_enabled = 0;
+        }
+        if (gAls.cct_sensor_enabled) {
+            const size_t n = qsh_pb_encode_client_disable(pb, sizeof pb, gAls.cct_suid);
+            if (n && send_pb(pb, n) == 0) gAls.cct_sensor_enabled = 0;
+        }
+    } else {
+        if (gAls.has_suid) send_enable();
+        if (gAls.has_cct_suid) send_cct_enable();
+    }
+}
+
 /* Keep the sensor stream alive under APSS NO_WAKEUP delivery when the panel turns off so
  * ALS resumes immediately on wake without a separate ADSP-thread timer or polling loop. */
 
