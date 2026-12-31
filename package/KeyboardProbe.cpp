@@ -101,8 +101,8 @@ namespace {
 // __TEXT (libkern/os/log.c resolve_dso), and a format placed in __DATA_CONST reached the message buffer alone, so `log show` had no
 // line of this driver (scripts/check-log-formats.py).
 
-constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;
-constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;
+constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL;
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
 // gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.
 constexpr uint32_t kVote = 0x52010, kVoteBits = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5);
 constexpr uint32_t kHalts[] = {0x233d4, 0x233d0, 0x233cc, 0x23004, 0x1e13c};
@@ -155,7 +155,9 @@ struct Keyboard {
     volatile uint32_t capsWanted, capsRequests;
     volatile uint32_t backlightWanted, backlightRequests;
     volatile uint32_t micLedRequests, blankRequests;
+    volatile uint32_t sleepSeq, sleepAcked;
     // Thread state.
+    bool quiesced;
     uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen;
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
     bool inputEnabled, lid, tablet, caps, hallPending;
@@ -299,41 +301,12 @@ bool setupPins() {
 
 // The two supplies: one request per register of a rail (mode 7 HPM, voltage in mV, enable), as the RPMh regulator driver sends them.
 bool setupRails() {
-    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
-    if (!copy.bytes) return fail(2, -12);
-    Region db, rsc;
-    if (!mapRegion(kCmdDb, kCmdDbSize, db) || !mapRegion(kRsc, 0x10000, rsc)) return fail(2, -12);
-    for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd32(db.va, i); memcpy(copy.bytes + i, &w, 4);}
+    if (!qcom_pmgr_vrm_vote) return fail(2, -12);
     const struct {const char *name; uint32_t millivolts;} rails[] = {{"ldob12", 1800}, {"ldob13", 3296}};
-    QcomRpmhResource res[2];
-    for (unsigned i = 0; i < 2; ++i) if (qcom_cmd_db_find(copy.bytes, kCmdDbSize, rails[i].name, &res[i])) return fail(2, 0x100 + (int32_t)i);
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
-    AppsSmmuLock tcsOwner;
-    if (!tcsOwner.ready()) return fail(2, -16);
-    auto send = [&](const uint32_t *addresses, const uint32_t *values, unsigned count) {
-        QcomRpmhWrite writes[24];
-        for (unsigned wait = 0; wait < 2500u; ++wait) {
-            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
-            const uint32_t en = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.cmd_enable);
-            if ((st & 1u) && en == 0u) break;
-            IODelay(10);
-        }
-        const unsigned n = qcom_rpmh_active_request(&layout, kTcs, addresses, values, count, writes, 24);
-        for (unsigned i = 0; i < n; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
-        const uint32_t irqBit = 1u << kTcs;
-        for (unsigned wait = 0; wait < 2500u; ++wait) {
-            const uint32_t ist = rd32(rsc.va, kRscTcs + layout.irq_status);
-            const uint32_t st = rd32(rsc.va, kRscTcs + layout.tcs_stride * kTcs + layout.status);
-            if ((ist & irqBit) && (st & 1u)) break;
-            IODelay(10);
-        }
-        const unsigned m = qcom_rpmh_finish(&layout, kTcs, writes, 24);
-        for (unsigned i = 0; i < m; ++i) wr32(rsc.va, kRscTcs + writes[i].offset, writes[i].value);
-    };
     for (unsigned i = 0; i < 2; ++i) {
-        const uint32_t addrs[3] = {res[i].address + 8, res[i].address, res[i].address + 4};
-        const uint32_t vals[3] = {7u, rails[i].millivolts, 1u};
-        send(addrs, vals, 3);
+        if (qcom_pmgr_vrm_vote(rails[i].name, 5u /* SHENG_PMGR_CLIENT_KEYBOARD */, rails[i].millivolts, 7u, 1, 1) != 0) {
+            return fail(2, 0x100 + (int32_t)i);
+        }
     }
     return true;
 }
@@ -911,10 +884,18 @@ bool handleFrame() {
                 bump(16, (int32_t)wn8030_touchpad_report(f.report, touchpad));
                 wn8030_keep_lone_contact = savedLone;
             }
-            bool activeCover = (f.kind != Wn8030Touchpad) || (touchpad[1] != 0);
-            if (!activeCover) {
-                for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
-                    if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
+            bool activeCover = false;
+            if (f.kind == Wn8030Touchpad) {
+                activeCover = touchpad[1] != 0;
+                if (!activeCover) {
+                    for (uint32_t i = 0; i < WN8030_TOUCHPAD_FINGERS; ++i) {
+                        if (touchpad[2 + 6 * i] & 1u) {activeCover = true; break;}
+                    }
+                }
+            } else {
+                // The cover also sends empty keyboard/consumer reports; only a real key or modifier is user activity.
+                for (uint32_t i = 1; i < f.length; ++i) {
+                    if (f.report[i] != 0) {activeCover = true; break;}
                 }
             }
             if (activeCover) {
@@ -1049,6 +1030,47 @@ void serve() {
     kb->hallPoll = nowMs() + kHallPollMs;
     kb->service.keepalive = nowMs() + KeyboardService::keepaliveMs;
     for (;;) {
+        const uint32_t sleepSeq = __atomic_load_n(&kb->sleepSeq, __ATOMIC_ACQUIRE);
+        if (!kb->quiesced && __atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE) != sleepSeq) {
+            kb->quiesced = true;
+            releaseInputs();
+            endRound("sleep");
+            setOutput(PinSleep, false);
+            __atomic_store_n(&kb->sleepAcked, sleepSeq, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (kb->quiesced) {
+            const bool sleeping = &sheng_system_sleeping &&
+                                  __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+            if (sleeping) {
+                // Opening the lid wakes the platform into DarkWake before IOKit clears sheng_system_sleeping.
+                // Report the hall change now so the power manager can promote it to a full wake; the
+                // controller itself is recovered once the system is awake.
+                const uint32_t hall = __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE);
+                if (hall != kb->hallSeen) {
+                    const bool wasLid = kb->lid;
+                    kb->hallSeen = hall;
+                    kb->lid = !level(PinLid);
+                    kb->tablet = !level(PinTablet);
+                    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~0xff) | (int32_t)(hall << 8);
+                    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);
+                    publishLid(kb->lid, kb->lid != wasLid);
+                }
+                assert_wait_deadline((event_t)&gWake, THREAD_UNINT, deadlineMs(1000));
+                const bool stillSleeping = &sheng_system_sleeping &&
+                                           __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+                if (stillSleeping) thread_block(THREAD_CONTINUE_NULL);
+                else clear_wait(current_thread(), THREAD_AWAKENED);
+                continue;
+            }
+            kb->quiesced = false;
+            kb->service.recovering = true;
+            kb->service.recoveryTries = 0;
+            kb->service.recoveryDue = nowMs();
+            kb->service.retryDue = 0;
+            kb->hallPending = true;
+            kb->hallDue = nowMs();
+        }
         const uint32_t hall = __atomic_load_n(&kb->hallIrqs, __ATOMIC_ACQUIRE);
         if (hall != kb->hallSeen) {
             kb->hallSeen = hall;
@@ -1224,6 +1246,19 @@ void keyboardThread(void *, wait_result_t) {
     serve();
 }
 }  // namespace
+
+extern "C" void sheng_keyboard_sleep_quiesce(void) {
+    Keyboard *kb = gKb;
+    if (!kb) return;
+    const uint32_t seq = __atomic_add_fetch(&kb->sleepSeq, 1u, __ATOMIC_ACQ_REL);
+    thread_wakeup((event_t)&gWake);
+    for (unsigned i = 0; i < 100u; ++i) {
+        if (__atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE) == seq) return;
+        IOSleep(5);
+    }
+    IOLog("sheng keyboard: sleep quiesce timed out (seq %u acked %u)\n", seq,
+          __atomic_load_n(&kb->sleepAcked, __ATOMIC_ACQUIRE));
+}
 
 extern "C" void sheng_keyboard_blank_changed(void) {
     if (!gKb) return;

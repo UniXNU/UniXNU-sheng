@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The NT36532E panel's power across sleep (HANDOFF TODO-3.3; kern.unixnu_panel_bias_sleep, default 0). Stages 1A-1D keep the panel's
+// The NT36532E panel's power across sleep (HANDOFF TODO-3.3; kern.unixnu_panel_bias_sleep, default 1). Stages 1A-1D keep the panel's
 // bias on through screen-off so that the TDDI's SRAM and the panel registers survive; with this control the bias goes off once the
 // panel is in SLEEP_IN (1: only for platform sleep, 2: at every screen-off), and the wake brings the panel up from cold as Linux's
 // nt36532e_prepare does: the rails, the reset pulses, the init sequence with the DSC picture parameter set, then ShengDisplayStandby's

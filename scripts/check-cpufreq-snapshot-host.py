@@ -147,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix='cpufreq-snapshot-host-') as temp:
     common = ['-Wall', '-Wextra', '-Werror', '-O1', '-g'] + sanitizers
     run([cc, '-std=c11'] + common + ['-I', str(PACKAGE), '-c', str(c_source), '-o', str(c_object)])
     run([cc, '-std=c11'] + common + ['-I', str(PACKAGE), '-c', str(PACKAGE / 'QcomRpmh.c'), '-o', str(rpmh_object)])
-    run([cxx, '-std=gnu++2b'] + common + ['-Wno-unused-parameter', '-pthread', '-I', str(fake),
+    run([cxx, '-std=gnu++2b'] + common + ['-Wno-unused-parameter', '-pthread', '-Wl,-U,_qcom_pmgr_bcm_batch_kbps', '-I', str(fake),
          '-I', str(PACKAGE), str(FIXTURE), str(c_object), str(rpmh_object), '-o', str(exe)])
 
     scenarios = ('disabled', 'lock-failure', 'mode1', 'mode2', 'mode3', 'no-thread', 'mode4',

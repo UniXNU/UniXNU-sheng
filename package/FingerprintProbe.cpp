@@ -1111,26 +1111,14 @@ void fpCtlRegister() {
     if (rc != 0) IOLog("[fingerprint] kern_ctl register failed: %d\n", rc);
 }
 
+extern "C" uint32_t qcom_pmgr_rpmh_addr(const char *name) __attribute__((weak_import));
+extern "C" int qcom_pmgr_vrm_vote(const char *name, uint32_t client_id, uint32_t mv, uint8_t mode, int enable, int allow_sleep_drop) __attribute__((weak_import));
+
 int hwRailSet(void *ctx, uint32_t mv, uint32_t enable) {
     FpHw *hw = static_cast<FpHw *>(ctx);
-    if (!hw->railFound || !hw->rsc.va) return -1;
-    AppsSmmuLock tcsOwner; // TCS 2 is shared with audio/USB RPMh active requests
-    auto send = [&](uint32_t address, uint32_t value) {
-        QcomRpmhWrite writes[16];
-        const unsigned n = qcom_rpmh_active_request(&hw->layout, 2, &address, &value, 1, writes, 16);
-        for (unsigned i = 0; i < n; ++i) wr32(hw->rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-        IOSleep(2);
-        const unsigned m = qcom_rpmh_finish(&hw->layout, 2, writes, 16);
-        for (unsigned i = 0; i < m; ++i) wr32(hw->rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-    };
-    if (enable) {
-        send(hw->rail.address + 8, SHENG_FP_SUPPLY_MODE);
-        send(hw->rail.address, mv);
-        send(hw->rail.address + 4, 1);
-    } else {
-        send(hw->rail.address + 4, 0);
-    }
-    return 0;
+    if (!hw->railFound || !qcom_pmgr_vrm_vote) return -1;
+    return qcom_pmgr_vrm_vote(SHENG_FP_SUPPLY_NAME, 6u /* SHENG_PMGR_CLIENT_FINGERPRINT */,
+                              mv, SHENG_FP_SUPPLY_MODE, enable != 0u ? 1 : 0, 1);
 }
 
 int hwResetSet(void *ctx, uint32_t high) {
@@ -1160,21 +1148,10 @@ void syncStats() {
 }
 
 bool findRail() {
-    constexpr size_t kDbSize = 0x20000;
-    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kDbSize));
-    if (!db) return false;
-    Region dbw;
-    bool ok = false;
-    if (mapRegion(0x81c60000ULL, kDbSize, dbw)) {
-        for (size_t i = 0; i < kDbSize; i += 4) {
-            const uint32_t w = rd32(dbw.va, (uint32_t)i);
-            memcpy(db + i, &w, 4);
-        }
-        ok = qcom_cmd_db_find(db, kDbSize, SHENG_FP_SUPPLY_NAME, &gFp.rail) == 0;
-    }
-    IOFreeData(db, kDbSize);
-    if (!ok || !mapRegion(0x17a20000ULL, 0x10000, gFp.rsc)) return false;
-    gFp.layout = qcom_rsc_layout(rd32(gFp.rsc.va, 0));
+    if (!qcom_pmgr_rpmh_addr) return false;
+    const uint32_t addr = qcom_pmgr_rpmh_addr(SHENG_FP_SUPPLY_NAME);
+    if (!addr) return false;
+    gFp.rail.address = addr;
     gFp.railFound = true;
     return true;
 }

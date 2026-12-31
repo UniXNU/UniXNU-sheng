@@ -14,9 +14,16 @@ extern "C" void qcom_dwc3_diag(bool);
 extern "C" void qcom_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3.cpp");
 extern "C" volatile uint32_t native_usb_stats[54];
 extern "C" void qcom_dwc3_host_load(int);
+extern "C" int qcom_pmgr_arc_vote_idx(const char *name, uint32_t client_id, uint32_t level_idx, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" int qcom_pmgr_bcm_vote_kbps(const char *name, uint32_t client_id, uint64_t kbps_x, uint64_t kbps_y, uint32_t buswidth, uint32_t *out_vote, int allow_sleep_drop) __attribute__((weak_import));
 static void worker(void *, wait_result_t) {
     IOSleep(3000);
     if (qcom_dwc3_bring_up()) {
+        if (qcom_pmgr_arc_vote_idx) (void)qcom_pmgr_arc_vote_idx("xo.lvl", 3u /* SHENG_PMGR_CLIENT_USB */, 3u, 1);
+        if (qcom_pmgr_bcm_vote_kbps) {
+            uint32_t vote = 0u;
+            (void)qcom_pmgr_bcm_vote_kbps("SN2", 3u /* SHENG_PMGR_CLIENT_USB */, 2500000ULL, 2500000ULL, 16u, &vote, 1);
+        }
         // AppleUSBXDCI has no personality of its own, so nothing has loaded it: its constructors and metaclasses, and those of
         // IOUSBDeviceFamily below it, run on this load.
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI");

@@ -177,8 +177,26 @@ bool gJoinPending;
 uint32_t gConnectionId, gLastCleanedConnectionId;
 uint32_t gVirtualIfState[5];
 volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 disabled, 1 802.11 PS, 2 vendor/max PS, ..., 7 max throughput)
+// Platform sleep: the radio is powered off, but Apple80211 keeps seeing the
+// station as it was so CoreWiFi does not see a WiFi-off transition and schedule
+// a stale auto-join retry. The wake timer clears this and posts a real link-down.
+volatile uint32_t gSleepStatusValid;
+nw_wifi_status gSleepStatus;
+uint32_t gSleepWakeSeq, gWakeFinishSeq;
+bool gSleepRadioOff;
 uint64_t gLastPsScanMs;
 unsigned gScanCursor, gScanning;
+// Mode 4 restarts the Wi-Fi stack asynchronously at wake. CoreWiFi sends
+// power/scan requests as soon as the wake message arrives, before the driver
+// has finished reloading; hold those until WifiProbe signals the loop ready.
+volatile uint32_t gColdStarting;
+bool gDeferredScanPending;
+uint32_t gDeferredScanCount, gDeferredScanSsidLen;
+uint32_t gDeferredScanMhz[SHENG_WIFI_SCAN_FREQUENCIES];
+uint8_t gDeferredScanSsid[32];
+bool gDeferredJoinPending, gDeferredJoinHasBssid;
+uint32_t gDeferredJoinSsidLen, gDeferredJoinKeyLen, gDeferredJoinCipher, gDeferredJoinReqLen;
+uint8_t gDeferredJoinSsid[32], gDeferredJoinBssid[6], gDeferredJoinKey[64];
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
@@ -277,6 +295,10 @@ int drain_disconnect() {
   return wait_teardown();
 }
 void visible_status(nw_wifi_status &st) {
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    st = gSleepStatus;
+    return;
+  }
   nw_wifi_status_get(&st);
   if (gPower && gLinkSuppressed && st.state < NW_STA_AUTH && !nw_wifi_teardown_pending()) gLinkSuppressed = false;
   if (!gPower || gLinkSuppressed) {
@@ -329,6 +351,10 @@ void on_connect_done(int result) {
   }
 }
 void on_link_lost(int reason) {
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    log(6, "wifi-net: link lost during sleep ignored: reason %d", reason);
+    return;
+  }
   log(6, "wifi-net: link lost: reason %d", reason);
   gAssocResult = kAssocFailed;
   post_link_down(true, reason);
@@ -742,7 +768,7 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; const bool next = in[2] != 0; gUserJoin = true; if (__atomic_load_n(&gColdStarting, __ATOMIC_ACQUIRE)) { gPower = next; log(6, "wifi-net: power set %u (cold stack starting)", in[2]); post_event(kEvPowerChanged, nullptr, 0); return 0; } nw_wifi_status raw; nw_wifi_status_get(&raw); if (next == gPower && (!next || raw.state != NW_STA_OFF)) { log(6, "wifi-net: power set %u (unchanged, state %u)", in[2], raw.state); post_event(kEvPowerChanged, nullptr, 0); return 0; } gPower = next; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -773,6 +799,19 @@ int apple80211(bool set, apple80211req &rq) {
         scanType = names->scan_type; sheng_wifi_scan_multiple_target(names, &ssid, &ssidLength);
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
+      if (__atomic_load_n(&gColdStarting, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&gDeferredScanPending, __ATOMIC_ACQUIRE) || frequencies == 0 || frequencies > gDeferredScanCount) {
+          gDeferredScanCount = frequencies;
+          if (frequencies) memcpy(gDeferredScanMhz, mhz, frequencies * sizeof(uint32_t));
+          gDeferredScanSsidLen = ssid && ssidLength && ssidLength <= 32 ? ssidLength : 0;
+          if (gDeferredScanSsidLen) memcpy(gDeferredScanSsid, ssid, gDeferredScanSsidLen);
+        }
+        __atomic_store_n(&gDeferredScanPending, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE); gScanCursor = 0; gResultsShown = 0;
+        __atomic_store_n(&gScanPending.active, 1u, __ATOMIC_RELEASE); gScanPending.success = false;
+        log(6, "wifi-net: scan deferred until cold stack ready");
+        return 0;
+      }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
       if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
@@ -820,6 +859,19 @@ int apple80211(bool set, apple80211req &rq) {
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
+      if (__atomic_load_n(&gColdStarting, __ATOMIC_ACQUIRE)) {
+        gDeferredJoinPending = true;
+        gDeferredJoinSsidLen = a.ssid_length; memcpy(gDeferredJoinSsid, a.ssid, a.ssid_length);
+        gDeferredJoinHasBssid = hasBssid; memcpy(gDeferredJoinBssid, a.bssid, 6);
+        gDeferredJoinKeyLen = a.key_length; if (a.key_length) memcpy(gDeferredJoinKey, a.key, a.key_length);
+        gDeferredJoinCipher = a.key_cipher; gDeferredJoinReqLen = rq.req_len;
+        gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
+        gUserJoin = true; gLinkSuppressed = false;
+        __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+        log(6, "wifi-net: join deferred until cold stack ready (layout %u, ssid length %u, bssid given %d, key length %u cipher %u)",
+            rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher);
+        return 0;
+      }
       // Consult the physical snapshot too: a just-requested disconnect may not
       // have drained yet, even though getters already report the link as down.
       nw_wifi_status current; nw_wifi_status_get(&current);
@@ -1023,34 +1075,234 @@ extern "C" int nw_wifi_m3_request(int enter) __attribute__((weak_import));
 extern "C" int nw_wifi_m3_state(void) __attribute__((weak_import));
 static inline bool wifiM3Available() { return &nw_wifi_m3_request != nullptr && &nw_wifi_m3_state != nullptr; }
 #endif
+extern "C" int sheng_wifi_cold_suspend(void) __attribute__((weak_import));
+extern "C" int sheng_wifi_cold_resume(void) __attribute__((weak_import));
+extern "C" void sheng_wifi_stack_ready(void);
 
-// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 0):
-//   1: turn radio off on will-sleep (explicit link down to BSD/Apple80211, then nw_wifi_power(0)) and back on at wake,
-//      leaving gPower untouched so the wireless daemon rejoins automatically after wake.
+// Wi-Fi across platform sleep (kern.unixnu_wifi_sleep_off, default 4):
+//   1: turn radio off on will-sleep (nw_wifi_power(0)) and back on at wake; Apple80211
+//      keeps the last station snapshot during sleep so CoreWiFi does not see a
+//      WiFi-off transition, and a delayed wake link-down lets the daemon join the
+//      freshly reopened radio.
 //   2: after radio teardown drains, queue MHI M3 (WMI WoW handshake + ath12k_hif_suspend, no firmware reload) and leave
 //      back to M0 before radio on at wake.
-// sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state.
+//   3: keep the radio, interface and association up; the wireless worker runs the WoW suspend/resume (keepalive, hw filter,
+//      WMI WoW enable, MHI M3) like a Mac sleeping with Wi-Fi on. Falls back to mode 1 if the driver rejects suspend.
+//   4: cold power-off: stop the Wi-Fi driver, power down PCIe/WCN rails, then power up and restart the stack at wake.
+// sheng_wifi_sleep_stats: [0] off, [1] on, [2] already_off, [3] now_off, [4] m3_entered, [5] last_m3_state,
+//                         [6] wow_suspended, [7] last_wow_state.
 extern "C" {
-volatile uint32_t sheng_wifi_sleep_off_enabled;
-volatile uint32_t sheng_wifi_sleep_stats[6];
+volatile uint32_t sheng_wifi_sleep_off_enabled = 4;
+volatile uint32_t sheng_wifi_wow_events = 0;
+volatile uint32_t sheng_wifi_wow_features = NW_WIFI_WOW_FEATURES_DEFAULT;
+volatile uint32_t sheng_wifi_sleep_stats[8];
 }
-static bool gSleepRadioOff;
-static bool gSleepM3;
+static bool gSleepM3, gSleepWow, gSleepCold;
+static thread_call_t gSleepWakeCall;
+static void publish_wow_offload_addresses() {
+  uint32_t v4[2] = {};
+  uint8_t v6[16][16] = {};
+  unsigned n4 = 0, n6 = 0;
+  if (gIf) {
+    ifaddr_t *list = nullptr;
+    if (!ifnet_get_address_list_family(gIf, &list, AF_INET) && list) {
+      for (unsigned i = 0; list[i] && n4 < 2; ++i) {
+        struct sockaddr_in a; memset(&a, 0, sizeof a);
+        if (!ifaddr_address(list[i], reinterpret_cast<struct sockaddr *>(&a), sizeof a) && a.sin_family == AF_INET)
+          memcpy(&v4[n4++], &a.sin_addr, sizeof(uint32_t));
+      }
+      ifnet_free_address_list(list);
+    }
+    list = nullptr;
+    if (!ifnet_get_address_list_family(gIf, &list, AF_INET6) && list) {
+      for (unsigned i = 0; list[i] && n6 < 16; ++i) {
+        struct sockaddr_in6 a; memset(&a, 0, sizeof a);
+        if (!ifaddr_address(list[i], reinterpret_cast<struct sockaddr *>(&a), sizeof a) && a.sin6_family == AF_INET6)
+          memcpy(v6[n6++], &a.sin6_addr, 16);
+      }
+      ifnet_free_address_list(list);
+    }
+  }
+  nw_wifi_set_arp_addresses(v4, n4);
+  nw_wifi_set_ipv6_addresses(&v6[0][0], n6);
+  log(6, "wifi-net: wow offload addresses v4 %u v6 %u", n4, n6);
+}
+static void cold_wake_finish() {
+  if (!gPower) { __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE); return; }
+  nw_wifi_status raw; nw_wifi_status_get(&raw);
+  if (__atomic_load_n(&gJoinPending, __ATOMIC_ACQUIRE) || raw.state >= NW_STA_AUTH) {
+    __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+    log(6, "wifi-net: cold stack link down skipped, join in progress");
+    return;
+  }
+  // Same link-down as the mode 1/2 wake path; the cold resume itself has
+  // already taken the firmware reload time, so no extra delay is needed.
+  __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+  log(6, "wifi-net: cold stack link down");
+  disconnect_user();
+  sheng_wifi_wake();
+}
+extern "C" void sheng_wifi_stack_ready(void) {
+  if (__atomic_load_n(&gColdStarting, __ATOMIC_ACQUIRE) != 1u) return;
+  const bool on = gPower;
+  log(6, "wifi-net: cold stack ready, radio %s", on ? "on" : "off");
+  nw_wifi_power(on ? 1 : 0);
+  if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(on ? 1 : 0);
+  bool joinOk = false;
+  if (gDeferredJoinPending && on) {
+    const bool hasKey = gDeferredJoinKeyLen != 0;
+    char pass[65]; memset(pass, 0, sizeof pass); if (hasKey) memcpy(pass, gDeferredJoinKey, gDeferredJoinKeyLen);
+    unsigned keyLength = gDeferredJoinKeyLen;
+    if (hasKey && gDeferredJoinCipher == 6 && gDeferredJoinKeyLen == 32) {
+      static const char hex[] = "0123456789abcdef";
+      for (int i = 0; i < 32; i++) { pass[2 * i] = hex[gDeferredJoinKey[i] >> 4]; pass[2 * i + 1] = hex[gDeferredJoinKey[i] & 15]; }
+      keyLength = 64;
+    }
+    gAssocResult = kAssocPending; gAssocModern = gDeferredJoinReqLen == sizeof(assoc_request27);
+    gUserJoin = true; gLinkSuppressed = false;
+    __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
+    gKeyed = hasKey;
+    log(6, "wifi-net: deferred cold join replay (layout %u, ssid length %u, bssid given %d, key length %u cipher %u)",
+        gDeferredJoinReqLen, gDeferredJoinSsidLen, gDeferredJoinHasBssid ? 1 : 0, gDeferredJoinKeyLen, gDeferredJoinCipher);
+    const int r = nw_wifi_connect(gDeferredJoinSsid, gDeferredJoinSsidLen, gDeferredJoinHasBssid ? gDeferredJoinBssid : nullptr,
+                                  hasKey ? pass : nullptr, hasKey ? keyLength : 0);
+    memset(pass, 0, sizeof pass);
+    log(6, "wifi-net: deferred cold join replay -> %d", r);
+    if (r) {
+      gAssocResult = kAssocFailed;
+      __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE);
+      post_association_result();
+    } else joinOk = true;
+    gDeferredJoinPending = false;
+    gDeferredScanPending = false;
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+  }
+  while (!joinOk && __atomic_exchange_n(&gDeferredScanPending, false, __ATOMIC_ACQ_REL)) {
+    const uint32_t count = gDeferredScanCount, slen = gDeferredScanSsidLen;
+    uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES] = {};
+    if (count) memcpy(mhz, gDeferredScanMhz, count * sizeof(uint32_t));
+    uint8_t ssid[32] = {};
+    if (slen) memcpy(ssid, gDeferredScanSsid, slen);
+    gScanPending.count = count;
+    if (count) memcpy(gScanPending.mhz, mhz, count * sizeof(uint32_t));
+    gScanPending.wildcard = !slen;
+    gScanPending.success = false;
+    __atomic_store_n(&gScanPending.active, 1u, __ATOMIC_RELEASE);
+    const int r = on ? nw_wifi_scan_frequencies(slen ? ssid : nullptr, slen, count ? mhz : nullptr, count) : -ENETDOWN;
+    log(6, "wifi-net: deferred cold scan replay -> %d", r);
+    if (r) {
+      __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+      post_event(kEvScanDone, nullptr, 0);
+    }
+  }
+  __atomic_store_n(&gColdStarting, 0u, __ATOMIC_RELEASE);
+  if (on && !joinOk) cold_wake_finish();
+  sheng_wifi_wake();
+}
+static void sleep_wake_finish(thread_call_param_t, thread_call_param_t) {
+  if (!__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) || gWakeFinishSeq != gSleepWakeSeq) return;
+  __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+  if (!gPower) return;
+  log(6, "wifi-net: sleep wake link down");
+  disconnect_user();
+  sheng_wifi_wake();
+}
 extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sleeping) {
-    const uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
-    if (!level || gSleepRadioOff) return;
-    if (!gPower) { sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1; return; }
+    uint32_t level = __atomic_load_n(&sheng_wifi_sleep_off_enabled, __ATOMIC_ACQUIRE);
+    if (!level || gSleepRadioOff || gSleepWow || gSleepCold) return;
+    if (level == 4u) {
+      const int cold = sheng_wifi_cold_suspend ? sheng_wifi_cold_suspend() : -1;
+      if (cold == 0) {
+        gSleepCold = true;
+        sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
+        sheng_wifi_sleep_stats[3] = 1;
+        // Keep the pre-sleep station visible while CoreWiFi resumes, like the
+        // mode 1/2 path's snapshot; the delayed link-down then triggers auto-join.
+        nw_wifi_status snapshot; nw_wifi_status_get(&snapshot);
+        if (snapshot.state != NW_STA_OFF) {
+          gSleepStatus = snapshot;
+          __atomic_store_n(&gSleepStatusValid, 1u, __ATOMIC_RELEASE);
+        } else {
+          __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+        }
+        gSleepWakeSeq++;
+        if (gCachedScan) thread_call_cancel(gCachedScan);
+        __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+        gScanPending.success = false; gScanCursor = 0; gResultsShown = 0;
+        log(6, "wifi-net: cold suspend complete");
+        return;
+      }
+      if (cold == -3) {
+        log(4, "wifi-net: cold stack teardown did not finish; leaving radio state untouched");
+        return;
+      }
+      log(4, "wifi-net: cold suspend failed (%d), falling back to MHI M3", cold);
+      level = 2u;
+    }
+    if (!gPower) {
+      sheng_wifi_sleep_stats[2] = sheng_wifi_sleep_stats[2] + 1;
+      if (level >= 2u && wifiM3Available()) {
+        nw_wifi_m3_request(1);
+        int state = NW_M3_BUSY;
+        for (unsigned ms = 0; ms < 8000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+          sheng_wifi_wake(); IOSleep(10);
+        }
+        sheng_wifi_sleep_stats[5] = static_cast<uint32_t>(state);
+        if (state == NW_M3_SUSPENDED) {
+          sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
+          gSleepM3 = true;
+          gSleepRadioOff = true;
+          log(6, "wifi-net: link for sleep: M3 (radio already off, m3 %d)", state);
+        }
+      }
+      return;
+    }
+    if (level == 3u && wifiM3Available()) {
+      log(6, "wifi-net: wow suspend request");
+      publish_wow_offload_addresses();
+      const uint32_t events = __atomic_load_n(&sheng_wifi_wow_events, __ATOMIC_ACQUIRE) & NW_WIFI_WOW_EVENT_MASK;
+      nw_wifi_set_wow_events(events);
+      log(6, "wifi-net: wow wake events 0x%x", events);
+      const uint32_t features = __atomic_load_n(&sheng_wifi_wow_features, __ATOMIC_ACQUIRE) & NW_WIFI_WOW_FEATURES_MASK;
+      nw_wifi_set_wow_features(features);
+      log(6, "wifi-net: wow features 0x%x", features);
+      nw_wifi_m3_request(2);
+      int state = NW_M3_BUSY;
+      for (unsigned ms = 0; ms < 20000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+        sheng_wifi_wake(); IOSleep(10);
+      }
+      sheng_wifi_sleep_stats[7] = static_cast<uint32_t>(state);
+      if (state == NW_M3_SUSPENDED || state == NW_M3_BUSY) {
+        gSleepWow = true;
+        if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[6] = sheng_wifi_sleep_stats[6] + 1;
+        log(6, "wifi-net: wow suspended, link kept (state %d)", state);
+        return;
+      }
+      log(4, "wifi-net: wow suspend failed (%d), falling back to radio off", state);
+    }
     log(6, "wifi-net: radio off for sleep");
-    disconnect_user();
+    const uint32_t radioLevel = level == 3u ? 1u : level;
+    nw_wifi_status snapshot;
+    nw_wifi_status_get(&snapshot);
+    if (snapshot.state != NW_STA_OFF) {
+      gSleepStatus = snapshot;
+      __atomic_store_n(&gSleepStatusValid, 1u, __ATOMIC_RELEASE);
+    } else {
+      __atomic_store_n(&gSleepStatusValid, 0u, __ATOMIC_RELEASE);
+    }
+    gSleepWakeSeq++;
+    gSleepRadioOff = true;
+    gSleepM3 = false;
     nw_wifi_power(0);
     if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
     sheng_wifi_wake();
-    gSleepRadioOff = true;
-    gSleepM3 = false;
     sheng_wifi_sleep_stats[0] = sheng_wifi_sleep_stats[0] + 1;
     sheng_wifi_sleep_stats[3] = 1;
-    if (level < 2u || !wifiM3Available()) return;
+    if (radioLevel < 2u || !wifiM3Available()) return;
     for (unsigned ms = 0; ms < 2000 && nw_wifi_teardown_pending(); ms += 10) { sheng_wifi_wake(); IOSleep(10); }
     nw_wifi_m3_request(1);
     int state = NW_M3_BUSY;
@@ -1059,6 +1311,45 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
     if (state == NW_M3_SUSPENDED) sheng_wifi_sleep_stats[4] = sheng_wifi_sleep_stats[4] + 1;
     gSleepM3 = (state == NW_M3_SUSPENDED || state == NW_M3_BUSY);
     log(6, "wifi-net: link for sleep: %s (m3 %d)", gSleepM3 ? "M3" : "on", state);
+    return;
+  }
+  if (gSleepCold) {
+    gSleepCold = false;
+    sheng_wifi_sleep_stats[3] = 0;
+    if (gCachedScan) thread_call_cancel(gCachedScan);
+    __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
+    gScanPending.success = false; gScanCursor = 0; gResultsShown = 0;
+    gDeferredScanPending = false;
+    gDeferredJoinPending = false;
+    __atomic_store_n(&gColdStarting, 1u, __ATOMIC_RELEASE);
+    log(6, "wifi-net: cold resume");
+    const int rc = sheng_wifi_cold_resume ? sheng_wifi_cold_resume() : -1;
+    if (rc != 0) {
+      __atomic_store_n(&gColdStarting, 0u, __ATOMIC_RELEASE);
+      log(4, "wifi-net: cold resume failed (%d)", rc);
+    }
+    return;
+  }
+  if (gSleepWow) {
+    gSleepWow = false;
+    log(6, "wifi-net: wow resume request");
+    nw_wifi_m3_request(3);
+    int state = NW_M3_BUSY;
+    for (unsigned ms = 0; ms < 20000 && (state = nw_wifi_m3_state()) == NW_M3_BUSY; ms += 10) {
+      sheng_wifi_wake(); IOSleep(10);
+    }
+    sheng_wifi_sleep_stats[7] = static_cast<uint32_t>(state);
+    if (state == NW_M3_AWAKE) {
+      log(6, "wifi-net: wow resumed, link kept");
+      return;
+    }
+    log(4, "wifi-net: wow resume failed (%d)", state);
+    if (state != NW_M3_BUSY) {
+      // The worker left MHI awake but the firmware did not confirm WoW wakeup; let the daemon rejoin.
+      gSleepStatusValid = 0;
+      disconnect_user();
+    }
     return;
   }
   if (!gSleepRadioOff) return;
@@ -1083,6 +1374,17 @@ extern "C" void sheng_wifi_sleep_radio(int sleeping) {
   if (sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
   sheng_wifi_wake();
   sheng_wifi_sleep_stats[1] = sheng_wifi_sleep_stats[1] + 1;
+  if (__atomic_load_n(&gSleepStatusValid, __ATOMIC_ACQUIRE) != 0u) {
+    gWakeFinishSeq = gSleepWakeSeq;
+    if (!gSleepWakeCall) gSleepWakeCall = thread_call_allocate(sleep_wake_finish, nullptr);
+    if (gSleepWakeCall) {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
+      thread_call_enter_delayed(gSleepWakeCall, deadline);
+    } else {
+      sleep_wake_finish(nullptr, nullptr);
+    }
+  }
 }
 #if !SHENG_WIFI_ETHERNET
 

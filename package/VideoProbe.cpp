@@ -48,10 +48,9 @@ volatile uint32_t native_video_fw_errors;
 }
 
 namespace {
-constexpr uint64_t kVpu = QCOM_IRIS_BASE, kRsc = 0x17a20000, kCmdDb = 0x81c60000, kCarveout = 0x9bb00000;
-constexpr uint64_t kCarveoutSize = 0x700000, kCmdDbSize = 0x20000;
-constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kMvs0Hz = 1332000000u, kRscTcs = 0xd00;
-constexpr unsigned kOwnedTcs = 2;                 // shared with USB and the microphone rail, under the apps SMMU lock
+constexpr uint64_t kVpu = QCOM_IRIS_BASE, kCarveout = 0x9bb00000;
+constexpr uint64_t kCarveoutSize = 0x700000;
+constexpr uint32_t kIntid = 32 + QCOM_IRIS_SPI, kMvs0Hz = 1332000000u;
 constexpr uint32_t kLevelNominal = 256;           // RPMH_REGULATOR_LEVEL_NOM
 constexpr uint16_t kSids[2] = {0x1940, 0x1947};
 constexpr unsigned kPollBudget = 1000;
@@ -218,42 +217,21 @@ ScmResult scm(uint32_t svc, uint32_t command, unsigned count, uint64_t a, uint64
 bool scmOk(const ScmResult &r) {return r.x0 == 0 && r.x1 == 0;}
 constexpr uint32_t kSvcBoot = 0x01, kBootSetRemoteState = 0x0a, kSvcMp = 0x0c, kMpVideoVar = 0x08;
 
-// ---- RPMh: MMCX and MXC at nominal, MM1 enabled; raised once, never lowered ----
+extern "C" int qcom_pmgr_arc_vote(const char *name, uint32_t client_id, uint32_t vlvl, int allow_sleep_drop) __attribute__((weak_import));
+extern "C" int qcom_pmgr_bcm_vote(const char *name, uint32_t client_id, uint32_t vx, uint32_t vy, int allow_sleep_drop) __attribute__((weak_import));
+
+// ---- RPMh: MMCX and MXC at nominal, MM1 enabled via QcomPMGR (single APPS RSC owner) ----
 bool vote()
 {
     if (v.voted) return true;
-    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
-    Window dbw = {};
-    bool ok = db && mapWindow(dbw, kCmdDb, kCmdDbSize) && (v.rsc.va || mapWindow(v.rsc, kRsc, 0x10000));
-    if (ok) {
-        for (uint32_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(dbw, i); memcpy(db + i, &w, 4);}
-        const QcomRscLayout layout = qcom_rsc_layout(rd(v.rsc, 0));
-        QcomRpmhResource mmcx, mxc, mm1;
-        uint32_t mmcxLevel = 0, mxcLevel = 0;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "mmcx.lvl", &mmcx) && !qcom_rpmh_level_index(&mmcx, kLevelNominal, &mmcxLevel))
-            native_video_stats[14] |= 1;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "mxc.lvl", &mxc) && !qcom_rpmh_level_index(&mxc, kLevelNominal, &mxcLevel))
-            native_video_stats[14] |= 2;
-        if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
-        ok = native_video_stats[14] == 7;
-        AppsSmmuLock guard;
-        auto send = [&](uint32_t address, uint32_t value) {
-            QcomRpmhWrite writes[16];
-            const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
-            for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            IOSleep(2);
-            const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
-            for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-        };
-        if (ok) {
-            send(mxc.address, mxcLevel);
-            send(mmcx.address, mmcxLevel);
-            // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
-            send(mm1.address, 1u << 30 | 1u << 29 | 1u);
-        }
+    bool ok = false;
+    if (qcom_pmgr_arc_vote && qcom_pmgr_bcm_vote) {
+        const bool mxcOk  = qcom_pmgr_arc_vote("mxc.lvl",  1u /* SHENG_PMGR_CLIENT_VIDEO */, kLevelNominal, 1) == 0;
+        const bool mmcxOk = qcom_pmgr_arc_vote("mmcx.lvl", 1u /* SHENG_PMGR_CLIENT_VIDEO */, kLevelNominal, 1) == 0;
+        const bool mm1Ok  = qcom_pmgr_bcm_vote("MM1",      1u /* SHENG_PMGR_CLIENT_VIDEO */, 0u, 1u, 1) == 0;
+        native_video_stats[14] = (mmcxOk ? 1 : 0) | (mxcOk ? 2 : 0) | (mm1Ok ? 4 : 0);
+        ok = mxcOk && mmcxOk && mm1Ok;
     }
-    unmap(dbw);
-    if (db) IOFreeData(db, kCmdDbSize);
     v.voted = ok;
     return ok;
 }
