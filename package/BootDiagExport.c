@@ -1362,6 +1362,8 @@ extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import
 extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_plane_stats[28] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_video_store[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
@@ -1381,6 +1383,7 @@ extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
 extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+extern uint32_t native_dpu9_motion_stats[7] __attribute__((weak_import));
 extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
@@ -1461,6 +1464,26 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile uint32_t *d = native_legacy_direct;
     DD_PUT(f_dir, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]);
   }
+  if (&native_legacy_video_store) {
+    static const char f_store[] BL_DC_STR =
+      "[video store] nv12=%llu p010=%llu inherit=%llu fail=%llu bytes=%llu total_us=%llu max_us=%llu stale=%llu\n";
+    unsigned long long store[8];
+    for (unsigned i = 0; i < 8; ++i)
+      store[i] = __atomic_load_n(&native_legacy_video_store[i], __ATOMIC_RELAXED);
+    DD_PUT(f_store, store[0], store[1], store[2], store[3], store[4], store[5], store[6], store[7]);
+  }
+  if (&native_legacy_plane_stats) {
+    static const char f_proposals[] BL_DC_STR =
+      "[planes in] update=%u/%u/%u/%u yuv=%u/%u/%u/%u accepted_yuv=%u rejected_yuv=%u reject=%u/%u/%u/%u detail=%u/%u/%u/%u/%u valid3=%u valid4=%u\n";
+    static const char f_effective[] BL_DC_STR =
+      "[planes out] dual=%u three_yuv=%u four_yuv=%u four_dual=%u desktop_pair_cursor=%u cursor=%u active=%x yuv=%x\n";
+    uint32_t p[28];
+    for (unsigned i = 0; i < 28; ++i)
+      p[i] = __atomic_load_n(&native_legacy_plane_stats[i], __ATOMIC_RELAXED);
+    DD_PUT(f_proposals, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
+           p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20]);
+    DD_PUT(f_effective, p[21], p[22], p[23], p[24], p[26], p[25] & 15u, (p[25] >> 4) & 15u, (p[25] >> 8) & 15u);
+  }
   if (&native_legacy_swapstat) {
     static const char f_sw[] BL_DC_STR =
       "[swap stats] validated=%u kicks=%u in_flight=%u not_ready=%u no_head=%u latch=%u fence_waits=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u longest=%uus max_depth=%u\n";
@@ -1484,6 +1507,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
         "[dpu9 hw] split=%u boot_lm=%x/%x boot_b3=%x/%x boot_v1x=%u boot_ctl=%x/%x ctl=%x/%x am=%x pm=%x b3=%x b4=%x v0fmt=%x v0op=%x\n";
       const volatile uint32_t *v = native_dpu9_live_diag;
       DD_PUT(f_live, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
+    if (&native_dpu9_motion_stats) {
+      static const char f_motion[] BL_DC_STR =
+        "[dpu9 motion] flip=%u cursor=%u combined=%u full=%u split_crop=%u fallback=%u video=%u\n";
+      uint32_t m[7];
+      for (unsigned i = 0; i < 7; ++i)
+        m[i] = __atomic_load_n(&native_dpu9_motion_stats[i], __ATOMIC_RELAXED);
+      DD_PUT(f_motion, m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
     }
     if (&native_dpu9_video_stats) {
       static const char f_video[] BL_DC_STR =

@@ -28,6 +28,9 @@
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+#include "display/ShengDpu9Motion.h"
+#endif
 #include "dpu/Sm8550Dpu9Catalog.h"
 #include "dpu/Sm8550Dpu9Planes.h"
 #include "dpu/Sm8550Dpu9Color.h"
@@ -39,6 +42,9 @@ extern "C" {
 // background-only present. These counters persist across standby and restart.
 uint32_t native_dpu9_layer_stats[2][native_dpu::kMaxLayers + 1u];
 uint32_t native_dpu9_video_stats[15];
+// Successful presents: address flip, cursor, combined, full. Split-crop
+// and refused fast hints are subsets, not additional frames.
+uint32_t native_dpu9_motion_stats[7];
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
 void native_adreno_scanout_released(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
@@ -1219,55 +1225,153 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
     return withinLineLimits(layers, layerCount, outPlan);
 }
 
+struct CursorMotion {
+    unsigned layer = native_dpu::kMaxLayers;
+    bool desktopFlip = false;
+    bool splitCrop = false;
+    bool valid() const { return layer < native_dpu::kMaxLayers; }
+};
+
 #if defined(NATIVE_DPU_HAS_CURSOR_POSITION)
-// A fresh allocation must prove that a position change leaves every route intact.
-// Only a single, unscaled cursor DMA rectangle can move without reprogramming fetch.
-static const sm8550_dpu9::rm::Assign *cursorPositionUpdate(
+static bool sameMotionRoute(const Dpu9State &st, const native_dpu::FetchLayout &fl,
+                            const sm8550_dpu9::rm::Plan &plan) {
+    const auto &prev = st.lastPlan;
+    return st.lmBlendInited && st.hasAppliedBg && st.appliedBg == fl.background &&
+           plan.count == prev.count && plan.activeMask == prev.activeMask &&
+           plan.pipeMask == prev.pipeMask && plan.pipeMask == st.usedPipeMask &&
+           !(plan.pipeMask & ~st.initedPipeMask) && !(plan.pipeMask & kDma45PipeMask) &&
+           !plan.usesMr && !prev.usesMr && !st.usedMrMask;
+}
+
+static bool sameAssignment(const Dpu9State &st, const native_dpu::FetchLayout &fl,
+                           const sm8550_dpu9::rm::Assign &a, const sm8550_dpu9::rm::Assign &b) {
+    return a.pipe == b.pipe && a.slice == b.slice && a.layer == b.layer && a.stage == b.stage &&
+           !a.rect && !b.rect && a.mrMode == sm8550_dpu9::rm::kSolo && a.mrMode == b.mrMode &&
+           bool(st.ubwcPipeMask & (1u << a.pipe)) == fl.ubwc[a.layer].active;
+}
+
+static bool sameBacking(const native_dpu::SurfaceKey &a, const native_dpu::SurfaceKey &b) {
+    return a.iova == b.iova && a.pages == b.pages && a.mappingSerial == b.mappingSerial &&
+           a.anchorPa == b.anchorPa && a.first == b.first && a.middle == b.middle && a.last == b.last;
+}
+
+#if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR) && defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+// A translation usually only changes OUT_XY. If the split cuts a different
+// source column, keep both solo pipes and recompute all crop-dependent
+// registers, including the luma/chroma phase and extension taps.
+static uint32_t videoPositionUpdate(const Dpu9State &st, const native_dpu::LayerDesc *layers,
+                                    const native_dpu::FetchLayout &fl, const sm8550_dpu9::rm::Plan &plan,
+                                    uint32_t &cropMask) {
+    const uint32_t changed = shengVideoMotionMask(fl, st.lastLayout);
+    if (!changed || !sameMotionRoute(st, fl, plan)) return 0;
+    for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l) {
+        if (!fl.active[l]) continue;
+        const auto &next = layers[l].surface, &old = st.lastSurface[l];
+        if (!next.first || !old.first || !next.mappingSerial || !old.mappingSerial ||
+            layers[l].mrEligible != st.lastMrEligible[l]) return 0;
+        // A cursor image replacement and a same-address remap both take
+        // the normal path. A rotating video or desktop gets new addresses.
+        if ((l == 3u || next.iova == old.iova) && !sameBacking(next, old)) return 0;
+    }
+    uint32_t routed = 0, left = 0, right = 0;
+    const auto split = st.topo.sliceWidth();
+    const auto spans = [split](const sm8550_dpu9::rm::Assign &a, const native_dpu::Geometry &g) {
+        return g.dx < split && g.dw > split - g.dx && a.oy0 == g.dy && a.oy1 - g.dy == g.dh &&
+               (a.slice ? (a.ox0 == split && a.ox1 - g.dx == g.dw) : (a.ox0 == g.dx && a.ox1 == split));
+    };
+    for (unsigned i = 0; i < plan.count; ++i) {
+        const auto &a = plan.items[i], &b = st.lastPlan.items[i];
+        if (!sameAssignment(st, fl, a, b)) return 0;
+        const auto &g = fl.geom[a.layer], &old = st.lastLayout.geom[a.layer];
+        if (a.ox0 < g.dx || a.oy0 < g.dy || b.ox0 < old.dx || b.oy0 < old.dy ||
+            a.oy0 - g.dy != b.oy0 - old.dy || a.oy1 - g.dy != b.oy1 - old.dy) return 0;
+        const uint32_t bit = 1u << a.layer;
+        if (a.ox0 - g.dx != b.ox0 - old.dx || a.ox1 - g.dx != b.ox1 - old.dx) {
+            if (!(changed & bit) || st.topo.mixers != 2u || a.slice > 1u ||
+                !spans(a, g) || !spans(b, old)) return 0;
+            if (fl.video[a.layer].enabled()) {
+                const uint32_t pipe = 1u << a.pipe;
+                if (!sm8550_dpu9::rm::isVig(a.pipe) || !(st.cscPipeMask & pipe) ||
+                    ((st.ubwcPipeMask | st.cpPipeMask) & pipe)) return 0;
+            } else if (a.layer != 3u || sm8550_dpu9::rm::isVig(a.pipe)) {
+                return 0;
+            }
+            auto &half = a.slice ? right : left;
+            if (half & bit) return 0;
+            half |= bit;
+        }
+        routed |= bit;
+    }
+    if ((changed & ~routed) || left != right) return 0;
+    cropMask = left;
+    return changed;
+}
+#endif
+
+// The allocator must prove all pipes, slices and stages identical. A cursor
+// may move inside an existing split. Entering or leaving the split is a
+// routing change and still requires a complete program.
+static CursorMotion cursorPositionUpdate(
         const Dpu9State &st, const native_dpu::LayerDesc *layers,
         const native_dpu::FetchLayout &fl, const sm8550_dpu9::rm::Plan &plan) {
     const auto &prev = st.lastPlan;
 #if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR)
     const unsigned idx = fl.cursorMovedFrom(st.lastLayout, 3u) ? 3u : 1u;
-    if (idx == 1u && !fl.cursorMovedFrom(st.lastLayout)) return nullptr;
+    if (idx == 1u && !fl.cursorMovedFrom(st.lastLayout)) return {};
 #else
     const unsigned idx = 1u;
-    if (!fl.cursorMovedFrom(st.lastLayout)) return nullptr;
+    if (!fl.cursorMovedFrom(st.lastLayout)) return {};
 #endif
     if (fl.geom[idx].sx || fl.geom[idx].sy ||
         (fl.format[idx] != native_dpu::kFmtBgra8 && fl.format[idx] != 0x26424741u) ||
-        !st.lmBlendInited || !st.hasAppliedBg || st.appliedBg != fl.background ||
-        plan.count != prev.count || plan.activeMask != prev.activeMask ||
-        plan.pipeMask != prev.pipeMask || plan.pipeMask != st.usedPipeMask ||
-        (plan.pipeMask & ~st.initedPipeMask) || (plan.pipeMask & kDma45PipeMask) ||
-        plan.usesMr || prev.usesMr || st.usedMrMask) return nullptr;
+        !sameMotionRoute(st, fl, plan)) return {};
 
+#if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR) && defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+    const bool dedicated = idx == 3u && plan.activeMask == 0x9u && st.topo.mixers == 2u &&
+                           fl.geom[idx].dw <= 256u && fl.geom[idx].dh <= 256u;
+#else
+    constexpr bool dedicated = false;
+#endif
     // Layout equality deliberately excludes source addresses and mapping generations.
-    // An address-only flip, even at the same IOVA, can replace any of these keys.
+    // A drag can rotate the desktop buffer at the same time as the pointer moves.
+    // Only the dedicated 0+3 layout may change its full-panel RGB base here.
+    // Rebinding the same IOVA or changing the cursor image stays on the full path.
+    bool rotate = false;
     for (unsigned l = 0; l < native_dpu::kMaxLayers; ++l) {
         if (!fl.active[l]) continue;
         const auto &key = layers[l].surface, &old = st.lastSurface[l];
-        if (!key.first || !key.mappingSerial || key.iova != old.iova || key.pages != old.pages ||
-            key.mappingSerial != old.mappingSerial || key.anchorPa != old.anchorPa ||
-            key.first != old.first || key.middle != old.middle || key.last != old.last ||
-            layers[l].mrEligible != st.lastMrEligible[l]) return nullptr;
+        if (!key.first || !key.mappingSerial || layers[l].mrEligible != st.lastMrEligible[l]) return {};
+        if (sameBacking(key, old)) continue;
+        const auto &g = fl.geom[l];
+        if (dedicated && l == 0u && old.first && old.mappingSerial && old.iova && key.iova != old.iova &&
+            !fl.video[l].enabled() && !g.scaled() && !g.sx && !g.sy && !g.dx && !g.dy &&
+            g.dw == st.topo.width && g.dh == st.topo.height) {
+            rotate = true;
+            continue;
+        }
+        return {};
     }
 
-    const sm8550_dpu9::rm::Assign *cursor = nullptr;
+    const auto &g = fl.geom[idx];
+    uint32_t slices = 0, covered = 0;
     for (unsigned i = 0; i < plan.count; ++i) {
         const auto &a = plan.items[i], &b = prev.items[i];
-        if (a.pipe != b.pipe || a.slice != b.slice || a.layer != b.layer || a.stage != b.stage ||
-            a.rect || b.rect || a.mrMode != sm8550_dpu9::rm::kSolo || a.mrMode != b.mrMode ||
-            bool(st.ubwcPipeMask & (1u << a.pipe)) != fl.ubwc[a.layer].active) return nullptr;
+        if (!sameAssignment(st, fl, a, b)) return {};
         if (a.layer == idx) {
-            if (cursor || sm8550_dpu9::rm::isVig(a.pipe) ||
-                uint32_t(a.ox1 - a.ox0) != fl.geom[idx].dw || uint32_t(a.oy1 - a.oy0) != fl.geom[idx].dh ||
-                a.ox1 - a.ox0 != b.ox1 - b.ox0 || a.oy1 - a.oy0 != b.oy1 - b.oy0) return nullptr;
-            cursor = &a;
+            if (sm8550_dpu9::rm::isVig(a.pipe) || a.slice >= st.topo.mixers ||
+                (slices & (1u << a.slice)) || a.ox0 < g.dx || a.ox1 - g.dx > g.dw ||
+                a.oy0 != g.dy || uint32_t(a.oy1 - a.oy0) != g.dh ||
+                a.oy1 - a.oy0 != b.oy1 - b.oy0) return {};
+            slices |= 1u << a.slice;
+            covered += a.ox1 - a.ox0;
         } else if (a.ox0 != b.ox0 || a.ox1 != b.ox1 || a.oy0 != b.oy0 || a.oy1 != b.oy1) {
-            return nullptr;
+            return {};
         }
     }
-    return cursor;
+    if (!slices || covered != g.dw) return {};
+    const bool split = (slices & (slices - 1u)) != 0;
+    if (split && (!dedicated || slices != 3u)) return {};
+    return {idx, rotate, split && g.dx != st.lastLayout.geom[idx].dx};
 }
 #endif
 
@@ -1277,26 +1381,46 @@ static void programRec0Position(Dpu9State &st, const sm8550_dpu9::rm::Assign &a)
                 (uint32_t(a.oy0) << 16) | x);
 }
 
+// Both cursor halves stay on their original, unscaled RGB DMA pipes.
+// Moving the split changes the source crop and pixel-extension request
+// sizes as well as OUT_XY. Image extent, stride and addresses are fixed.
+static void programCursorCrop(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
+                              const native_dpu::Geometry &g) {
+    const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
+    const uint32_t size = (g.dh << 16) | uint32_t(a.ox1 - a.ox0);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcSize, size);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrcXy, a.ox0 - g.dx);
+    st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppOutSize, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC0Req, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC1Req, size);
+    st.io.wrMdp(st.io.cookie, base + kSsppSwPixExtC3Req, size);
+}
+
 static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
-                                 const native_dpu::LayerDesc &L, bool pipeHasMr) {
+                                 const native_dpu::LayerDesc &L, bool pipeHasMr, bool sameFetch = false) {
     const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
     if (a.rect == 1u) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova);
         return;
     }
+    // A proven same-format REC0 flip retains the zeroed, unused address
+    // registers. Always publish every live address, including UBWC metadata.
+    // The full program still clears stale planes after a format/route change.
     if (L.video.enabled()) {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.video.yBase);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, L.iova + L.video.uvBase);
+        if (sameFetch) return;
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else if (L.ubwc.active) {
         // UBWC 4.0: SRC0 = compressed pixel payload, SRC2 = metadata flag buffer.
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova + L.ubwc.pixelOffset);
-        if (!pipeHasMr) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
+        if (!sameFetch && !pipeHasMr) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, L.iova);
-        st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
+        if (!sameFetch) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
     } else {
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc0Addr, L.iova);
+        if (sameFetch) return;
         if (!pipeHasMr) st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc1Addr, 0u);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc2Addr, 0u);
         st.io.wrMdp(st.io.cookie, base + sm8550_dpu9::kSsppSrc3Addr, 0u);
@@ -1304,7 +1428,7 @@ static void programPipeAddresses(Dpu9State &st, const sm8550_dpu9::rm::Assign &a
 }
 
 static void programPipeRec0(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
-                            const native_dpu::LayerDesc &L, bool pipeHasMr) {
+                            const native_dpu::LayerDesc &L, bool pipeHasMr, bool videoCrop = false) {
     initPipeFromVig0Qos(st, a.pipe);
 
     const uint32_t base = sm8550_dpu9::ssppBase(a.pipe);
@@ -1394,7 +1518,11 @@ static void programPipeRec0(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
     uint32_t opMode = (isVig ? st.vig0Qos.opModeBase : 0u) | kMdpOpPeOverride;
     bool isDx = false;
 
-    if (yuv) {
+    if (videoCrop && yuv) {
+        // The validated format, pitch, CSC, transfer and VIG ownership are
+        // unchanged. Share all scaler math and writes with the full path.
+        isDx = L.video.tenBit;
+    } else if (yuv) {
         if (st.ubwcPipeMask & pBit) resetPipeUbwcState(st, a.pipe);
         const sm8550_dpu9::Video v{L.video.yBase, L.video.uvBase, L.video.yPitch, L.video.uvPitch,
                                    L.video.bytes, L.video.matrix, L.video.tenBit, L.video.fullRange, L.video.transfer};
@@ -1508,7 +1636,7 @@ static void programPipeRec0(Dpu9State &st, const sm8550_dpu9::rm::Assign &a,
     if (!pipeHasMr) {
         st.io.wrMdp(st.io.cookie, base + kSsppMultirectOp, 0u);
     }
-    programPipeAddresses(st, a, L, pipeHasMr);
+    programPipeAddresses(st, a, L, pipeHasMr, videoCrop && yuv);
 }
 
 // SmartDMA v2.5 REC1 programming (PadDpuScanout.inc:2792-2816).
@@ -2088,9 +2216,15 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         return false;
     }
 
-    const sm8550_dpu9::rm::Assign *move = nullptr;
+    uint32_t videoMoves = 0, videoCrops = 0;
+    CursorMotion move{};
 #if defined(NATIVE_DPU_HAS_CURSOR_POSITION)
-    if (mayReuse && !reusePlan) move = cursorPositionUpdate(*st, layers, fl, plan);
+    if (mayReuse && !reusePlan) {
+        move = cursorPositionUpdate(*st, layers, fl, plan);
+#if defined(NATIVE_DPU_HAS_DEDICATED_CURSOR) && defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+        if (!move.valid()) videoMoves = videoPositionUpdate(*st, layers, fl, plan, videoCrops);
+#endif
+    }
 #endif
     initLmBlendStages(*st);
 
@@ -2126,23 +2260,42 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     st->blankPendingClear = false;
     st->io.barrier(st->io.cookie);
 
-    if (reusePlan || move) {
-        // A cursor move flushes only its DMA pipe. Continue sampling UBWC errors on
-        // unchanged pipes, without touching their source addresses or mixer state.
+    if (reusePlan || move.valid() || videoMoves) {
+        // A position-only update touches just the cursor DMA. If the desktop
+        // rotated too, arm both slices and the cursor in the same CTL flush.
+        // Keep sampling UBWC errors even on pipes whose addresses did not change.
+#if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+        const bool sameFetch = !plan.usesMr && !st->usedMrMask && !plan.mrPipeMask &&
+            !(plan.pipeMask & kDma45PipeMask) && plan.pipeMask == st->usedPipeMask &&
+            !(plan.pipeMask & ~st->initedPipeMask) && st->hasAppliedBg && st->lmBlendInited;
+#else
+        constexpr bool sameFetch = false;
+#endif
         uint32_t flushMask = 0u;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (a.rect != 0u) continue;
-            if (reusePlan) {
+            // Allow a moving movie and freshly decoded pixels in the same
+            // commit. All video and desktop addresses precede the shared flush.
+            const bool addressFlip = reusePlan || videoMoves || (move.desktopFlip && a.layer == 0u);
+            const bool recrop = (videoCrops & (1u << a.layer)) != 0;
+            if (recrop && layers[a.layer].video.enabled()) {
+                programPipeRec0(*st, a, layers[a.layer], false, true);
+                flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+                continue;
+            }
+            if (addressFlip) {
                 const bool pipeHasMr = (plan.mrPipeMask & (1u << a.pipe)) != 0u;
-                programPipeAddresses(*st, a, layers[a.layer], pipeHasMr);
-            } else if (move == &a) {
+                programPipeAddresses(*st, a, layers[a.layer], pipeHasMr, sameFetch);
+            }
+            if (move.layer == a.layer || (videoMoves & (1u << a.layer))) {
+                if (move.splitCrop || recrop) programCursorCrop(*st, a, layers[a.layer].geom);
                 programRec0Position(*st, a);
             }
             if (layers[a.layer].ubwc.active) {
                 observeAndClearPipeUbwcErrors(*st, a.pipe, true);
             }
-            if (reusePlan || move == &a) flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
+            if (addressFlip || move.layer == a.layer) flushMask |= sm8550_dpu9::rm::ctlFlushBit(a.pipe);
         }
         for (unsigned i = 0; reusePlan && i < plan.count; ++i) {
             const auto &a = plan.items[i];
@@ -2190,6 +2343,14 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     if (anyUbwc) ++st->ubwcFlips;
     st->blanked = false;
     ++st->presents;
+    const unsigned motionKind = reusePlan ? 0u :
+                                videoMoves ? 6u :
+                                move.desktopFlip ? 2u :
+                                move.valid() ? 1u : 3u;
+    __atomic_fetch_add(&native_dpu9_motion_stats[motionKind], 1u, __ATOMIC_RELAXED);
+    if (move.splitCrop || videoCrops)
+        __atomic_fetch_add(&native_dpu9_motion_stats[4], 1u, __ATOMIC_RELAXED);
+    if (motionKind == 3u && fastFlip) __atomic_fetch_add(&native_dpu9_motion_stats[5], 1u, __ATOMIC_RELAXED);
     st->pendingLayers = activeLayers;
     ++st->pendingLatchAcks;
     __atomic_fetch_add(&native_dpu9_layer_stats[0][activeLayers], 1u, __ATOMIC_RELAXED);
