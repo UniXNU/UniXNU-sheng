@@ -43,6 +43,8 @@ extern "C" {
 #define SHENG_BATTMGR_CHARGE_LIMIT_MAX 95u
 #define SHENG_BATTMGR_CHARGE_LIMIT_HYST 2u
 #define SHENG_BATTMGR_SUSPEND_MAX_TRIES 3u
+#define SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES 3u
+#define SHENG_BATTMGR_CLEAR_BACKOFF_MAX_CYCLES 24u
 #define SHENG_AC_DEBOUNCE_STEP_MS 500u
 #define SHENG_AC_DEBOUNCE_MIN_STEP_MS 450u
 #define SHENG_AC_DEBOUNCE_CONFIRMS 2u
@@ -85,6 +87,14 @@ typedef struct {
     uint8_t smart_chg_mode;           /* 0 none, 1 nav (0x03/0x02), 2 global (0x11/0x10) */
     uint8_t smart_chg_applied_pct;
     uint8_t smart_chg_clear_stage;    /* 0 none, 1 sent mode-disable (0x02/0x10), 2 sent 0x00 */
+    uint8_t smart_chg_clear_unconfirmed; /* 1 when clear failed/timed out and hardware 0x70 is not yet confirmed 0 */
+    uint8_t smart_chg_may_be_active;     /* 1 once any 0x70 enable ACKed/timed-out until fresh read-back confirms 0 */
+    uint8_t smart_chg_hw_unknown;        /* 1 after GLINK channel reset until BmSmartChg read-back reconciles */
+    uint8_t smart_chg_clear_backoff;     /* refresh cycles remaining before next bounded clear retry */
+    uint8_t smart_chg_clear_rounds;      /* number of failed clear rounds attempted (capped at 255) */
+    uint8_t smart_chg_clear_alt;         /* independent 0/1 toggle for alternating stage 2 (0x00) / stage 1 */
+    uint32_t smart_chg_write_gen;        /* bumped on each 0x70 write; read-back confirms clear only when read_gen == write_gen */
+    uint32_t smart_chg_read_gen;         /* write_gen observed when BmSmartChg was last freshly read */
     int8_t suspend_wanted, suspend_acked, suspend_in_flight; /* -1 none/unknown, 0 disable, 1 enable */
     uint8_t suspend_tries, suspend_verify_pending;
     uint32_t suspend_in_flight_val;
@@ -110,6 +120,7 @@ typedef struct {
     int present, external, charging, charge_inhibited, fully_charged, warn, critical;
     int percent;                  /* 0..100 */
     int charge_known;             /* percent comes from a reading, not a default */
+    int soc_policy_valid;         /* 1 when all 4 dual fuel-gauge fields passed pre-clamp bounds checks */
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
@@ -137,10 +148,18 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+/* Reset transport/session state across a GLINK channel disconnect/reopen while marking ADSP
+ * XM_PROP_SMART_CHG (0x70) state unknown (and preserving unconfirmed-clear tracking if active)
+ * so the first post-reconnect read-back reconciles or clears any persisted hardware bypass. */
+void sheng_battmgr_channel_reset(ShengBattmgr *b);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
-/* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
+/* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables.
+ * Strictly idempotent when limit_pct matches the current configured limit. */
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
+/* Explicitly trigger an immediate retry of an unconfirmed 0x70 clear (e.g. on wake) without
+ * regressing smart_chg_clear_stage or interfering with periodic refresh backoff. */
+void sheng_battmgr_retry_clear(ShengBattmgr *b);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
 /* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */
