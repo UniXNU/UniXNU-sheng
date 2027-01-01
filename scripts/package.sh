@@ -283,6 +283,25 @@ if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   fi
 fi
 
+# The macOS runtime is assembled before the firmware preflight. Populate
+# its fingerprint inputs early and let the later preflight reuse the cache.
+# Inspect the forwarded arguments too, including options after "--".
+prepare_fingerprint=1
+for arg in "${RELEASE_ARGS[@]}"; do
+  case "$arg" in
+    --check|--no-deps|--help|-h) prepare_fingerprint=0 ;;
+  esac
+done
+if [ "$OS_ARG" = macos-27 ] && [ "$prepare_fingerprint" = 1 ] && [ -z "$VENDOR_SOURCE" ] &&
+   [ "${UNIXNU_ALLOW_MISSING_FIRMWARE:-0}" != 1 ] && [ "${UNIXNU_REQUIRE_FINGERPRINT_TA:-1}" = 1 ]; then
+  fp="$DEVICE/.cache/firmware/qcom/sm8550/sheng"
+  if [ ! -s "$fp/fpcsheng.mbn" ] || [ ! -s "$fp/keymint.mbn" ]; then
+    UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/download-sheng-firmware.py"
+    UNIXNU_DEVICE="$DEVICE" python3 "$DEVICE/scripts/extract-sheng-firmware.py" --delete-archive
+  fi
+  export UNIXNU_REQUIRE_FINGERPRINT_TA=1
+fi
+
 run_unixnu() {
   if [ -n "$DEFCONFIG_OVERRIDE" ]; then
     python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
