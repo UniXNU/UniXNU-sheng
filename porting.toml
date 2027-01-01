@@ -1404,6 +1404,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengBattery.cpp"
+result = "During an attached tick without a valid pack temperature the USB thermistor can request a lower charge current without changing the ADSP thermal level. Hardware behavior during sensor loss remains unverified."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
 result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
 
@@ -1878,6 +1883,11 @@ findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart 
 completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Charge current stays at 2 A without fuel gauge and adapter authentication.", "A low-battery shutdown panics in vnode_rele_ext during unmount.", "Per-peripheral controls and battery publication have separate coverage from system suspend.", "The GPU governor changes level several times a second and spends most busy time at 680 MHz; its effect on frame times is not measured."]
 next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengChargeThermal.h"
+result = "A hot USB connector retains its existing 1 A ceiling across missing samples. A valid connector reading at or below 55 C with a valid pack sample, or disconnect, releases the latch. A missing pack sample can tighten the current request without relaxing an existing lower limit."
 
 [[area.evidence]]
 kind = "source"
@@ -2474,6 +2484,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/charge_thermal_host.c"
+result = "The host policy fixture covers repeated missing connector samples, the missing-value sentinel, the 55 C release boundary, a missing pack sample, a stricter pack limit and disconnect."
 
 [[area.evidence]]
 kind = "source"

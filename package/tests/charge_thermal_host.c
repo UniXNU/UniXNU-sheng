@@ -374,6 +374,81 @@ static void test_sic_bat_pid_all_profiles_and_jeita(void) {
     CHECK(out.usb_hot == 0u && out.fcc_ua == 22000000u);
 }
 
+static void test_usb_guard_sample_loss(void) {
+    ShengChargeThermal st;
+    ShengCtOutput out;
+    ShengCtInput in = {0};
+    in.external = 1u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    in.battery_mc = 30000;
+    in.usb_valid = 1u;
+    in.usb_mc = 60000;
+    sheng_ct_init(&st);
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.write_due && out.fcc_ua == 1000000u);
+    /* A conversion fault is not a reading below the release threshold. */
+    for (unsigned i = 0; i < 48u; ++i) {
+        in.usb_valid = 0u;
+        in.usb_mc = i % 2u ? SHENG_CT_TEMP_NONE : 0;
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.usb_hot && out.fcc_ua == 1000000u && !out.write_due);
+    }
+    in.usb_valid = 1u;
+    in.usb_mc = SHENG_CT_TEMP_NONE;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.fcc_ua == 1000000u && !out.write_due);
+    in.usb_mc = 55001;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.fcc_ua == 1000000u && !out.write_due);
+    in.usb_mc = 55000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!out.usb_hot && out.write_due && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+
+    /* First USB reading already hot before battmgr publishes pack temperature. */
+    sheng_ct_init(&st);
+    in.battery_mc = SHENG_CT_TEMP_NONE;
+    in.usb_mc = 60000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.write_due && out.fcc_ua == 1000000u);
+    CHECK(!st.has_virtual && out.virtual_mc == SHENG_CT_TEMP_NONE);
+    in.usb_valid = 0u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && !out.write_due && out.fcc_ua == 1000000u);
+    in.battery_mc = 30000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(st.active && out.usb_hot && out.fcc_ua == 1000000u);
+
+    /* A lost pack sample never raises a more restrictive JEITA request. */
+    in.battery_mc = 47000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.jeita_tier == 3u && out.fcc_ua == 300000u && out.thermal_level == 15u);
+    in.battery_mc = SHENG_CT_TEMP_NONE;
+    in.usb_valid = 1u;
+    in.usb_mc = 63000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && !out.write_due && out.fcc_ua == 300000u);
+    CHECK(out.thermal_level == 15u && out.jeita_tier == 3u);
+    in.usb_mc = 53000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!out.write_due && out.fcc_ua == 300000u && out.thermal_level == 15u);
+
+    /* Unplug resets all latches exactly once, even on the FCC-only path. */
+    for (unsigned pack = 0; pack < 2u; ++pack) {
+        sheng_ct_init(&st);
+        in.battery_mc = pack ? 31000 : SHENG_CT_TEMP_NONE;
+        in.external = 1u;
+        in.usb_mc = 62000;
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.usb_hot && out.write_due && out.fcc_ua == 1000000u);
+        in.external = 0u;
+        sheng_ct_step(&st, &in, &out);
+        CHECK(!st.usb_hot && !st.active && out.write_due && out.thermal_level == 0u);
+        CHECK(out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+        sheng_ct_step(&st, &in, &out);
+        CHECK(!out.write_due);
+    }
+}
+
 static uint32_t le32_u(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -466,6 +541,7 @@ int main(void) {
     test_virtual_sensor_and_glitch_filter();
     test_monitor_bat_all_12_steps();
     test_sic_bat_pid_all_profiles_and_jeita();
+    test_usb_guard_sample_loss();
     test_battmgr_op_battery_set();
     test_thermal_bypass_v2();
     printf("PASS %u charge-thermal checks\n", g_checks);
