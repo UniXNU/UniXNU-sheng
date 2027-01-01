@@ -2136,6 +2136,11 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/package.sh"
+result = "The standard macOS packaging path prepares missing stock fingerprint TAs before runtime assembly and requires manifest validation. Explicit vendor, optional firmware, check and no-dependency modes keep their existing staging policy."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/usb-xhci-26C5035r.json"
 result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
 
@@ -2474,6 +2479,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-fingerprint-package.py"
+result = "A network-free package.sh fixture checks the order of firmware preparation, cache reuse, missing or invalid inputs and forwarded options against the production staging script. Enrollment still requires device testing."
 
 [[area.evidence]]
 kind = "source"
