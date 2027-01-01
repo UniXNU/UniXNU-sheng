@@ -15,6 +15,13 @@ import struct
 import subprocess
 import sys
 from kernel_target import ARCH, IOS_VERSION, TRIPLE, check_object
+from usb_xhci_abi_check import (
+    generate_xhci_header,
+    pac_discriminator,
+    qcom_dwc3_requires_iso_filter_call,
+    validate_macho_object,
+    verify_xhci_iso_filter_object,
+)
 
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument('--pagesize', default=os.environ.get('UNIXNU_PAGE_SIZE') or '16384')
@@ -57,30 +64,7 @@ def sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 
-def discriminator(name):
-    """clang ptrauth_string_discriminator: SipHash-2-4 with the fixed key, modulo 0xffff, plus one."""
-    mask = (1 << 64) - 1
-    rotl = lambda x, b: ((x << b) | (x >> (64 - b))) & mask  # noqa: E731
-    key = bytes([0xb5, 0xd4, 0xc9, 0xeb, 0x79, 0x10, 0x4a, 0x79, 0x6f, 0xec, 0x8b, 0x1b, 0x42, 0x87, 0x81, 0xd4])
-    k0, k1 = struct.unpack('<2Q', key)
-    v = [0x736f6d6570736575 ^ k0, 0x646f72616e646f6d ^ k1, 0x6c7967656e657261 ^ k0, 0x7465646279746573 ^ k1]
-
-    def rounds(n):
-        for _ in range(n):
-            v[0] = (v[0] + v[1]) & mask; v[1] = rotl(v[1], 13) ^ v[0]; v[0] = rotl(v[0], 32)
-            v[2] = (v[2] + v[3]) & mask; v[3] = rotl(v[3], 16) ^ v[2]
-            v[0] = (v[0] + v[3]) & mask; v[3] = rotl(v[3], 21) ^ v[0]
-            v[2] = (v[2] + v[1]) & mask; v[1] = rotl(v[1], 17) ^ v[2]; v[2] = rotl(v[2], 32)
-    data = name.encode()
-    full = len(data) & ~7
-    for i in range(0, full, 8):
-        m = struct.unpack_from('<Q', data, i)[0]
-        v[3] ^= m; rounds(2); v[0] ^= m
-    b = len(data) << 56 & mask
-    for i, c in enumerate(data[full:]):
-        b |= c << (8 * i)
-    v[3] ^= b; rounds(2); v[0] ^= b; v[2] ^= 0xff; rounds(4)
-    return (v[0] ^ v[1] ^ v[2] ^ v[3]) % 0xffff + 1
+discriminator = pac_discriminator
 
 
 # Prototypes of the original slots the owned backend overrides or calls; every other slot is an opaque dispatch target.
@@ -852,59 +836,22 @@ usb_header += f'}};\nstatic_assert(sizeof(AppleUSBXDCI)=={usb_abi["instance_size
 # Host mode: the native subclass of the original AppleUSBXHCI, in the same object. IOService slots the original overrides are declared so
 # that the native vtable reaches them.
 xhci_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xhci-{BUILD}.json').read_text())
-xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
-xhci_methods = {int(k): v for k, v in xhci_abi['methods'].items()}
-xhci_names = ({int(k): v for k, v in xhci_abi['macros'].items()} if 'macros' in xhci_abi else
-              {188: 'XHCI_DESIRED_POWER', 315: 'XHCI_READ64', 317: 'XHCI_WRITE64'})
-# QcomDwc3 services the secondary interrupters itself when the layout names these methods.
-xhci_has_intr_hooks = {'isochronousInterrupt', 'ioInterrupt', 'ringDoorbell'} <= {m['name'] for m in xhci_methods.values()}
-xhci_header = '''// Generated from the reviewed AppleUSBXHCI fixture; opaque private storage only.
-#pragma once
-#include <IOKit/IOService.h>
-class IOInterruptEventSource;
-'''
-if xhci_has_intr_hooks:
-    xhci_header += '#define QCOM_DWC3_HAS_XHCI_INTR_HOOKS 1\n'
-for slot, macro in xhci_names.items():
-    xhci_header += f'#define {macro} {xhci_methods[slot]["name"]}\n'
-xhci_header += f'''class AppleUSBXHCI : public IOService {{
- OSDeclareAbstractStructors(AppleUSBXHCI)
- unsigned char originalPrivate[{xhci_abi['instance_size']}-sizeof(IOService)];
-public:
- void free() override;
- bool init(OSDictionary *properties=nullptr) override;
- IOReturn setProperties(OSObject *) override;
- bool didTerminate(IOService *,IOOptionBits,bool *) override;
- void systemWillShutdown(IOOptionBits) override;
- void registerService(IOOptionBits options=0) override;
- bool start(IOService *) override;
- void stop(IOService *) override;
- bool open(IOService *,IOOptionBits options=0,void *arg=nullptr) override;
- void close(IOService *,IOOptionBits options=0) override;
- bool handleOpen(IOService *,IOOptionBits,void *) override;
- void handleClose(IOService *,IOOptionBits) override;
- bool handleIsOpen(const IOService *) const override;
- bool terminate(IOOptionBits options=0) override;
- bool matchPropertyTable(OSDictionary *,SInt32 *) override;
- bool attach(IOService *) override;
- IOWorkLoop *getWorkLoop() const override;
- IOReturn message(UInt32,IOService *,void *arg=nullptr) override;
- void PMstop() override;
- IOReturn setPowerState(unsigned long,IOService *) override;
- unsigned long maxCapabilityForDomainState(IOPMPowerFlags) override;
- unsigned long initialPowerStateForDomainState(IOPMPowerFlags) override;
- IOReturn powerStateWillChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
- IOReturn powerStateDidChangeTo(IOPMPowerFlags,unsigned long,IOService *) override;
-'''
-for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
-    m = xhci_methods[i]
-    xhci_header += f' virtual {m["returns"]} {m["name"]}({m["parameters"]});\n'
-xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
+try:
+    xhci_header, xhci_info = generate_xhci_header(
+        BUILD, xhci_abi, abi['kernelcache_sha256'], slide, PURE_TARGET,
+    )
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
+xhci_slots = xhci_info['slots']
 (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
 usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))
 compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags)
 compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
+try:
+    validate_macho_object(usb_raw)
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
 usb_found = object_symbols(usb_raw)
 usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
 usb_vt = '__ZTV12QcomDwc3Xdci'
@@ -946,6 +893,15 @@ for name in sorted({n for n, _, k in usb_found if k == 1 and '12AppleUSBXHCI' in
     slot = xhci_slot_by_diversity.get(discriminator(name[1:]))
     require(slot is not None, f'{name}: an original concrete AppleUSBXHCI slot')
     xhci_bindings[name] = xhci_slots[slot][0] + slide
+usb_require_iso_call = qcom_dwc3_requires_iso_filter_call(sha(USB / 'QcomDwc3.cpp'))
+try:
+    verify_xhci_iso_filter_object(
+        BUILD, xhci_abi, abi['kernelcache_sha256'], slide, PURE_TARGET,
+        usb_raw, usb_found, xhci_entries, xhci_bindings,
+        require_code_call=usb_require_iso_call,
+    )
+except ValueError as exc:
+    raise SystemExit(str(exc)) from exc
 usb_bindings.update(xhci_bindings)
 USB_DATA = {'__ZN12AppleUSBXDCI10gMetaClassE', '__ZTV12AppleUSBXDCI', '__ZN12AppleUSBXHCI10gMetaClassE', '__ZTV12AppleUSBXHCI'}
 usb_text, usb_addresses = '.text\n.p2align 2\n', ''
@@ -1286,7 +1242,9 @@ sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
-sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+sources += [Path(__file__).resolve().with_name('usb_xhci_abi_check.py'), USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+if (USB / 'QcomDwc3XhciHelpers.h').exists():
+    sources += [USB / 'QcomDwc3XhciHelpers.h']
 
 
 if paired:
