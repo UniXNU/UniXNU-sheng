@@ -346,10 +346,35 @@ extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charge_hyst_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_charge_hyst_seq __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
+
+static int read_charge_hyst_snapshot(int32_t out[16], uint32_t *seq_out) {
+  if (!&native_charge_hyst_stats) return 0;
+  if (&native_charge_hyst_seq) {
+    for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+      const uint32_t s1 = __atomic_load_n(&native_charge_hyst_seq, __ATOMIC_ACQUIRE);
+      if (s1 & 1u) continue;
+      for (unsigned i = 0; i < 16u; ++i)
+        out[i] = __atomic_load_n(&native_charge_hyst_stats[i], __ATOMIC_RELAXED);
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      const uint32_t s2 = __atomic_load_n(&native_charge_hyst_seq, __ATOMIC_RELAXED);
+      if (s1 == s2) {
+        if (seq_out) *seq_out = s1;
+        return 1;
+      }
+    }
+    return -1;
+  }
+  for (unsigned i = 0; i < 16u; ++i)
+    out[i] = __atomic_load_n(&native_charge_hyst_stats[i], __ATOMIC_RELAXED);
+  if (seq_out) *seq_out = 2u;
+  return 1;
+}
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1536];
+  char text[2048];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -402,6 +427,16 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_ct,
                      t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+  }
+  if (&native_charge_hyst_stats) {
+    int32_t h[16];
+    if (read_charge_hyst_snapshot(h, NULL) > 0) {
+      static const char f_ch[] BDE_DC =
+        "charge-hyst: active=%d st=%d target=%d/%d cmd=%d full1=%d pct=%d cd=%d in=%d out=%d trips=%d fs=%d sag=%d inv=%d\n";
+      int n = snprintf(text + at, sizeof text - at, f_ch,
+                       h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13]);
+      if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
+    }
   }
   if (&native_usb_stats) {
     static const char f_usb[] BDE_DC =
@@ -913,6 +948,13 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
   int value = (int)__atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE);
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
+  /* Mutual exclusion: while the opt-in wide-hysteresis limiter is enabled, refuse writes to the
+   * legacy static sysctl with EBUSY so userspace scripts cannot fight kernel hysteresis control. */
+  if (sheng_power_read_charge_hyst_target() != 0u) {
+    if (&sheng_charge_hyst_legacy_reqs)
+      __atomic_fetch_add(&sheng_charge_hyst_legacy_reqs, 1u, __ATOMIC_RELAXED);
+    return EBUSY;
+  }
   if (value < 0 || !sheng_power_charge_limit_valid((uint32_t)value)) return EINVAL;
   __atomic_store_n(&sheng_charge_limit_pct, (uint32_t)value, __ATOMIC_RELEASE);
   if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
@@ -921,6 +963,110 @@ static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 static const char d_charge_limit[] BDE_DC = "Opt-in battery charge limit percent (0=off, 60..95)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_charge_limit, "I",
             d_charge_limit);
+
+static int unixnu_charge_hyst_target SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_hyst_target) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_hyst_target, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_hyst_target_valid((uint32_t)value)) return EINVAL;
+  if (value == 0 && &sheng_charge_full_once)
+    __atomic_store_n(&sheng_charge_full_once, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&sheng_charge_hyst_target, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_hyst_target[] BDE_DC = "Opt-in wide-hysteresis charge limit target percent (0=off, 65..95)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_hyst_target, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_charge_hyst_target, "I", d_charge_hyst_target);
+
+static int unixnu_charge_hyst_band SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_hyst_band) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_hyst_band, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < 0 || !sheng_power_charge_hyst_band_valid((uint32_t)value)) return EINVAL;
+  __atomic_store_n(&sheng_charge_hyst_band, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_hyst_band[] BDE_DC = "Wide-hysteresis charge recharge band percent (2..20, default 5)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_hyst_band, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_charge_hyst_band, "I", d_charge_hyst_band);
+
+static int unixnu_charge_full_once SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_charge_full_once) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(&sheng_charge_full_once, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  if (value == 1 && sheng_power_read_charge_hyst_target() == 0u) return EINVAL;
+  __atomic_store_n(&sheng_charge_full_once, (uint32_t)value, __ATOMIC_RELEASE);
+  if (sheng_battery_charge_limit_refresh) sheng_battery_charge_limit_refresh();
+  return 0;
+}
+static const char d_charge_full_once[] BDE_DC = "One-shot temporary charge to 100% override (0=off, 1=charge once, auto-clears)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_full_once, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_charge_full_once, "I", d_charge_full_once);
+
+static int unixnu_charge_hyst_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_charge_hyst_stats) return ENOTSUP;
+  int32_t h[16];
+  uint32_t seqPublished = 0u;
+  const int snapRc = read_charge_hyst_snapshot(h, &seqPublished);
+  if (snapRc < 0) return EAGAIN;
+  const uint32_t legacyReqs = &sheng_charge_hyst_legacy_reqs
+                              ? __atomic_load_n(&sheng_charge_hyst_legacy_reqs, __ATOMIC_RELAXED) : 0u;
+  static const char kStates[7][12] BDE_DC = {"off", "charging", "bypass", "full-once", "cooldown", "failsafe", "init"};
+  static const char kInit[] BDE_DC = "init";
+  static const char kUnknown[] BDE_DC = "unknown";
+  static const char kModeHyst[] BDE_DC = "hysteresis";
+  static const char kModeOff[] BDE_DC = "off";
+  static const char kOwnerKernel[] BDE_DC = "kernel";
+  static const char kOwnerLegacy[] BDE_DC = "legacy";
+  const uint32_t cfgTarget = sheng_power_read_charge_hyst_target();
+  const uint32_t cfgBand = sheng_power_read_charge_hyst_band();
+  const bool earlyInit = (seqPublished == 0u && cfgTarget != 0u);
+  const int32_t active = earlyInit ? 1 : h[0];
+  const int32_t stIdx = h[1];
+  const char *stName = earlyInit ? kInit : ((stIdx >= 0 && stIdx < 7) ? kStates[stIdx] : kUnknown);
+  const int32_t target = earlyInit ? (int32_t)cfgTarget : h[2];
+  const int32_t band = earlyInit ? (int32_t)cfgBand : h[14];
+  const int32_t exitPct = earlyInit
+      ? (int32_t)((cfgTarget > cfgBand + SHENG_CHARGE_LIMIT_MIN) ? (cfgTarget - cfgBand) : SHENG_CHARGE_LIMIT_MIN)
+      : h[3];
+  const int32_t pct = earlyInit ? -1 : h[6];
+  const int32_t cmd = earlyInit ? 0 : h[4];
+  const int32_t fullOnce = earlyInit ? (int32_t)(sheng_power_read_charge_full_once() != 0u ? 1u : 0u) : h[5];
+  const int32_t trips = earlyInit ? 0 : h[10];
+  const int32_t fs = earlyInit ? 0 : h[11];
+  const int32_t cd = earlyInit ? 0 : h[7];
+  char text[256];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_hs[] BDE_DC =
+      "mode=%s active=%d owner=%s state=%s target=%d exit=%d band=%d cmd=%d full_once=%d pct=%d trips=%d fs=%d cooldown_s=%d legacy_req=%u\n";
+  const int n = snprintf(text, sizeof text, f_hs,
+                         active ? kModeHyst : kModeOff, active, active ? kOwnerKernel : kOwnerLegacy, stName,
+                         target, exitPct, band, cmd, fullOnce, pct, trips, fs, cd, legacyReqs);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_charge_hyst_status[] BDE_DC = "Wide-hysteresis charge limiter status and legacy handoff telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_hyst_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_charge_hyst_status, "A", d_charge_hyst_status);
 
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

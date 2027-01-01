@@ -769,7 +769,9 @@ int main(void)
         answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
         CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.charge_suspended_by_us == 0 && b.charge_limit_faulted == 1);
 
-        /* 12. Stuck disable (neither 0x02 nor 0x00 clears readback): bounded 1x 0x02 + 3x 0x00 -> faults cleanly, no loop. */
+        /* 12. Stuck disable (neither 0x02 nor 0x00 clears readback): bounded 1x 0x02 + 3x 0x00 ->
+         * faults cleanly without spin-loop, retains unconfirmed clear state (never wipes charge_suspended_by_us),
+         * retries after backoff cycles, and recovers once ADSP responds. */
         sheng_battmgr_set_charge_limit(&b, 0);
         sheng_battmgr_set_charge_limit(&b, 80);
         CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
@@ -783,7 +785,253 @@ int main(void)
             CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
             answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
         }
-        CHECK(b.charge_limit_faulted == 1 && b.charge_suspended_by_us == 0 && b.suspend_wanted == -1);
+        CHECK(b.charge_limit_faulted == 1 && b.smart_chg_clear_unconfirmed == 1 &&
+              b.charge_suspended_by_us == 1 && b.suspend_wanted == -1 &&
+              b.smart_chg_clear_backoff == SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES);
+        CHECK(sheng_battmgr_next(&b, request) == 0);
+        /* Periodic syncChargeLimit() calling set_charge_limit(0) every cycle must be strictly
+         * idempotent and never reset backoff, rounds, or stage-2 escalation. */
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(b.smart_chg_clear_backoff == SHENG_BATTMGR_CLEAR_BACKOFF_CYCLES &&
+              b.smart_chg_clear_rounds == 1 && b.smart_chg_clear_stage == 2 && b.suspend_wanted == -1);
+        /* Two backoff cycles stay quiet (no GLINK spam); on the 3rd cycle bounded retry fires and recovers. */
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_stage == 2);
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_stage == 2);
+        smart_chg_zero_clears = 1;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_clear_unconfirmed == 0 &&
+              b.charge_suspended_by_us == 0 && b.suspend_wanted == -1 && b.charge_limit_faulted == 1);
+
+        /* 12b. Capped stepped backoff (3, 6, 12, 24, 24), stage alternation after round saturation,
+         * and explicit wake retry_clear() preserving stage. */
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        smart_chg_mode_disable_clears = 0; smart_chg_zero_clears = 0;
+        sheng_battmgr_set_charge_limit(&b, 0);
+        const uint8_t expect_backoff[5] = { 3u, 6u, 12u, 24u, 24u };
+        for (unsigned round = 0; round < 5u; ++round) {
+            if (round > 0u) {
+                for (unsigned cyc = 0; cyc < expect_backoff[round - 1u]; ++cyc) {
+                    sheng_battmgr_set_charge_limit(&b, 0);
+                    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+                }
+            }
+            while (b.suspend_wanted == 0) {
+                CHECK(sheng_battmgr_next(&b, request) == 24);
+                answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+            }
+            CHECK(b.smart_chg_clear_unconfirmed == 1 && b.smart_chg_clear_rounds == (uint8_t)(round + 1u) &&
+                  b.smart_chg_clear_backoff == expect_backoff[round]);
+        }
+        CHECK(b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 24u);
+        /* Even when smart_chg_clear_rounds saturates at 255, alternating stage continues toggling 2 <-> 1. */
+        b.smart_chg_clear_rounds = 255u;
+        b.smart_chg_clear_alt = 1u;
+        b.smart_chg_clear_backoff = 1u;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2u);
+        while (b.suspend_wanted == 0) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        }
+        CHECK(b.smart_chg_clear_rounds == 255u && b.smart_chg_clear_stage == 1u);
+        b.smart_chg_clear_backoff = 1u;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 1u);
+        while (b.suspend_wanted == 0) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        }
+        CHECK(b.smart_chg_clear_rounds == 255u && b.smart_chg_clear_stage == 2u);
+
+        smart_chg_zero_clears = 1;
+        sheng_battmgr_retry_clear(&b);
+        CHECK(b.suspend_wanted == 0 && b.smart_chg_clear_stage == 2u && b.smart_chg_clear_backoff == 0u);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == 0u);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_clear_unconfirmed == 0 &&
+              b.charge_suspended_by_us == 0);
+
+        /* 12c. Stale BmSmartChg == 0 read earlier in the same refresh cycle must NEVER confirm an
+         * unconfirmed clear after a subsequent 0x70 enable + timed-out clear. */
+        sheng_battmgr_init(&b);
+        board_answers = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        /* Start a new refresh cycle and advance just past BmSmartChg (reading stale 0). */
+        sheng_battmgr_refresh(&b, 1);
+        while (b.cursor <= BmSmartChg) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply);
+            CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(((b.valid >> BmSmartChg) & 1u) != 0 && b.value[BmSmartChg] == 0);
+        /* Mid-cycle: enable 60% bypass (hardware becomes 2), then disable with 3 consecutive timeouts. */
+        sheng_battmgr_set_charge_limit(&b, 60);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_SMART_CHG);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 2);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_SMART_CHG);
+            sheng_battmgr_timeout(&b);
+        }
+        CHECK(b.smart_chg_clear_unconfirmed == 1u && b.smart_chg_read_gen != b.smart_chg_write_gen);
+        /* Finish the remainder of the in-progress cycle (BmHealth..BmThermalLevelMax): stale 0 MUST NOT confirm! */
+        while (b.cursor != 0xff) {
+            CHECK(sheng_battmgr_next(&b, request) == 24);
+            answer(request, reply);
+            const int r = sheng_battmgr_receive(&b, reply, 24);
+            if (r == BmCycleDone) break;
+            CHECK(r == BmAnswer);
+        }
+        CHECK(b.smart_chg_clear_unconfirmed == 1u && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        /* Explicit retry + real post-write read-back clears hardware and confirms cleanly. */
+        sheng_battmgr_retry_clear(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_SMART_CHG);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_clear_unconfirmed == 0u &&
+              b.charge_suspended_by_us == 0u && b.smart_chg_may_be_active == 0u);
+
+        /* 12d. Unconfirmed clear followed by a re-enable that NAKs 3x must still retain ownership
+         * (smart_chg_may_be_active == 1) and run fallback clear instead of stranding hardware 0x70. */
+        sheng_battmgr_init(&b);
+        board_answers = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1; smart_chg_set_result = 0;
+        b.cycles_done = 1;
+        /* Enable 60% ACKed (hardware becomes 2), read-back not yet completed. */
+        sheng_battmgr_set_charge_limit(&b, 60);
+        CHECK(sheng_battmgr_next(&b, request) == 24);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 2 && b.charge_suspended_by_us == 0u && b.smart_chg_may_be_active == 1u);
+        /* Clear 3x timeout -> unconfirmed clear. */
+        sheng_battmgr_set_charge_limit(&b, 0);
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == SHENG_BATTMGR_SMART_CHG);
+            sheng_battmgr_timeout(&b);
+        }
+        CHECK(b.smart_chg_clear_unconfirmed == 1u && b.smart_chg_may_be_active == 1u);
+        /* Switch to 80%, which NAKs all 3 tries -> MUST enter smart_chg_fallback_clear (never abandon 0x70). */
+        smart_chg_set_result = -5;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        for (unsigned i = 0; i < 3; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == ((80u << 16) | SHENG_SMART_CHG_NAV_ENABLE));
+            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(b.charge_limit_faulted == 1u && b.suspend_wanted == 0 && b.smart_chg_may_be_active == 1u);
+        /* Restore ADSP OK -> fallback clear emits NAV_DISABLE and confirms hardware == 0. */
+        smart_chg_set_result = 0;
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_may_be_active == 0u &&
+              b.smart_chg_clear_unconfirmed == 0u && b.charge_suspended_by_us == 0u);
+
+        /* 12e. Mixed timeout + NAK on first enable (try 1 times out after firmware applied 0x70,
+         * tries 2 & 3 NAK): smart_chg_may_be_active triggers fallback clear so hardware 0x70 is cleared. */
+        sheng_battmgr_init(&b);
+        board_answers = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        smart_chg_set_result = 0;
+        b.cycles_done = 1;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == ((80u << 16) | SHENG_SMART_CHG_NAV_ENABLE));
+        board[SHENG_BATTMGR_SMART_CHG] = 2; /* firmware silently applied 0x70 before timeout */
+        sheng_battmgr_timeout(&b);
+        CHECK(b.smart_chg_may_be_active == 1u);
+        smart_chg_set_result = -5;
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == ((80u << 16) | SHENG_SMART_CHG_NAV_ENABLE));
+            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        }
+        CHECK(b.charge_limit_faulted == 1u && b.suspend_wanted == 0 && b.smart_chg_may_be_active == 1u);
+        smart_chg_set_result = 0;
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.smart_chg_may_be_active == 0u &&
+              b.charge_suspended_by_us == 0u);
+
+        /* 13. GLINK channel_reset(): never touches firmware 0x70 if this driver never owned bypass,
+         * and reconciles/clears persisted 0x70 if this driver previously owned or was clearing bypass. */
+        sheng_battmgr_init(&b);
+        board[SHENG_BATTMGR_SMART_CHG] = 2; /* firmware-owned non-zero value while driver never used 0x70 */
+        sheng_battmgr_channel_reset(&b);
+        CHECK(b.smart_chg_hw_unknown == 0u && b.smart_chg_clear_unconfirmed == 0u && b.charge_suspended_by_us == 0u);
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        CHECK(sheng_battmgr_next(&b, request) == 0 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+
+        smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
+        sheng_battmgr_init(&b);
+        b.cycles_done = 1;
+        board[SHENG_BATTMGR_SMART_CHG] = 0;
+        sheng_battmgr_set_charge_limit(&b, 80);
+        CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(b.charge_suspended_by_us == 1 && board[SHENG_BATTMGR_SMART_CHG] == 2);
+        sheng_battmgr_channel_reset(&b);
+        CHECK(b.smart_chg_hw_unknown == 1u && b.smart_chg_clear_unconfirmed == 1u);
+        sheng_battmgr_set_charge_limit(&b, 0);
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        CHECK(b.smart_chg_hw_unknown == 0u && b.suspend_wanted == 0);
+        CHECK(sheng_battmgr_next(&b, request) == 24 &&
+              le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET &&
+              le32(request + 16) == SHENG_BATTMGR_SMART_CHG &&
+              le32(request + 20) == SHENG_SMART_CHG_NAV_DISABLE);
+        answer(request, reply); sheng_battmgr_receive(&b, reply, 24); run_cycle(&b);
+        CHECK(board[SHENG_BATTMGR_SMART_CHG] == 0 && b.charge_suspended_by_us == 0 &&
+              b.smart_chg_clear_unconfirmed == 0);
+
+        /* 14. Pre-clamp SoC bounds & dual-FG policy requirement:
+         *     negative/overflow gauges, out-of-range capacity, and missing dual-FG fields
+         *     must all yield soc_policy_valid == 0 (never let raw ~4%-offset BmCapacity drive hysteresis). */
+        sheng_battmgr_init(&b);
+        board_answers = 1;
+        battery[0] = 1; battery[2] = 1; battery[4] = 8200;
+        board[0x8a] = 3900; board[0x8b] = 5000; board[0xa6] = 3900; board[0xa7] = 5000;
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.charge_known && s.soc_policy_valid && s.percent == 78);
+        board[0x8a] = -1; board[0x8b] = 5000; board[0xa6] = 2500; board[0xa7] = 5000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(!s.soc_policy_valid);
+        board[0x8a] = 9999999; board[0x8b] = 5000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(!s.soc_policy_valid);
+        /* Over-range dual-FG (5500/5000 fails gauge bounds -> UI fallback; 5100/5000 -> 102% clamped) must yield soc_policy_valid == 0. */
+        board[0x8a] = 5500; board[0x8b] = 5000; board[0xa6] = 5500; board[0xa7] = 5000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 82 && !s.soc_policy_valid);
+        board[0x8a] = 5100; board[0x8b] = 5000; board[0xa6] = 5100; board[0xa7] = 5000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.percent == 100 && !s.soc_policy_valid);
+        board_answers = 0;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.charge_known && s.percent == 82 && !s.soc_policy_valid);
+        battery[4] = -500;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(!s.charge_known && !s.soc_policy_valid);
+        battery[4] = 20000;
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(!s.charge_known && !s.soc_policy_valid);
+        battery[4] = 8000;
         CHECK(sheng_battmgr_next(&b, request) == 0);
 
         smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;

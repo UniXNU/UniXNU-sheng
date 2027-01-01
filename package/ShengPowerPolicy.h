@@ -48,6 +48,11 @@ SHENG_PM_ENUM {
     SHENG_CHARGE_LIMIT_MIN   = 60u,
     SHENG_CHARGE_LIMIT_MAX   = 95u,
     SHENG_CHARGE_LIMIT_HYST  = 2u,
+    SHENG_CHARGE_HYST_DEFAULT_TARGET = 80u,
+    SHENG_CHARGE_HYST_TARGET_MIN     = 65u,
+    SHENG_CHARGE_HYST_DEFAULT_BAND   = 5u,
+    SHENG_CHARGE_HYST_BAND_MIN       = 2u,
+    SHENG_CHARGE_HYST_BAND_MAX       = 20u,
     SHENG_KB_BACKLIGHT_MAX   = 100u,
     SHENG_LED_MODE_AUTO      = 0u,
     SHENG_LED_MODE_OFF       = 1u,
@@ -72,6 +77,10 @@ SHENG_PM_ENUM {
 extern volatile uint32_t sheng_power_mode SHENG_PM_WEAK;
 extern volatile uint32_t sheng_pm_settings_mask SHENG_PM_WEAK;
 extern volatile uint32_t sheng_charge_limit_pct SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_hyst_target SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_hyst_band SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_full_once SHENG_PM_WEAK;
+extern volatile uint32_t sheng_charge_hyst_legacy_reqs SHENG_PM_WEAK;
 extern volatile uint32_t sheng_kb_backlight_level SHENG_PM_WEAK;
 extern volatile uint32_t sheng_led_mode SHENG_PM_WEAK;
 // [0] stage (1 probing, 2 registered, -1 no root domain, -2 thread fail), [1] PMSetting callbacks,
@@ -125,6 +134,16 @@ static inline bool sheng_power_charge_limit_valid(uint32_t pct)
     return pct == SHENG_CHARGE_LIMIT_OFF || (pct >= SHENG_CHARGE_LIMIT_MIN && pct <= SHENG_CHARGE_LIMIT_MAX);
 }
 
+static inline bool sheng_power_charge_hyst_target_valid(uint32_t pct)
+{
+    return pct == SHENG_CHARGE_LIMIT_OFF || (pct >= SHENG_CHARGE_HYST_TARGET_MIN && pct <= SHENG_CHARGE_LIMIT_MAX);
+}
+
+static inline bool sheng_power_charge_hyst_band_valid(uint32_t band)
+{
+    return band >= SHENG_CHARGE_HYST_BAND_MIN && band <= SHENG_CHARGE_HYST_BAND_MAX;
+}
+
 static inline bool sheng_power_kb_backlight_valid(uint32_t level)
 {
     return level <= SHENG_KB_BACKLIGHT_MAX;
@@ -176,6 +195,21 @@ static inline bool sheng_power_bit_enabled(uint32_t bit)
 static inline uint32_t sheng_power_read_charge_limit(void)
 {
     return SHENG_PM_PRESENT(sheng_charge_limit_pct) ? __atomic_load_n(&sheng_charge_limit_pct, __ATOMIC_ACQUIRE) : SHENG_CHARGE_LIMIT_OFF;
+}
+
+static inline uint32_t sheng_power_read_charge_hyst_target(void)
+{
+    return SHENG_PM_PRESENT(sheng_charge_hyst_target) ? __atomic_load_n(&sheng_charge_hyst_target, __ATOMIC_ACQUIRE) : SHENG_CHARGE_LIMIT_OFF;
+}
+
+static inline uint32_t sheng_power_read_charge_hyst_band(void)
+{
+    return SHENG_PM_PRESENT(sheng_charge_hyst_band) ? __atomic_load_n(&sheng_charge_hyst_band, __ATOMIC_ACQUIRE) : SHENG_CHARGE_HYST_DEFAULT_BAND;
+}
+
+static inline uint32_t sheng_power_read_charge_full_once(void)
+{
+    return SHENG_PM_PRESENT(sheng_charge_full_once) ? __atomic_load_n(&sheng_charge_full_once, __ATOMIC_ACQUIRE) : 0u;
 }
 
 static inline uint32_t sheng_power_read_kb_backlight(void)

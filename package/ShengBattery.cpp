@@ -35,6 +35,7 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
+#include "ShengChargeHysteresis.h"
 #include "ShengChargeThermal.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
@@ -44,6 +45,7 @@ extern "C" {
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_gpu_busy_pm __attribute__((weak_import));
+extern "C" volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
 extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
@@ -89,6 +91,12 @@ extern "C" {volatile int32_t native_charger_auth_stats[32];}
 // [8] applied_fcc_ma, [9] acked_fcc_ma, [10] thermal_sets, [11] fcc_sets,
 // [12] thermal_result, [13] fcc_result, [14] adc5_faults, [15] ct_ticks.
 extern "C" {volatile int32_t native_charge_thermal_stats[16];}
+// Wide-hysteresis hardware-bypass charge limiter telemetry (ShengChargeHysteresis.h):
+// [0] active, [1] state, [2] enter_pct, [3] exit_pct, [4] cmd_limit_pct, [5] full_once,
+// [6] last_soc, [7] cooldown_rem_s, [8] enters, [9] exits, [10] guardrail_trips, [11] failsafe_trips,
+// [12] low_vbus_streak, [13] invalid_soc_streak, [14] band_pct, [15] allow_thermal_bypass.
+extern "C" {volatile int32_t native_charge_hyst_stats[16];}
+extern "C" {volatile uint32_t native_charge_hyst_seq = 0;}
 
 #define SHENG_BAT_DC __attribute__((section("__DATA_CONST,__const")))
 
@@ -135,8 +143,16 @@ class ShengBattery : public IOPMPowerSource {
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
     bool serialPublished = false, lastChargeFaulted = false, thermalBypassEnabled = true;
-    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0, lastHystLoggedState = SHENG_CH_STATE_OFF, lastHystPublishedState = SHENG_CH_STATE_OFF;
     ShengBatteryThermalBypass thermalBypassState = {};
+    ShengChargeHyst chargeHyst = {};
+    ShengChargeHystOutput lastHystOut = {};
+    uint32_t lastHystEffectiveCmd = 0u;
+    ShengBatterySnapshot committedSnap = {};
+    bool committedSnapValid = false;
+    int committedAdapter = 0;
+    int32_t committedUsbMv = 0;
+    uint32_t vbusGuardEpoch = 1u, vbusInFlightEpoch = 0u, latestVbusEpoch = 0u, committedVbusEpoch = 0u;
     bool chargeThermalEnabled = true, adc5Probed = false, chargeThermalArmed = false, systemSleeping = false;
     uint8_t adc5ProbeCode = 0;
     IOMemoryMap *adc5ObsMap = nullptr, *adc5WrMap = nullptr;
@@ -181,7 +197,7 @@ class ShengBattery : public IOPMPowerSource {
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&self->sleepPending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
-        } else if (message == kIOMessageSystemHasPoweredOn) {
+        } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
             __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);
             self->inbox->interruptOccurred(nullptr, nullptr, 0);
         }
@@ -200,6 +216,8 @@ class ShengBattery : public IOPMPowerSource {
         if (!cableKnown || generation != cableGeneration) {
             cableKnown = true; cableGeneration = generation; usbDisconnected = false;
             sheng_charge_auth_reconnect(&auth, now);
+            vbusGuardEpoch++;
+            sheng_charge_hyst_reset_vbus_guard_epoch(&chargeHyst, vbusGuardEpoch);
             authTimer->cancelTimeout();
             sheng_battmgr_refresh(&bm, 1);
         }
@@ -574,15 +592,116 @@ class ShengBattery : public IOPMPowerSource {
         }
     }
 
-    void syncChargeLimit() {
+    void publishChargeHystStats(int32_t active, int32_t state, int32_t enterPct, int32_t exitPct,
+                                int32_t cmdLimit, int32_t fullOnce, int32_t lastSoc, int32_t cooldownRemS,
+                                int32_t bandPct, int32_t allowThermalBypass) {
+        const uint32_t seq = __atomic_load_n(&native_charge_hyst_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_seq, seq + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&native_charge_hyst_stats[0], active, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[1], state, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[2], enterPct, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[3], exitPct, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[4], cmdLimit, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[5], fullOnce, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[6], lastSoc, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[7], cooldownRemS, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[8], (int32_t)chargeHyst.enters, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[9], (int32_t)chargeHyst.exits, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[10], (int32_t)chargeHyst.guardrail_trips, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[11], (int32_t)chargeHyst.failsafe_trips, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[12], (int32_t)chargeHyst.low_vbus_streak, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[13], (int32_t)chargeHyst.invalid_soc_streak, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[14], bandPct, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_stats[15], allowThermalBypass, __ATOMIC_RELAXED);
+        __atomic_store_n(&native_charge_hyst_seq, seq + 2u, __ATOMIC_RELEASE);
+    }
+
+    void commitFullCycleSnapshot() {
+        sheng_battmgr_snapshot(&bm, &committedSnap);
+        committedSnapValid = true;
+        int adapter = 0;
+        if (committedSnap.external) {
+            const int usbAdap = ((bm.valid >> BmUsbAdapter) & 1u) ? bm.value[BmUsbAdapter] : 0;
+            const int usbType = ((bm.valid >> BmUsbType) & 1u) ? bm.value[BmUsbType] : 0;
+            const int realType = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+            adapter = usbAdap > 0 ? usbAdap : usbType;
+            if (adapter < 6 && realType >= 6 && realType <= 8) adapter = realType;
+        }
+        committedAdapter = adapter;
+        committedUsbMv = ((bm.valid >> BmUsbVoltage) & 1u) ? (bm.value[BmUsbVoltage] / 1000) : 0;
+        committedVbusEpoch = ((bm.valid >> BmUsbVoltage) & 1u) ? latestVbusEpoch : 0u;
+    }
+
+    void syncChargeLimit(bool acPendingDrop = false, int debouncedExtOverride = -1) {
         static const char kModeOff[] SHENG_BAT_DC = "off";
         static const char kModeNav[] SHENG_BAT_DC = "nav";
         static const char kModeGlobal[] SHENG_BAT_DC = "global";
+        /* Always evaluate policy against the last complete refresh-cycle snapshot so mid-cycle
+         * partial reads (e.g. raw BmCapacity arriving before dual fuel gauges) cannot mis-trigger. */
+        ShengBatterySnapshot s = {};
+        if (committedSnapValid) s = committedSnap;
+
+        const uint32_t hystTarget = sheng_power_read_charge_hyst_target();
+        const uint32_t hystBand = sheng_power_read_charge_hyst_band();
+        const uint32_t fullOnce = sheng_power_read_charge_full_once();
+        const bool effExtKnown = committedSnapValid &&
+            ((debouncedExtOverride >= 0) || (acDebounce.effective >= 0) || (s.external_known != 0));
+        const bool effExt = (debouncedExtOverride >= 0) ? (debouncedExtOverride != 0)
+                            : (acDebounce.effective >= 0) ? (acDebounce.effective != 0) : (s.external != 0);
+        const int adapter = (committedSnapValid && effExt) ? committedAdapter : 0;
+        const int32_t battTempMc = (committedSnapValid && s.temperature_valid) ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+        const int32_t usbMv = committedSnapValid ? committedUsbMv : 0;
+        const bool ucsiValid = (&native_usb_stats != nullptr);
+        const uint32_t ucsiChg = ucsiValid
+            ? (__atomic_load_n(&native_usb_stats[43], __ATOMIC_RELAXED) & 0xffffu)
+            : 0u;
+        const bool policySocKnown = committedSnapValid && s.charge_known && s.soc_policy_valid;
+
+        ShengChargeHystInput hin = {};
+        hin.target_pct = hystTarget;
+        hin.band_pct = hystBand;
+        hin.full_once_req = fullOnce ? 1u : 0u;
+        hin.present = (committedSnapValid && s.present) ? 1u : 0u;
+        hin.external_known = effExtKnown ? 1u : 0u;
+        hin.external = effExt ? 1u : 0u;
+        hin.ac_pending_drop = (acPendingDrop || acDebounce.drop_pending != 0) ? 1u : 0u;
+        hin.charge_known = policySocKnown ? 1u : 0u;
+        hin.soc_pct = policySocKnown ? (int32_t)s.percent : -1;
+        hin.fully_charged = (committedSnapValid && s.fully_charged) ? 1u : 0u;
+        hin.temp_valid = (committedSnapValid && s.temperature_valid) ? 1u : 0u;
+        hin.batt_temp_mc = (committedSnapValid && s.temperature_valid) ? battTempMc : 0;
+        hin.is_pd_adapter = (adapter >= 6 && adapter <= 8) ? 1u : 0u;
+        hin.usb_mv = usbMv;
+        hin.vbus_sample_epoch = committedSnapValid ? committedVbusEpoch : 0u;
+        hin.ucsi_valid = ucsiValid ? 1u : 0u;
+        hin.ucsi_chg = ucsiChg;
+        hin.adsp_faulted = bm.charge_limit_faulted ? 1u : 0u;
+        hin.sleeping = systemSleeping ? 1u : 0u;
+        hin.cycle_seq = bm.cycles_done;
+        hin.now_ms = chargeNowMs();
+
+        ShengChargeHystOutput hout = {};
+        sheng_charge_hyst_step(&chargeHyst, &hin, &hout);
+        if (hout.clear_full_once && &sheng_charge_full_once) {
+            uint32_t expected = 1u;
+            __atomic_compare_exchange_n(&sheng_charge_full_once, &expected, 0u, false,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+        /* Allow explicit disable (target=0) to clear a latched ShengBattmgr fault once
+         * hardware 0x70 release is confirmed (never hide an unconfirmed clear). */
+        if (hystTarget == 0u && bm.charge_limit_pct == 0u && bm.charge_limit_faulted != 0u &&
+            !bm.smart_chg_clear_unconfirmed && bm.suspend_in_flight < 0) {
+            bm.charge_limit_faulted = 0u;
+        }
+        lastHystOut = hout;
+
         const uint32_t userLimit = sheng_power_read_charge_limit();
-        uint32_t limit = userLimit;
-        if (userLimit == 0u) {
-            ShengBatterySnapshot s;
-            sheng_battmgr_snapshot(&bm, &s);
+        uint32_t limit = hout.active ? hout.cmd_limit_pct : userLimit;
+        const bool evalThermalBypass = hout.active
+                                       ? (hout.cmd_limit_pct == 0u && hout.allow_thermal_bypass != 0u)
+                                       : (userLimit == 0u);
+        if (evalThermalBypass) {
             int32_t maxSocMc = THERMAL_NONE;
             ShengThermalBoostSnapshot tsnap;
             if (&sheng_thermal_boost_snapshot && sheng_thermal_boost_snapshot(&tsnap)) {
@@ -593,15 +712,45 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
-            const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
             const int32_t virtSkinMc = (chargeThermalEnabled && chargeThermal.has_virtual)
                                        ? chargeThermal.virtual_mc : THERMAL_NONE;
+            int tbExt = 0;
+            int tbSoc = -1;
+            int32_t tbBattTempMc = battTempMc;
+            if (hout.active) {
+                tbExt = (effExtKnown && effExt) ? 1 : 0;
+                tbSoc = (committedSnapValid && s.present && policySocKnown) ? s.percent : -1;
+            } else {
+                /* Preserve exact legacy snapshot semantics when wide-hysteresis limiter is disabled. */
+                ShengBatterySnapshot liveS;
+                sheng_battmgr_snapshot(&bm, &liveS);
+                tbExt = (liveS.external_known && liveS.external) ? 1 : 0;
+                tbSoc = liveS.present ? liveS.percent : -1;
+                tbBattTempMc = liveS.temperature_valid ? (int32_t)liveS.temperature * 10 : THERMAL_NONE;
+            }
             limit = sheng_battery_thermal_bypass_step_v2(
-                &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
-                maxSocMc, battTempMc, virtSkinMc, chargeNowMs());
+                &thermalBypassState, thermalBypassEnabled ? 1 : 0, 0u,
+                tbExt, tbSoc, maxSocMc, tbBattTempMc, virtSkinMc, chargeNowMs());
         } else {
             thermalBypassState = {};
+        }
+        lastHystEffectiveCmd = limit;
+
+        const uint8_t pubState = (!committedSnapValid && hout.active)
+            ? (uint8_t)SHENG_CH_STATE_INIT : hout.state;
+        lastHystPublishedState = pubState;
+        publishChargeHystStats(
+            (int32_t)hout.active, (int32_t)pubState, (int32_t)hout.enter_pct, (int32_t)hout.exit_pct,
+            (int32_t)limit, (int32_t)(sheng_power_read_charge_full_once() != 0u ? 1u : 0u),
+            policySocKnown ? (int32_t)s.percent : -1, (int32_t)hout.cooldown_rem_s,
+            (int32_t)sheng_ch_sanitize_band(hystBand), (int32_t)hout.allow_thermal_bypass);
+
+        if (pubState != lastHystLoggedState) {
+            lastHystLoggedState = pubState;
+            IOLog("sheng battery: charge-hyst state=%s target=%u/%u cmd=%u%% pct=%d trips=%u\n",
+                  sheng_ch_state_name(pubState), (unsigned)hout.enter_pct, (unsigned)hout.exit_pct,
+                  (unsigned)limit, policySocKnown ? s.percent : -1,
+                  (unsigned)chargeHyst.guardrail_trips);
         }
         sheng_battmgr_set_charge_limit(&bm, limit);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
@@ -627,6 +776,7 @@ class ShengBattery : public IOPMPowerSource {
             bm.suspend_in_flight >= 0 || bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
+        if (n && bm.in_flight && bm.cursor == BmUsbVoltage) vbusInFlightEpoch = vbusGuardEpoch;
         if (!n) {
             if (auth.state == ChargeHostRole) {
                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
@@ -665,6 +815,17 @@ class ShengBattery : public IOPMPowerSource {
         if (symbol && str) setPSProperty(symbol, str);
         OSSafeReleaseNULL(str); OSSafeReleaseNULL(symbol);
     }
+    void publishChargeHystProperties() {
+        static const char kModeHyst[] SHENG_BAT_DC = "kernel-hysteresis-v1";
+        static const char kModeOff[] SHENG_BAT_DC = "off";
+        string("UnixnuChargeLimitMode", lastHystOut.active ? kModeHyst : kModeOff);
+        flag("UnixnuChargeHystEnabled", lastHystOut.active != 0);
+        string("UnixnuChargeHystState", sheng_ch_state_name(lastHystPublishedState));
+        number("UnixnuChargeHystTarget", lastHystOut.enter_pct);
+        number("UnixnuChargeHystExit", lastHystOut.exit_pct);
+        number("UnixnuChargeHystBypassCmd", lastHystEffectiveCmd);
+        flag("UnixnuChargeFullOnce", sheng_power_read_charge_full_once() != 0);
+    }
     void recordRaw() {
         static const int fields[8] = {BmCapacity, BmGauge1Remaining, BmGauge1Full, BmGauge2Remaining, BmGauge2Full, BmTemperature, BmCurrent, -1};
         for (unsigned i = 0; i < 7; ++i) native_battery_raw[i] = (bm.valid >> fields[i]) & 1u ? bm.value[fields[i]] : -999999;
@@ -695,14 +856,15 @@ class ShengBattery : public IOPMPowerSource {
         native_charger_stats[15] = bm.limit_result;
     }
     void publish() {
-        syncChargeLimit();
-        ShengBatterySnapshot s;
-        sheng_battmgr_snapshot(&bm, &s);
+        commitFullCycleSnapshot();
+        ShengBatterySnapshot s = committedSnap;
         int debouncedExternal = s.external;
         const int debounceState = sheng_battmgr_ac_debounce(
             &acDebounce, s.external_known, s.external,
             ucsiExplicitlyDisconnected() ? 1 : 0, chargeNowMs(), &debouncedExternal);
         const bool acPendingDrop = debounceState == BmAcDebouncePending;
+        syncChargeLimit(acPendingDrop, s.external_known ? debouncedExternal : -1);
+        sheng_battmgr_snapshot(&bm, &s);
         if (acPendingDrop) {
             if (!acDebounceArmed && acDebounceTimer) {
                 acDebounceArmed = true;
@@ -759,6 +921,7 @@ class ShengBattery : public IOPMPowerSource {
         }
         string(kIOPMPSBatteryHealthKey, s.health_good ? "Good" : "Check Battery");
         number("PermanentFailureStatus", 0);
+        publishChargeHystProperties();
         if (s.max_capacity_percent > 0) number("MaximumCapacityPercent", s.max_capacity_percent);
         number("InstantAmperage", s.current_ma);
         if (s.temperature_valid) number("Temperature", s.temperature);
@@ -843,8 +1006,12 @@ class ShengBattery : public IOPMPowerSource {
         if (chargeThermalEnabled && s.external_known) {
             const bool ext = s.external != 0;
             if (change == BmPowerConnected || change == BmPowerDisconnected || (ext && !chargeThermal.active)) {
+                const uint8_t prevState = lastHystPublishedState;
+                const uint32_t prevCmd = lastHystEffectiveCmd;
                 stepChargeThermal(ext);
                 syncChargeLimit();
+                if (lastHystPublishedState != prevState || lastHystEffectiveCmd != prevCmd)
+                    publishChargeHystProperties();
             }
             updateChargeThermalTimer(ext);
             if (change != BmPowerSame && refresh) refresh->setTimeoutMS(refreshIntervalMs());
@@ -934,10 +1101,23 @@ class ShengBattery : public IOPMPowerSource {
                 self->chargeThermalArmed = false;
                 self->lastCtMs = 0;
                 sheng_ct_init(&self->chargeThermal);
-                self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                sheng_battmgr_ac_debounce_init(&self->acDebounce);
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
-                sheng_battmgr_init(&self->bm);
+                sheng_charge_hyst_init(&self->chargeHyst);
+                self->lastHystOut = {};
+                self->lastHystEffectiveCmd = 0u;
+                self->lastHystLoggedState = SHENG_CH_STATE_OFF;
+                self->lastHystPublishedState = SHENG_CH_STATE_OFF;
+                self->committedSnap = {};
+                self->committedSnapValid = false;
+                self->committedAdapter = 0;
+                self->committedUsbMv = 0;
+                self->vbusInFlightEpoch = 0u;
+                self->latestVbusEpoch = 0u;
+                self->committedVbusEpoch = 0u;
+                self->vbusGuardEpoch++;
+                sheng_battmgr_channel_reset(&self->bm);
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
@@ -984,10 +1164,23 @@ class ShengBattery : public IOPMPowerSource {
                 self->chargeThermalArmed = false;
                 self->lastCtMs = 0;
                 sheng_ct_init(&self->chargeThermal);
-                self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                sheng_battmgr_ac_debounce_init(&self->acDebounce);
                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
                 self->lastChargeFaulted = false;
-                sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
+                sheng_charge_hyst_init(&self->chargeHyst);
+                self->lastHystOut = {};
+                self->lastHystEffectiveCmd = 0u;
+                self->lastHystLoggedState = SHENG_CH_STATE_OFF;
+                self->lastHystPublishedState = SHENG_CH_STATE_OFF;
+                self->committedSnap = {};
+                self->committedSnapValid = false;
+                self->committedAdapter = 0;
+                self->committedUsbMv = 0;
+                self->vbusInFlightEpoch = 0u;
+                self->latestVbusEpoch = 0u;
+                self->committedVbusEpoch = 0u;
+                self->vbusGuardEpoch++;
+                sheng_battmgr_channel_reset(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
             }
@@ -996,11 +1189,20 @@ class ShengBattery : public IOPMPowerSource {
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
+            if (self->wasUp && sheng_power_read_charge_hyst_target() != 0u) {
+                self->syncChargeLimit();
+                self->pump();
+            }
         }
         if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = false;
             self->lastCtMs = 0;
+            /* Reset VBUS sag memory with a fresh wake epoch so pre-sleep cached 9V readings
+             * cannot re-arm pd_high_vbus_seen before a post-wake BmUsbVoltage sample arrives. */
+            self->vbusGuardEpoch++;
+            sheng_charge_hyst_reset_vbus_guard_epoch(&self->chargeHyst, self->vbusGuardEpoch);
             if (self->wasUp) {
+                sheng_battmgr_retry_clear(&self->bm);
                 if (self->auth.state == ChargeDone || self->auth.state == ChargeFailed)
                     self->auth.due_ms = chargeNowMs();
                 if (sheng_dp_altmode_start && self->panTimer && !self->panAcked) {
@@ -1071,7 +1273,11 @@ class ShengBattery : public IOPMPowerSource {
                 continue;
             }
             const bool onlineReply = self->bm.in_flight && self->bm.cursor == BmUsbOnline;
+            const bool vbusReply = self->bm.in_flight && self->bm.cursor == BmUsbVoltage;
             const int result = sheng_battmgr_receive(&self->bm, data, length);
+            if (vbusReply && (result == BmAnswer || result == BmCycleDone) && ((self->bm.valid >> BmUsbVoltage) & 1u)) {
+                self->latestVbusEpoch = self->vbusInFlightEpoch;
+            }
             if (onlineReply && (result == BmAnswer || result == BmCycleDone) && (self->bm.valid >> BmUsbOnline) & 1) {
                 self->usbDisconnected = self->bm.value[BmUsbOnline] == 0;
                 if (self->usbDisconnected) {
@@ -1111,6 +1317,36 @@ public:
         sheng_battmgr_init(&bm);
         sheng_battmgr_ac_debounce_init(&acDebounce);
         sheng_ct_init(&chargeThermal);
+        sheng_charge_hyst_init(&chargeHyst);
+        static const char kArgChargeHyst[] SHENG_BAT_DC = "charge-hyst";
+        uint32_t chargeHystArg = 0;
+        if (PE_parse_boot_argn(kArgChargeHyst, &chargeHystArg, sizeof chargeHystArg)) {
+            if (&sheng_charge_hyst_target)
+                __atomic_store_n(&sheng_charge_hyst_target, sheng_ch_sanitize_target(chargeHystArg), __ATOMIC_RELEASE);
+        }
+        static const char kArgChargeHystBand[] SHENG_BAT_DC = "charge-hyst-band";
+        uint32_t chargeHystBandArg = 0;
+        if (PE_parse_boot_argn(kArgChargeHystBand, &chargeHystBandArg, sizeof chargeHystBandArg)) {
+            if (&sheng_charge_hyst_band)
+                __atomic_store_n(&sheng_charge_hyst_band, sheng_ch_sanitize_band(chargeHystBandArg), __ATOMIC_RELEASE);
+        }
+        {
+            const uint32_t initTarget = sheng_ch_sanitize_target(sheng_power_read_charge_hyst_target());
+            const uint32_t initBand = sheng_ch_sanitize_band(sheng_power_read_charge_hyst_band());
+            const uint8_t initState = initTarget != 0u ? (uint8_t)SHENG_CH_STATE_INIT : (uint8_t)SHENG_CH_STATE_OFF;
+            lastHystPublishedState = initState;
+            publishChargeHystStats(
+                initTarget != 0u ? 1 : 0,
+                (int32_t)initState,
+                (int32_t)initTarget,
+                (int32_t)sheng_ch_compute_exit_pct(initTarget, initBand),
+                0,
+                (int32_t)(sheng_power_read_charge_full_once() != 0u ? 1u : 0u),
+                -1,
+                0,
+                (int32_t)initBand,
+                1);
+        }
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
