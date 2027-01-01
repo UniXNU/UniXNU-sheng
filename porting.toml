@@ -1676,6 +1676,11 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py"
 result = "The external timing query preserved the live request. Repeated family queue clears kept the CTL_1 slot pinned until confirmation or a completed stop. Both C and C++ DisplayPort core tests passed 302 checks each and the pipe suite passed 2054. External output and mirroring still need device testing."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
+result = "The sheng-peek log uses VM_OBJECT_NULL when vm_fault_page returns no top page. The dyld pager changes leave USB code unchanged."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2462,6 +2467,11 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-dpu9-planar-host.py"
 result = "Regenerated 29 methods, 211 names and the original bindings for slots 100 and 471. Missing planar and original bindings were rejected. The 24A446 fixture retained its timeout callback and fallback accessors."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/series"
+result = "dyld-pager-interrupted-peek.patch follows vmwait-dyld-pager-source-release.patch so the pager releases the source page before a neighbouring fault can end the request."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -2920,6 +2930,11 @@ revision = "611012b11eaf63c5c9631144757cf74af945e759"
 command = "python3 scripts/check-dpu9-video-diag-host.py && python3 scripts/check-plane-diag-host.py && python3 scripts/check-log-formats.py"
 result = "Verified the motion and video rows with absent counters, ordered values, maximum values and the report length guard. Plane and video store parsing passed. All 183 IOLog calls used literal formats. Motion counts successful submissions. Panel confirmation still uses the layer latch counters."
 
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-dyld-pager-host.py"
+result = "The host test runs dyld_pager_peek and dyld_pager_data_request from the prepared XNU source with simulated faults and fixups. Cases include interrupted waits, busy pages and a missing top page."
+
 [[area]]
 id = "arm64e-os"
 status = "planned"
@@ -3014,6 +3029,11 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check (base and +9 shifted) against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Temporary workaround for deterministic dyld arm64e slice offset 0x120000 initial-page CS mismatch on macOS 27.3 (26C5035r) so fsck/launchd can spawn while root cause is investigated. Logs once; all other binaries and pages keep full enforcement. Host patch check PASS; pending CI and device verification."
+
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/dyld-pager-interrupted-peek.patch"
+result = "On 4 KiB kernels, a request for part of a 16 KiB fixup page propagates MACH_SEND_INTERRUPTED or KERN_ALREADY_WAITING when a neighbouring read is interrupted or busy, without reporting a slide error."
 
 [[area]]
 id = "video"
