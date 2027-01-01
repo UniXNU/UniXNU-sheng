@@ -721,7 +721,7 @@ dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits
 if paired:
     # Compile both translation units against the same optional capabilities.
     dpu9_extra = ('-I', str(frontend), '-DSHENG_DPU_PHYSICAL_DISPLAY=1', *dpu9_extra)
-for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
+for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('ShengMemoryInfo', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('ShengFastRpc', ('-Oz',)), ('AudioProbe', audio_extra),
@@ -1254,6 +1254,7 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
+            'ShengMemoryInfo.cpp', 'ShengMemoryInfo.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',

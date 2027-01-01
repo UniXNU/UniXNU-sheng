@@ -541,6 +541,7 @@ extern void sheng_cpufreq_probe(void);
 extern void sheng_thermal_probe(void) __attribute__((weak_import));       // ThermalProbe.cpp, thermal=1
 extern void sheng_thermal_level_probe(void) __attribute__((weak_import)); // ThermalLevel.cpp, thermal-level=1
 extern void sheng_board_clock_probe(void) __attribute__((weak_import));   // BoardClock.cpp, board-clock=<bits>
+extern void sheng_memory_info_probe(void);                                // ShengMemoryInfo.cpp, SMEM DDR type/vendor
 extern void sheng_gpu_pool_probe(void) __attribute__((weak_import));      // GpuMemoryPool.cpp, before the GPU driver allocates
 extern void sheng_gpu_power_probe(void);
 extern "C" void sheng_video_probe(void) __attribute__((weak_import));
@@ -695,6 +696,7 @@ void native_legacy_display_late_probe(void) {
     if (sheng_software_aes_probe) sheng_software_aes_probe();
 #endif
     native_keystore_probe();
+    sheng_memory_info_probe();
     sheng_cpufreq_probe();
     if (sheng_thermal_probe) sheng_thermal_probe();
     if (sheng_thermal_level_probe) sheng_thermal_level_probe();
