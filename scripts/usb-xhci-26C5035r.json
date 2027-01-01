@@ -2311,9 +2311,9 @@
    "parameters": ""
   },
   "390": {
-   "name": "opaque390_117154",
-   "returns": "void",
-   "parameters": ""
+   "name": "isochronousFilterInterrupt",
+   "returns": "bool",
+   "parameters": "IOFilterInterruptEventSource *"
   },
   "391": {
    "name": "isochronousInterrupt",

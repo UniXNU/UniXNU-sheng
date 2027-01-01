@@ -862,6 +862,7 @@ extern size_t qcom_dwc3_format_diag(char *out, size_t capacity) __attribute__((w
 static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&qcom_dwc3_format_diag) return ENOTSUP;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
   const size_t capacity = 4096u;
   char *text = IOMallocData(capacity);
   if (!text) return ENOMEM;
