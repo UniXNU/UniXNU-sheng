@@ -1,0 +1,95 @@
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:59:36 +0800
+Subject: [PATCH] arm64: declare FEAT_TLBIRANGE for sheng
+
+The SM8550 Cortex-X3/A715/A710/A510 cores implement FEAT_TLBIRANGE,
+but the BCM2837 board configuration did not declare it. Unmapping more
+than 1 MiB dropped every translation of the process, and clearing the
+reference bits of a range, which madvise() does, went page by page.
+
+Declare the feature. The sheng XNU compiler target does not enable the
+tlb-rmi assembler feature by default, so add the .arch_extension directive
+to the range TLBI inline asm sites without changing the compiler target
+of unrelated code.
+
+Adapted from OnePlus Pad 2 Pro v1.3.0
+arm64-invalidate-TLB-ranges-with-one-instruction.patch.
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -24,6 +24,8 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/* SM8550 Cortex-X3/A715/A710/A510 cores implement FEAT_TLBIRANGE. */
++#define __ARM_RANGE_TLBI__        1
+ /* sheng: the ADT marks A510 cores as an E cluster and the rest as a P cluster, scheduled by Edge. */
+ #define __ARM_AMP__               1
+ 
+diff --git a/osfmk/arm64/tlb.h b/osfmk/arm64/tlb.h
+--- a/osfmk/arm64/tlb.h
++++ b/osfmk/arm64/tlb.h
+@@ -393,20 +393,20 @@
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvale1isnxs, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvale1is, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvae1isnxs, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvae1is, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -427,20 +427,20 @@
+ 	if (last_level_only) {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaale1isnxs, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaale1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaale1is, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaale1is, %0" : : "r"(val));
+ 		}
+ 	} else {
+ #if HAS_FEAT_XS
+ 		if (__probable(!strong)) {
+-			asm volatile ("tlbi rvaae1isnxs, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaae1isnxs, %0" : : "r"(val));
+ 		} else
+ #endif /* HAS_FEAT_XS */
+ 		{
+-			asm volatile ("tlbi rvaae1is, %0" : : "r"(val));
++			asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaae1is, %0" : : "r"(val));
+ 		}
+ 	}
+ }
+@@ -459,9 +459,9 @@
+ flush_core_tlb_allrange_async(uint64_t val)
+ {
+ #if HAS_FEAT_XS
+-	asm volatile ("tlbi rvaae1nxs, %0" : : "r"(val));
+-#else
+-	asm volatile ("tlbi rvaae1, %0" : : "r"(val));
++	asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaae1nxs, %0" : : "r"(val));
++#else
++	asm volatile (".arch_extension tlb-rmi\n\ttlbi rvaae1, %0" : : "r"(val));
+ #endif /* HAS_FEAT_XS */
+ }
+ 
