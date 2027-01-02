@@ -72,6 +72,8 @@ static void setup(unsigned lun=4) {
   disks={};gHost.ready=true;gHost.poisoned=false;gHostPanic=false;
   std::array<uint8_t,4*B> array{};
   entry(array.data(),"boot_a",10,19,1,0x7f);entry(array.data()+128,"boot_b",30,39,2,0x02);
+  entry(array.data()+256,"init_boot_a",40,49,3,0x7f);entry(array.data()+384,"init_boot_b",50,59,4,0x02);
+  entry(array.data()+512,"misc",60,69,5,0x00);
   const uint32_t crc=ss_crc32(array.data(),array.size());
   for(unsigned i=0;i<4;++i) {
     memcpy(disks[lun][2+i].data(),array.data()+i*B,B);
@@ -88,9 +90,12 @@ static bool valid(unsigned h,unsigned e,unsigned lun=4) {
 int main() {
   setup();assert(native_ufs_set_active_slot(1)==0);
   assert((writes==std::vector<unsigned>{95,96,97,98,99,2,3,4,5,1}));
-  assert(valid(1,2)&&valid(99,95));assert(disks[4][2][54]==0x42 && disks[4][2][128+54]==0x3f);
+  assert(valid(1,2)&&valid(99,95));
+  assert(disks[4][2][54]==0x42 && disks[4][2][128+54]==0x3f);
+  assert(disks[4][2][256+54]==0x42 && disks[4][2][384+54]==0x3f);
+  assert(disks[4][2][512+54]==0x00);
   assert(disks[4][95]==disks[4][2]);writes.clear();assert(native_ufs_set_active_slot(1)==0&&writes.empty());
-  puts("PASS valid nonzero LUN, backup-first, both CRCs, already-selected no writes");
+  puts("PASS valid nonzero LUN, all _a/_b synced, non-slotted untouched, backup-first, both CRCs, already-selected no writes");
   setup();disks[4][95][5]^=1;assert(native_ufs_set_active_slot(1)==-14&&writes.empty());
   setup();disks[4][99][16]^=1;assert(native_ufs_set_active_slot(1)==-3&&writes.empty());
   setup();shortCapacity=true;assert(native_ufs_set_active_slot(1)==-11&&writes.empty());
