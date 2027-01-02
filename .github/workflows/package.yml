@@ -207,6 +207,27 @@ jobs:
           p.write_text(text.replace(old, new, 1))
           print("Patched RootLayout.h -> linux")
           PY
+          cp device/package/SlotSwitch.h device/drivers/ShengUfs/SlotSwitch.h
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("device/drivers/ShengUfs/NativeUfs.cpp")
+          text = p.read_text()
+          if "native_ufs_set_active_slot" not in text:
+              stub = """
+          #include "SlotSwitch.h"
+          extern "C" int native_ufs_set_active_slot(int slot) {
+            auto rd = [](uint8_t lun, uint64_t lba, uint32_t count, void *dst) -> bool {
+              return hostRead4k(lun, lba, count, dst) == kIOReturnSuccess;
+            };
+            auto wr = [](uint8_t lun, uint64_t lba, uint32_t count, const void *src) -> bool {
+              return hostWrite4k(lun, lba, count, src, true) == kIOReturnSuccess;
+            };
+            return ss_set_active_slot(slot, rd, wr);
+          }
+          """
+              p.write_text(text + stub)
+              print("Appended native_ufs_set_active_slot to NativeUfs.cpp")
+          PY
 
       - name: patch QcomCamera with PR #1 10-bit BT.709 ISP overhaul
         run: |
