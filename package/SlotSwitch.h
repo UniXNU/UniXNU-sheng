@@ -3,7 +3,10 @@
 // Minimal, guarded UFS GPT A/B slot switcher for Qualcomm SM8550 (boot_a / boot_b).
 // Updates ONLY the A/B attribute byte (offset 54) of boot_a and boot_b in both
 // primary and backup GPTs, recomputing entry-array and header CRC32s.
-// Writes nothing if any signature, geometry, or CRC32 pre-check fails.
+// Writes nothing if signature, geometry, CRC32 or mirror checks fail.
+// The caller must serialize the entire operation and provide a private,
+// metadata-only writer. The ordinary userdata/log writer must remain unchanged.
+// Commit the backup first and verify it before touching the primary copy.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -48,7 +51,11 @@ static inline bool ss_header_ok(const uint8_t *hdr, uint32_t *hdrSize,
                                 uint64_t *altLba, uint64_t *entriesLba,
                                 uint32_t *entryCount, uint32_t *entrySize,
                                 uint32_t *entriesCrc) {
-  if (memcmp(hdr, "EFI PART", 8) != 0) return false;
+  if (memcmp(hdr, "EFI PART", 8) != 0 || ss_le32(hdr+8)!=0x10000u ||
+      ss_le32(hdr+20)!=0) return false;
+  bool diskGuid=false;
+  for (unsigned i=56;i<72;++i) diskGuid |= hdr[i]!=0;
+  if (!diskGuid) return false;
   uint32_t hs = ss_le32(hdr + 12);
   if (hs < 92 || hs > 4096) return false;
   if (ss_crc32(hdr, hs, true) != ss_le32(hdr + 16)) return false;
@@ -64,64 +71,117 @@ static inline bool ss_header_ok(const uint8_t *hdr, uint32_t *hdrSize,
   return true;
 }
 
-template <typename ReadFn, typename WriteFn>
-static int ss_set_active_slot(int targetSlot, ReadFn read4k, WriteFn write4k) {
-  if (targetSlot != 0 && targetSlot != 1) return -1;
+static inline bool ss_sum_le(uint64_t first, uint64_t count, uint64_t limit) {
+  return first <= limit && count <= limit - first;
+}
 
-  static uint8_t priHdr[4096];
-  static uint8_t bakHdr[4096];
-  static uint8_t entries[16384]; // max 128 * 128 = 16 KiB (4 x 4096)
-
-  for (uint8_t lun = 0; lun < 8; ++lun) {
-    if (!read4k(lun, 1, 1, priHdr)) continue;
-    uint32_t hs = 0, ec = 0, es = 0, entCrc = 0;
-    uint64_t altLba = 0, entLba = 0;
-    if (!ss_header_ok(priHdr, &hs, &altLba, &entLba, &ec, &es, &entCrc)) continue;
-
-    uint32_t entBytes = ec * es;
-    uint32_t entBlocks = (entBytes + 4095u) / 4096u;
-    if (entBlocks == 0 || entBlocks > 4) continue;
-    if (!read4k(lun, entLba, entBlocks, entries)) continue;
-    if (ss_crc32(entries, entBytes, false) != entCrc) continue;
-
-    int idxA = -1, idxB = -1;
-    for (uint32_t i = 0; i < ec; ++i) {
-      const uint8_t *e = entries + i * es;
-      if (ss_name_eq(e, "boot_a")) idxA = int(i);
-      else if (ss_name_eq(e, "boot_b")) idxB = int(i);
-    }
-    if (idxA < 0 || idxB < 0) continue;
-
-    // Verify backup GPT before writing anything.
-    if (altLba <= 1 || !read4k(lun, altLba, 1, bakHdr)) return -2;
-    uint32_t bHs = 0, bEc = 0, bEs = 0, bEntCrc = 0;
-    uint64_t bAltLba = 0, bEntLba = 0;
-    if (!ss_header_ok(bakHdr, &bHs, &bAltLba, &bEntLba, &bEc, &bEs, &bEntCrc)) return -3;
-    if (bEc != ec || bEs != es || bEntCrc != entCrc || bAltLba != 1) return -4;
-
-    uint8_t *eTarget = entries + (targetSlot == 0 ? idxA : idxB) * es;
-    uint8_t *eOther  = entries + (targetSlot == 0 ? idxB : idxA) * es;
-
-    // Qualcomm A/B GPT attributes byte 54 (bits 48..55):
-    //   [1:0] priority, [2] active, [5:3] tries, [6] successful, [7] unbootable
-    eTarget[54] = uint8_t((eTarget[54] & 0x40u) | 0x3Fu); // prio=3, active=1, tries=7, keep successful
-    eOther[54]  = uint8_t((eOther[54]  & 0x40u) | 0x02u); // prio=2, active=0, tries=0, clear unbootable
-
-    uint32_t newEntCrc = ss_crc32(entries, entBytes, false);
-    ss_put_le32(priHdr + 88, newEntCrc);
-    ss_put_le32(priHdr + 16, ss_crc32(priHdr, hs, true));
-    ss_put_le32(bakHdr + 88, newEntCrc);
-    ss_put_le32(bakHdr + 16, ss_crc32(bakHdr, bHs, true));
-
-    if (!write4k(lun, entLba, entBlocks, entries)) return -5;
-    if (!write4k(lun, 1, 1, priHdr)) return -6;
-    if (!write4k(lun, bEntLba, entBlocks, entries)) return -7;
-    if (!write4k(lun, altLba, 1, bakHdr)) return -8;
-
-    uint8_t check[4096];
-    if (!read4k(lun, 1, 1, check)) return -9;
-    if (memcmp(check, priHdr, hs) != 0) return -10;
-    return 0;
+static inline bool ss_partition_ok(const uint8_t *e, uint64_t first, uint64_t last) {
+  bool type = false, unique = false;
+  for (unsigned i = 0; i < 16; ++i) {
+    type |= e[i] != 0;
+    unique |= e[16 + i] != 0;
   }
-  return -11; // boot_a/boot_b GPT not found
+  const uint64_t a = ss_le64(e + 32), b = ss_le64(e + 40);
+  return type && unique && a >= first && a <= b && b <= last;
+}
+
+// The callback receives precisely the metadata writes authorized by this
+// validated transaction; neither partition data nor LUN 0 may be written.
+// Return codes -5/-6 (primary writes), -7/-8 (backup writes), -9/-10
+// (primary verification) are retained for existing diagnostic consumers.
+template <typename CapacityFn, typename ReadFn, typename WriteFn>
+static int ss_set_active_slot(int targetSlot, CapacityFn capacity4k, ReadFn read4k, WriteFn write4k) {
+  if (targetSlot != 1) return -1; // Only the macOS -> HyperOS transition.
+  static uint8_t priHdr[4096], bakHdr[4096], scanHdr[4096];
+  static uint8_t entries[16384], backupEntries[16384], scanEntries[16384], checkEntries[16384];
+  static uint8_t checkHdr[4096];
+  uint8_t selected = 0;
+  uint32_t hs = 0, ec = 0, es = 0, entCrc = 0, entBytes = 0, entBlocks = 0;
+  uint64_t altLba = 0, entLba = 0;
+  int idxA = -1, idxB = -1;
+  // LUN 0 is deliberately excluded. Find a unique boot pair, not a guessed LUN.
+  for (uint8_t lun = 1; lun < 8; ++lun) {
+    uint64_t capacityLast=0;
+    if (!capacity4k(lun,&capacityLast) || !read4k(lun,1,1,scanHdr)) continue;
+    uint32_t shs=0, sec=0, ses=0, scrc=0;
+    uint64_t salt=0, sent=0;
+    if (!ss_header_ok(scanHdr, &shs, &salt, &sent, &sec, &ses, &scrc)) continue;
+    const uint32_t bytes = sec * ses, blocks = (bytes + 4095u) / 4096u;
+    const uint64_t first = ss_le64(scanHdr + 40), last = ss_le64(scanHdr + 48);
+    if (ss_le64(scanHdr + 24) != 1 || salt != capacityLast || salt > 0xffffffffULL ||
+        first > last || last >= salt || sent < 2 || !ss_sum_le(sent, blocks, first)) continue;
+    if (!read4k(lun, sent, blocks, scanEntries) || ss_crc32(scanEntries, bytes) != scrc) continue;
+    int a=-1, b=-1;
+    for (uint32_t i=0; i<sec; ++i) {
+      const uint8_t *e = scanEntries + i * ses;
+      if (ss_name_eq(e, "boot_a")) { if (a >= 0) return -12; a=int(i); }
+      if (ss_name_eq(e, "boot_b")) { if (b >= 0) return -12; b=int(i); }
+    }
+    if (a < 0 || b < 0) continue;
+    if (selected != 0) return -12; // Ambiguous location.
+    const uint8_t *ea=scanEntries + a * ses, *eb=scanEntries + b * ses;
+    if (!ss_partition_ok(ea, first, last) || !ss_partition_ok(eb, first, last) ||
+        !memcmp(ea+16, eb+16, 16) ||
+        !(ss_le64(ea+40) < ss_le64(eb+32) || ss_le64(eb+40) < ss_le64(ea+32))) return -13;
+    // Reject overlap of either boot partition with any other used entry.
+    for (uint32_t i=0;i<sec;++i) {
+      if (int(i)==a || int(i)==b) continue;
+      const uint8_t *e=scanEntries+i*ses;
+      bool used=false;
+      for (unsigned n=0;n<16;++n) used |= e[n]!=0;
+      if (!used) continue;
+      if (!ss_partition_ok(e,first,last)) return -13;
+      if (!(ss_le64(e+40)<ss_le64(ea+32) || ss_le64(e+32)>ss_le64(ea+40)) ||
+          !(ss_le64(e+40)<ss_le64(eb+32) || ss_le64(e+32)>ss_le64(eb+40))) return -13;
+    }
+    selected=lun; hs=shs; ec=sec; es=ses; entCrc=scrc; entBytes=bytes; entBlocks=blocks;
+    altLba=salt; entLba=sent; idxA=a; idxB=b;
+    memcpy(priHdr, scanHdr, 4096);
+    memcpy(entries, scanEntries, entBlocks * 4096u);
+  }
+  if (!selected) return -11;
+  if (!read4k(selected, altLba, 1, bakHdr)) return -2;
+  uint32_t bHs=0,bEc=0,bEs=0,bEntCrc=0;
+  uint64_t bAltLba=0,bEntLba=0;
+  if (!ss_header_ok(bakHdr,&bHs,&bAltLba,&bEntLba,&bEc,&bEs,&bEntCrc)) return -3;
+  const uint64_t first=ss_le64(priHdr+40), last=ss_le64(priHdr+48);
+  if (bHs!=hs || bEc!=ec || bEs!=es || bEntCrc!=entCrc || bAltLba!=1 ||
+      ss_le64(bakHdr+24)!=altLba || ss_le64(bakHdr+40)!=first ||
+      ss_le64(bakHdr+48)!=last || memcmp(bakHdr+56,priHdr+56,16) ||
+      bEntLba<=last || !ss_sum_le(bEntLba,entBlocks,altLba)) return -4;
+  if (!read4k(selected,bEntLba,entBlocks,backupEntries) ||
+      ss_crc32(backupEntries,entBytes)!=entCrc || memcmp(backupEntries,entries,entBytes)) return -14;
+  // Recheck the originals immediately before committing, including padding.
+  if (!read4k(selected,1,1,checkHdr) || memcmp(checkHdr,priHdr,4096) ||
+      !read4k(selected,entLba,entBlocks,checkEntries) || memcmp(checkEntries,entries,entBlocks*4096u) ||
+      !read4k(selected,altLba,1,checkHdr) || memcmp(checkHdr,bakHdr,4096) ||
+      !read4k(selected,bEntLba,entBlocks,checkEntries) || memcmp(checkEntries,backupEntries,entBlocks*4096u)) return -15;
+
+  // Retain the existing Qualcomm A/B attribute policy, but modify only byte 54
+  // in each of the two validated entries. Preserve each copy's padding.
+  const uint8_t aOld=entries[idxA*es+54], bOld=entries[idxB*es+54];
+  const uint8_t aNew=uint8_t((aOld&0x40u)|0x02u), bNew=uint8_t((bOld&0x40u)|0x3fu);
+  if (aOld==aNew && bOld==bNew) return 0;
+  entries[idxA*es+54]=backupEntries[idxA*es+54]=aNew;
+  entries[idxB*es+54]=backupEntries[idxB*es+54]=bNew;
+  const uint32_t newCrc=ss_crc32(entries,entBytes);
+  ss_put_le32(priHdr+88,newCrc);
+  ss_put_le32(priHdr+16,ss_crc32(priHdr,hs,true));
+  ss_put_le32(bakHdr+88,newCrc);
+  ss_put_le32(bakHdr+16,ss_crc32(bakHdr,bHs,true));
+  const auto same = [&](uint64_t h,uint64_t e,const uint8_t *expectedHdr,const uint8_t *expectedEntries) {
+    return read4k(selected,h,1,checkHdr) && !memcmp(checkHdr,expectedHdr,4096) &&
+           read4k(selected,e,entBlocks,checkEntries) && !memcmp(checkEntries,expectedEntries,entBlocks*4096u);
+  };
+  // If any write fails (including a partial transfer), stop. Do not attempt a
+  // second raw write as rollback: the untouched mirror remains the recovery
+  // source until the first new mirror is verified.
+  if (!write4k(selected,bEntLba,entBlocks,backupEntries)) return -7;
+  if (!write4k(selected,altLba,1,bakHdr)) return -8;
+  if (!same(altLba,bEntLba,bakHdr,backupEntries)) return -16;
+  if (!write4k(selected,entLba,entBlocks,entries)) return -5;
+  if (!write4k(selected,1,1,priHdr)) return -6;
+  if (!same(1,entLba,priHdr,entries)) return -10;
+  if (!same(altLba,bEntLba,bakHdr,backupEntries)) return -16;
+  return 0;
 }
