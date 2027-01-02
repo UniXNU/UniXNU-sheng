@@ -249,9 +249,21 @@ int boot_reset_bootloader(char *text, unsigned cap) {
   return 99;   // SYSTEM_RESET returned
 }
 
-// Writes PIANO_BOOTFLAG_ONCE_ANDROID (0x01) into SPMI SDAM PPID 0x071 offset 0x49
-// (preserving DEFAULT_ANDROID bit 0x04), verifies read-back, then PSCI SYSTEM_RESET.
+extern int native_ufs_set_active_slot(int slot) __attribute__((weak));
+
+// Switches UFS GPT active slot to boot_b (HyperOS) when available, else falls back
+// to PIANO_BOOTFLAG_ONCE_ANDROID (0x01) in SPMI SDAM PPID 0x071 offset 0x49.
 int boot_reset_hyperos(char *text, unsigned cap) {
+  if (&native_ufs_set_active_slot) {
+    int src = native_ufs_set_active_slot(1);
+    if (src == 0) {
+      snprintf(text, cap, "hyperos: slot b activated");
+      psci(PsciSystemReset, 0);
+      return 99;
+    }
+    snprintf(text, cap, "hyperos refused: slot switch rc=%d", src);
+    return 40 + (src < 0 ? -src : src);
+  }
   struct reset_maps m;
   uint8_t before = 0xff, after = 0xff;
   int rc = open_maps(&m, 1);
