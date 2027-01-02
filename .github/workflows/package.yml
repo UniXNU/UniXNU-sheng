@@ -207,27 +207,18 @@ jobs:
           p.write_text(text.replace(old, new, 1))
           print("Patched RootLayout.h -> linux")
           PY
+          # Host-only regression test: no access to storage devices or real UFS.
+          c++ -std=c++17 -Wall -Wextra -Werror device/package/tests/slot_switch_host.cpp -o "$RUNNER_TEMP/slot-switch-test"
+          "$RUNNER_TEMP/slot-switch-test"
           cp device/package/SlotSwitch.h device/drivers/ShengUfs/SlotSwitch.h
-          python3 - <<'PY'
+          cp device/package/SlotSwitchNative.inc device/drivers/ShengUfs/SlotSwitchNative.inc
+          python3 - <<'PY_SLOT'
           from pathlib import Path
           p = Path("device/drivers/ShengUfs/NativeUfs.cpp")
           text = p.read_text()
-          if "native_ufs_set_active_slot" not in text:
-              stub = """
-          #include "SlotSwitch.h"
-          extern "C" int native_ufs_set_active_slot(int slot) {
-            auto rd = [](uint8_t lun, uint64_t lba, uint32_t count, void *dst) -> bool {
-              return hostRead4k(lun, lba, count, dst) == kIOReturnSuccess;
-            };
-            auto wr = [](uint8_t lun, uint64_t lba, uint32_t count, const void *src) -> bool {
-              return hostWrite4k(lun, lba, count, src, true) == kIOReturnSuccess;
-            };
-            return ss_set_active_slot(slot, rd, wr);
-          }
-          """
-              p.write_text(text + stub)
-              print("Appended native_ufs_set_active_slot to NativeUfs.cpp")
-          PY
+          assert "native_ufs_set_active_slot" not in text, "unexpected existing slot switch implementation"
+          p.write_text(text + '\n#include "SlotSwitchNative.inc"\n')
+          PY_SLOT
 
       - name: patch QcomCamera with PR #1 10-bit BT.709 ISP overhaul
         run: |
