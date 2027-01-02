@@ -47,6 +47,21 @@ static inline bool ss_name_eq(const uint8_t *entry, const char *ascii) {
   return false;
 }
 
+static inline char ss_slot_suffix(const uint8_t *entry) {
+  size_t len = 0;
+  for (; len < 36; ++len) {
+    uint16_t ch = uint16_t(entry[56 + len * 2]) | (uint16_t(entry[56 + len * 2 + 1]) << 8);
+    if (ch == 0) break;
+    if (ch > 0x7fu) return 0;
+  }
+  if (len < 3) return 0;
+  uint16_t u = uint16_t(entry[56 + (len - 2) * 2]) | (uint16_t(entry[56 + (len - 2) * 2 + 1]) << 8);
+  uint16_t s = uint16_t(entry[56 + (len - 1) * 2]) | (uint16_t(entry[56 + (len - 1) * 2 + 1]) << 8);
+  if (u != uint16_t('_')) return 0;
+  if (s == uint16_t('a') || s == uint16_t('b')) return char(s);
+  return 0;
+}
+
 static inline bool ss_header_ok(const uint8_t *hdr, uint32_t *hdrSize,
                                 uint64_t *altLba, uint64_t *entriesLba,
                                 uint32_t *entryCount, uint32_t *entrySize,
@@ -98,7 +113,6 @@ static int ss_set_active_slot(int targetSlot, CapacityFn capacity4k, ReadFn read
   uint8_t selected = 0;
   uint32_t hs = 0, ec = 0, es = 0, entCrc = 0, entBytes = 0, entBlocks = 0;
   uint64_t altLba = 0, entLba = 0;
-  int idxA = -1, idxB = -1;
   // LUN 0 is deliberately excluded. Find a unique boot pair, not a guessed LUN.
   for (uint8_t lun = 1; lun < 8; ++lun) {
     uint64_t capacityLast=0;
@@ -135,7 +149,7 @@ static int ss_set_active_slot(int targetSlot, CapacityFn capacity4k, ReadFn read
           !(ss_le64(e+40)<ss_le64(eb+32) || ss_le64(e+32)>ss_le64(eb+40))) return -13;
     }
     selected=lun; hs=shs; ec=sec; es=ses; entCrc=scrc; entBytes=bytes; entBlocks=blocks;
-    altLba=salt; entLba=sent; idxA=a; idxB=b;
+    altLba=salt; entLba=sent;
     memcpy(priHdr, scanHdr, 4096);
     memcpy(entries, scanEntries, entBlocks * 4096u);
   }
@@ -157,13 +171,26 @@ static int ss_set_active_slot(int targetSlot, CapacityFn capacity4k, ReadFn read
       !read4k(selected,altLba,1,checkHdr) || memcmp(checkHdr,bakHdr,4096) ||
       !read4k(selected,bEntLba,entBlocks,checkEntries) || memcmp(checkEntries,backupEntries,entBlocks*4096u)) return -15;
 
-  // Retain the existing Qualcomm A/B attribute policy, but modify only byte 54
-  // in each of the two validated entries. Preserve each copy's padding.
-  const uint8_t aOld=entries[idxA*es+54], bOld=entries[idxB*es+54];
-  const uint8_t aNew=uint8_t((aOld&0x40u)|0x02u), bNew=uint8_t((bOld&0x40u)|0x3fu);
-  if (aOld==aNew && bOld==bNew) return 0;
-  entries[idxA*es+54]=backupEntries[idxA*es+54]=aNew;
-  entries[idxB*es+54]=backupEntries[idxB*es+54]=bNew;
+  // Retain the existing Qualcomm A/B attribute policy, updating byte 54 for
+  // every used *_a / *_b partition on the selected LUN (matching bootctl).
+  // Preserve each copy's padding.
+  bool changed = false;
+  for (uint32_t i = 0; i < ec; ++i) {
+    uint8_t *e = entries + i * es;
+    bool used = false;
+    for (unsigned n = 0; n < 16; ++n) used |= e[n] != 0;
+    if (!used) continue;
+    const char suf = ss_slot_suffix(e);
+    if (suf != 'a' && suf != 'b') continue;
+    const uint8_t oldAttr = e[54];
+    const uint8_t newAttr = suf == 'a' ? uint8_t((oldAttr & 0x40u) | 0x02u)
+                                       : uint8_t((oldAttr & 0x40u) | 0x3fu);
+    if (oldAttr != newAttr) {
+      e[54] = backupEntries[i * es + 54] = newAttr;
+      changed = true;
+    }
+  }
+  if (!changed) return 0;
   const uint32_t newCrc=ss_crc32(entries,entBytes);
   ss_put_le32(priHdr+88,newCrc);
   ss_put_le32(priHdr+16,ss_crc32(priHdr,hs,true));
