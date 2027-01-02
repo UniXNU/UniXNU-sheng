@@ -1676,6 +1676,11 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py"
 result = "The external timing query preserved the live request. Repeated family queue clears kept the CTL_1 slot pinned until confirmation or a completed stop. Both C and C++ DisplayPort core tests passed 302 checks each and the pipe suite passed 2054. External output and mirroring still need device testing."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/series"
+result = "The device XNU series now includes sheng-arm64-tlbirange.patch, which declares FEAT_TLBIRANGE for the SM8550 cores and enables the tlb-rmi assembler extension at the range TLBI sites. No USB or packaging behavior changes."
+
 [[area]]
 id = "network"
 status = "implemented"
@@ -2462,6 +2467,11 @@ revision = "4e7314ce8fe6fd7e55b3b89087dbd467bb013993"
 command = "python3 scripts/check-dpu9-planar-host.py"
 result = "Regenerated 29 methods, 211 names and the original bindings for slots 100 and 471. Missing planar and original bindings were rejected. The 24A446 fixture retained its timeout callback and fallback accessors."
 
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/series"
+result = "The device XNU series now includes sheng-arm64-tlbirange.patch, which declares FEAT_TLBIRANGE for the SM8550 cores and enables the tlb-rmi assembler extension at the range TLBI sites. No USB or packaging behavior changes."
+
 [[area]]
 id = "diagnostics"
 status = "implemented"
@@ -3014,6 +3024,12 @@ reference = "patches/xnu-12377/sheng-tmp-dyld-initial-page-workaround.patch"
 revision = "5c0e2a72092df81cdc02ebf69f6d40a1204c8bd1"
 command = "git apply --check (base and +9 shifted) against xnu-12377.121.6 bsd/kern/mach_loader.c"
 result = "Temporary workaround for deterministic dyld arm64e slice offset 0x120000 initial-page CS mismatch on macOS 27.3 (26C5035r) so fsck/launchd can spawn while root cause is investigated. Logs once; all other binaries and pages keep full enforcement. Host patch check PASS; pending CI and device verification."
+
+
+[[area.evidence]]
+kind = "source"
+reference = "patches/xnu-12377/sheng-arm64-tlbirange.patch"
+result = "Declares FEAT_TLBIRANGE for the SM8550 cores and enables the tlb-rmi assembler extension at the ten range TLBI sites; the sheng XNU compiler target does not enable that feature by default. Adapted from OnePlus Pad 2 Pro v1.3.0 arm64-invalidate-TLB-ranges-with-one-instruction.patch."
 
 [[area]]
 id = "video"
