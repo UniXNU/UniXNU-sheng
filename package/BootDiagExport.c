@@ -871,6 +871,8 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 extern int boot_reset_hyperos(char *text, unsigned cap) __attribute__((weak));
 extern int boot_reset_bootloader(char *text, unsigned cap) __attribute__((weak));
 
+static char g_reboot_status[128] = "none";
+
 static int unixnu_reboot_target SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   const int auth = unixnu_require_root(req);
@@ -878,20 +880,34 @@ static int unixnu_reboot_target SYSCTL_HANDLER_ARGS {
   int value = 0;
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  char msg[128];
+  g_reboot_status[0] = '\0';
   if (value == 1) {
-    if (!&boot_reset_hyperos) return ENOTSUP;
-    return boot_reset_hyperos(msg, sizeof(msg)) == 0 ? 0 : EIO;
+    if (!&boot_reset_hyperos) {
+      strlcpy(g_reboot_status, "hyperos: symbol missing", sizeof(g_reboot_status));
+      return ENOTSUP;
+    }
+    return boot_reset_hyperos(g_reboot_status, sizeof(g_reboot_status)) == 0 ? 0 : EIO;
   }
   if (value == 2) {
-    if (!&boot_reset_bootloader) return ENOTSUP;
-    return boot_reset_bootloader(msg, sizeof(msg)) == 0 ? 0 : EIO;
+    if (!&boot_reset_bootloader) {
+      strlcpy(g_reboot_status, "fastboot: symbol missing", sizeof(g_reboot_status));
+      return ENOTSUP;
+    }
+    return boot_reset_bootloader(g_reboot_status, sizeof(g_reboot_status)) == 0 ? 0 : EIO;
   }
   return EINVAL;
 }
-static const char d_reboot_target[] BDE_DC = "Direct dual-boot reset (1=HyperOS ONCE_ANDROID, 2=Fastboot)";
+static const char d_reboot_target[] BDE_DC = "Direct dual-boot reset (1=HyperOS, 2=Fastboot)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_reboot_target, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_reboot_target, "I", d_reboot_target);
+
+static int unixnu_reboot_status SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return sysctl_handle_string(oidp, g_reboot_status, sizeof(g_reboot_status), req);
+}
+static const char d_reboot_status[] BDE_DC = "Last unixnu_reboot_target diagnostic message";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_reboot_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_reboot_status, "A", d_reboot_status);
 
 static int unixnu_ufs_ah8 SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
