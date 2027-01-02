@@ -320,6 +320,7 @@ def extract_brace_block(src, signature):
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride('),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -435,12 +436,25 @@ struct ExtHarness {
     bool pendingDpuStop = false, detachedLatch = true;
     IOTimerEventSource timer{};
     IOTimerEventSource *stopRetryTimer = &timer;
+    uint64_t native_legacy_surface_stride(OSObject *) { return 8192u; }
+    static uint64_t native_legacy_surface_plane_stride(OSObject *, uint32_t i) {
+        assert(i == 0u);
+        return planePitch;
+    }
+    static uint64_t planePitch;
 #include "ext_methods.inc"
 };
+
+uint64_t ExtHarness::planePitch = 15360u;
 
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 8192u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 1u) == 8192u);
+    ExtHarness::planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 8192u);
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;

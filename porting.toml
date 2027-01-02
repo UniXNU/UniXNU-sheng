@@ -453,6 +453,13 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "device"
+reference = "package/ShengExternalDisplay.cpp"
+revision = "0aa4e5a6e6fe830eda46086a74c51f83abeb6b26"
+command = "sysctl -n kern.unixnu_dp_status"
+result = "Sheng 12 GB, macOS 26C5035r, TCL R27U81 via USB-C DP. On v1.1.1 the link trained but 4K60 showed val=0/6466(r4) flip=0/0. With the v1.1.2-based external plane-0 pitch change, the desktop was visible at 3840x2160@60 with val=31686/1(r1) flip=31686/31685 and uflips=0. Single-plane &BGA uses nonzero plane-0 pitch for validation and transfer, falling back to the surface stride. The original pitch values were not captured."
+
+[[area.evidence]]
 kind = "source"
 reference = "scripts/build-gop-legacy-display-27.py"
 result = "The added xHCI interrupter define affects only the generated USB header. The display objects and bindings are built as before."
@@ -2474,6 +2481,13 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-sheng-dp-host.py"
+revision = "0aa4e5a6e6fe830eda46086a74c51f83abeb6b26"
+command = "python3 scripts/check-sheng-dp-host.py && python3 scripts/check-sheng-dp-pipe-host.py"
+result = "The external display harness exercised the production stride helper with distinct plane and surface pitches. It selected plane 0 for single-plane &BGA and retained the surface pitch for zero plane pitch, zero planes and a different format. DP core and pipe tests passed."
 
 [[area.evidence]]
 kind = "source"
